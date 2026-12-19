@@ -1,0 +1,111 @@
+# name: test/sql/dns_pre_bind_spike.test
+# description: Step 0 spike verifying PlannerExtension::pre_bind_function can lazy-attach TYPE mesh catalogs (including quoted hyphenated node IDs) in the same statement
+# group: [quack_mesh]
+
+require quack_mesh
+
+# Configure spike hook using DuckDB setting so normal tests stay untouched.
+statement ok
+CALL mesh_up(node_id := 'hub-eu', listen := '', advertise := 'quack:hub-eu:9500');
+
+statement ok
+SET mesh_pre_bind_spike = true;
+
+# Referencing an unattached catalog (unquoted and quoted hyphenated) must trigger
+# pre_bind_function -> ATTACH 'mesh:<node>' AS "<node>" (TYPE mesh) inside the
+# SAME statement without deadlocking MetaTransaction.
+# Because the target node isn't listening in this unit-free SQL test, the binder
+# should get past "Catalog ... does not exist" and fail inside MeshCatalog with
+# MESH_OWNER_UNREACHABLE (proving the lazy ATTACH was immediately visible to binder->Bind!).
+
+# 1. SELECT (unquoted)
+statement error
+SELECT * FROM peer_unattached.main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 2. SELECT (quoted hyphenated identifier)
+statement error
+SELECT * FROM "plant-17".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 3. JOIN
+statement error
+SELECT * FROM (SELECT 1 AS id) a JOIN "plant-18".main.t b ON a.id = b.id;
+----
+MESH_OWNER_UNREACHABLE
+
+# 4. CTE
+statement error
+WITH cte AS (SELECT * FROM "plant-19".main.t) SELECT * FROM cte;
+----
+MESH_OWNER_UNREACHABLE
+
+# 5. Scalar / IN subquery
+statement error
+SELECT 1 WHERE 1 IN (SELECT id FROM "plant-20".main.t);
+----
+MESH_OWNER_UNREACHABLE
+
+# 6. UNION ALL
+statement error
+SELECT 1 UNION ALL SELECT * FROM "plant-21".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 7. INSERT ... SELECT
+statement ok
+CREATE TABLE local_dst (id INT);
+
+statement error
+INSERT INTO local_dst SELECT id FROM "plant-22".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 8. UPDATE ... FROM
+statement error
+UPDATE local_dst SET id = p.id FROM "plant-23".main.t p WHERE local_dst.id = p.id;
+----
+MESH_OWNER_UNREACHABLE
+
+# 9. DELETE ... USING
+statement error
+DELETE FROM local_dst USING "plant-24".main.t p WHERE local_dst.id = p.id;
+----
+MESH_OWNER_UNREACHABLE
+
+# 10. CREATE TABLE AS
+statement error
+CREATE TABLE ctas_dst AS SELECT * FROM "plant-25".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 11. EXPLAIN
+statement error
+EXPLAIN SELECT * FROM "plant-26".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+# 12. Inside explicit BEGIN transaction (MetaTransaction visibility + no deadlock)
+statement ok
+BEGIN;
+
+statement error
+SELECT * FROM "plant-27".main.t;
+----
+MESH_OWNER_UNREACHABLE
+
+statement ok
+ROLLBACK;
+
+# Confirm catalogs are actually attached in duckdb_databases()
+query I
+SELECT count(*) FROM duckdb_databases()
+WHERE database_name IN (
+    'peer_unattached', 'plant-17', 'plant-18', 'plant-19', 'plant-20',
+    'plant-21', 'plant-22', 'plant-23', 'plant-24', 'plant-25', 'plant-26',
+    'plant-27'
+) AND type = 'mesh';
+----
+12

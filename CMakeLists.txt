@@ -43,6 +43,7 @@ set(EXTENSION_SOURCES
     src/auth/mesh_auth_bridge.cpp
     src/planner/expr_serializer.cpp
     src/planner/mesh_optimizer.cpp
+    src/planner/mesh_pre_bind.cpp
     src/storage/mesh_storage.cpp
     src/quack_mesh_extension.cpp
 )

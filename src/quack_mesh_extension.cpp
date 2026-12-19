@@ -5,6 +5,7 @@
 #include "quack_mesh/control_functions.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_optimizer.hpp"
+#include "quack_mesh/mesh_pre_bind.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "duckdb.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -28,6 +29,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterMeshControlFunctions(loader);
 	RegisterMeshExecFunctions(loader);
 	RegisterMeshOptimizer(loader);
+	RegisterMeshPreBind(loader);
 }
 
 void QuackMeshExtension::Load(ExtensionLoader &loader) {
