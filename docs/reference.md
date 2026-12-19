@@ -258,8 +258,8 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 | Secret Type | Secret Name Pattern | Redacted Fields | Purpose |
 |---|---|---|---|
 | `quack_mesh_identity` | `quack_mesh_identity` | `private_key` | Local node's Ed25519 keypair. Stored `PERSISTENT` for file DBs, `TEMPORARY` for `:memory:`. |
-| `quack_mesh_peer` | `quack_mesh_link_<peer>`, `quack_mesh_invite_<id>`, `quack_mesh_pending_<peer>` | `inbound_token`, `outbound_token`, `secret_nonce`, `reverse_link_token`, `peer_link_token` | Inbound/outbound link credentials and invite/pending nonces. |
-| `quack` | `quack_mesh_quack_<peer>` | `token` (by Quack) | Scoped outbound Quack link credential for dialing `peer.uri`. |
+| `quack_mesh_peer` | Per-peer link / invite / pending secret (`TYPE quack_mesh_peer`) | `inbound_token`, `outbound_token`, `secret_nonce`, `reverse_link_token`, `peer_link_token` | Inbound/outbound link credentials and invite/pending nonces. |
+| `quack` | Per-peer outbound Quack link secret (`TYPE quack`) | `token` (by Quack) | Scoped outbound Quack link credential for dialing `peer.uri`. |
 
 ---
 

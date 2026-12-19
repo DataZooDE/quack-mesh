@@ -131,8 +131,8 @@ For ephemeral `:memory:` client sessions backed by a persisted config file:
 
 ```sql
 -- check:multi-node
-ATTACH 'plant_17_state.duckdb' AS mesh_cfg;
-CALL mesh_up(state_catalog := 'mesh_cfg');
+ATTACH 'plant_17_state.duckdb' AS cfg_db;
+CALL mesh_up(state_catalog := 'cfg_db');
 ```
 
 ---
