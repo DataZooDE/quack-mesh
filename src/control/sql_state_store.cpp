@@ -148,8 +148,21 @@ string SqlQuote(const string &val) {
 }
 
 string SanitizeIdentifierSuffix(const string &raw) {
+	if (raw.empty()) {
+		return "node";
+	}
+	bool all_clean = true;
+	for (unsigned char c : raw) {
+		if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')) {
+			all_clean = false;
+			break;
+		}
+	}
+	if (all_clean) {
+		return raw;
+	}
 	string out;
-	out.reserve(raw.size());
+	out.reserve(raw.size() + 10);
 	for (unsigned char c : raw) {
 		if (std::isalnum(c) || c == '_') {
 			out.push_back(static_cast<char>(std::tolower(c)));
@@ -157,8 +170,15 @@ string SanitizeIdentifierSuffix(const string &raw) {
 			out.push_back('_');
 		}
 	}
-	if (out.empty()) {
-		out = "node";
+	// Append short SHA-256 tag so distinct IDs like "plant-17", "plant_17", and "Plant_17" never collide.
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+	if (quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(raw.data()), raw.size(), digest)) {
+		static constexpr char kHex[] = "0123456789abcdef";
+		out += "_h";
+		for (size_t i = 0; i < 4; ++i) {
+			out.push_back(kHex[(digest[i] >> 4) & 0xF]);
+			out.push_back(kHex[digest[i] & 0xF]);
+		}
 	}
 	return out;
 }
@@ -210,12 +230,21 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS pull_interval_ms BIGINT DEFAULT 5000");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS key_rotated_at_ms BIGINT DEFAULT 0");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS key_rotation_sig VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_domain VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_port INTEGER DEFAULT 9494");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_trust VARCHAR DEFAULT 'auto'");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv BOOLEAN DEFAULT false");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv_name VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
 	                 " (peer_id VARCHAR PRIMARY KEY, uri VARCHAR NOT NULL, pubkey VARCHAR NOT NULL, "
 	                 "secret_name VARCHAR NOT NULL, state VARCHAR NOT NULL, rtt_ms DOUBLE NOT NULL DEFAULT 0.0, "
-	                 "mbps DOUBLE NOT NULL DEFAULT 0.0, failures INTEGER NOT NULL DEFAULT 0, last_ok TIMESTAMP)");
+	                 "mbps DOUBLE NOT NULL DEFAULT 0.0, failures INTEGER NOT NULL DEFAULT 0, last_ok TIMESTAMP, "
+	                 "source VARCHAR NOT NULL DEFAULT 'paired')");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "links") +
+	                 " ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'paired'");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
@@ -366,6 +395,15 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 	                     {"reverse_link_token", "peer_link_token"});
 }
 
+void PersistClusterTokenSecret(ClientContext &context, MeshInstanceState &state) {
+	if (state.cluster_token.empty()) {
+		DropSecretIfExists(context, "quack_mesh_cluster_token");
+		return;
+	}
+	RegisterPeerKvSecret(context, state, "quack_mesh_cluster_token",
+	                     {{"kind", "cluster_token"}, {"cluster_token", state.cluster_token}}, {"cluster_token"});
+}
+
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms) {
 	const string tbl = QualifiedMeshTable(state, "config");
 	const string prev_sql = state.prev_identity_pubkey_b64.empty() ? "NULL" : SqlQuote(state.prev_identity_pubkey_b64);
@@ -375,14 +413,17 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	const string sql = StringUtil::Format(
 	    "BEGIN TRANSACTION; DELETE FROM %s; "
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
-	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig) "
-	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s); COMMIT;",
+	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig, "
+	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name) "
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s); "
+	    "COMMIT;",
 	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
 	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)),
 	    state.disable_ssl ? "true" : "false", cert_sql, key_sql, ca_sql,
 	    static_cast<long long>(state.pull_interval_ms), static_cast<long long>(state.key_rotated_at_ms),
-	    SqlQuote(state.key_rotation_sig));
+	    SqlQuote(state.key_rotation_sig), SqlQuote(state.dns_domain), static_cast<int>(state.dns_port),
+	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -401,10 +442,11 @@ void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPe
 	const string last_ok_sql =
 	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
 	const string sql = StringUtil::Format(
-	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok) "
-	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s)",
+	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source) "
+	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s)",
 	    tbl, SqlQuote(link.peer_id), SqlQuote(link.uri), SqlQuote(link.pubkey), SqlQuote(link.secret_name),
-	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql);
+	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql,
+	    SqlQuote(link.source.empty() ? "paired" : link.source));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -523,7 +565,9 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	auto cfg_res = ExecReadSql(
 	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, "
 	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
-	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, '') FROM " +
+	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, ''), "
+	        "COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), COALESCE(dns_trust, 'auto'), "
+	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, '') FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
@@ -542,9 +586,18 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.ssl_cert_file = cfg_chunk->GetValue(8, 0).IsNull() ? "" : cfg_chunk->GetValue(8, 0).ToString();
 	state.ssl_key_file = cfg_chunk->GetValue(9, 0).IsNull() ? "" : cfg_chunk->GetValue(9, 0).ToString();
 	state.ssl_ca_file = cfg_chunk->GetValue(10, 0).IsNull() ? "" : cfg_chunk->GetValue(10, 0).ToString();
-	state.pull_interval_ms = std::max<int64_t>(200, cfg_chunk->GetValue(11, 0).GetValue<int64_t>());
+	const int64_t raw_pull_ms = cfg_chunk->GetValue(11, 0).GetValue<int64_t>();
+	// Preserve 0 (disabled idle gossip in flat-DNS mode); clamp positive intervals to >= 200ms.
+	state.pull_interval_ms = raw_pull_ms <= 0 ? 0 : std::max<int64_t>(200, raw_pull_ms);
 	state.key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
 	state.key_rotation_sig = cfg_chunk->GetValue(13, 0).IsNull() ? "" : cfg_chunk->GetValue(13, 0).ToString();
+	state.dns_domain = cfg_chunk->GetValue(14, 0).IsNull() ? "" : cfg_chunk->GetValue(14, 0).ToString();
+	const int32_t raw_dns_port = cfg_chunk->GetValue(15, 0).GetValue<int32_t>();
+	state.dns_port = (raw_dns_port > 0 && raw_dns_port <= 65535) ? static_cast<uint16_t>(raw_dns_port) : 9494;
+	state.dns_trust = cfg_chunk->GetValue(16, 0).IsNull() ? "auto" : cfg_chunk->GetValue(16, 0).ToString();
+	state.dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
+	state.dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
+	state.cluster_token.clear();
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, *loaded_keys)) {
@@ -557,8 +610,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 
 	state.links.clear();
 	auto links_res = ExecReadSql(
-	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0) "
-	        "FROM " +
+	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
+	        "COALESCE(source, 'paired') FROM " +
 	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -572,6 +625,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.mbps = chunk->GetValue(6, r).GetValue<double>();
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
 			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
+			link.source = chunk->GetValue(9, r).IsNull() ? "paired" : chunk->GetValue(9, r).ToString();
 			state.links[link.peer_id] = std::move(link);
 		}
 	}
@@ -697,6 +751,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 					it->second.reverse_link_token = GetKvField(*kv, "reverse_link_token");
 					it->second.peer_link_token = GetKvField(*kv, "peer_link_token");
 				}
+			} else if (kind == "cluster_token") {
+				state.cluster_token = GetKvField(*kv, "cluster_token");
 			}
 		} else if (kv->GetType() == "quack") {
 			const string tok = GetKvField(*kv, "token");

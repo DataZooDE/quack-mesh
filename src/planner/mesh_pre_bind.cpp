@@ -239,6 +239,9 @@ struct CatalogCollector {
 		}
 		case QueryNodeType::INSERT_QUERY_NODE: {
 			const auto &ins = node->Cast<InsertQueryNode>();
+			if (!ins.qualified_name.Catalog().empty()) {
+				Add(ins.qualified_name.Catalog().GetIdentifierName());
+			}
 			if (ins.select_statement) {
 				VisitQueryNode(ins.select_statement->node.get());
 			}
@@ -351,6 +354,12 @@ struct CatalogCollector {
 			if (!s.info) {
 				break;
 			}
+			if (s.info->type == CatalogType::TABLE_ENTRY || s.info->type == CatalogType::VIEW_ENTRY) {
+				const auto &target_cat = s.info->GetQualifiedName().Catalog();
+				if (!target_cat.empty()) {
+					Add(target_cat.GetIdentifierName());
+				}
+			}
 			if (s.info->type == CatalogType::TABLE_ENTRY) {
 				const auto &cti = s.info->Cast<CreateTableInfo>();
 				if (cti.query) {
@@ -395,16 +404,26 @@ struct CatalogCollector {
 	}
 };
 
-bool IsBuiltinOrSelfCatalog(const MeshInstanceState &state, const std::string &name) {
+bool IsBuiltinOrSelfCatalog(const std::string &self_node_id, const std::string &state_catalog,
+                            const std::string &name) {
 	const std::string low = StringUtil::Lower(name);
 	if (low == "main" || low == "memory" || low == "system" || low == "temp") {
 		return true;
 	}
-	if (!state.node_id.empty() && low == StringUtil::Lower(state.node_id)) {
+	if (!self_node_id.empty() && low == StringUtil::Lower(self_node_id)) {
 		return true;
 	}
-	if (!state.state_catalog.empty() && low == StringUtil::Lower(state.state_catalog)) {
+	if (!state_catalog.empty() && low == StringUtil::Lower(state_catalog)) {
 		return true;
+	}
+	return false;
+}
+
+bool HasInvalidControlChars(const std::string &name) {
+	for (unsigned char c : name) {
+		if (c == '\0' || c < 0x20 || c == 0x7f) {
+			return true;
+		}
 	}
 	return false;
 }
@@ -431,7 +450,19 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 	}
 
 	auto &state = GetMeshState(context);
-	if (!state.initialized) {
+	bool initialized = false;
+	string self_node_id;
+	string state_catalog;
+	string dns_domain;
+	{
+		std::lock_guard<std::mutex> state_guard(state.mu);
+		initialized = state.initialized;
+		self_node_id = state.node_id;
+		state_catalog = state.state_catalog;
+		dns_domain = state.dns_domain;
+	}
+	(void)dns_domain;
+	if (!initialized) {
 		return;
 	}
 
@@ -442,7 +473,7 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 
 	auto &db_mgr = DatabaseManager::Get(*context.db);
 	for (const auto &name : candidates) {
-		if (IsBuiltinOrSelfCatalog(state, name)) {
+		if (HasInvalidControlChars(name) || IsBuiltinOrSelfCatalog(self_node_id, state_catalog, name)) {
 			continue;
 		}
 		if (db_mgr.GetDatabase(Identifier(name))) {

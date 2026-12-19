@@ -1,0 +1,134 @@
+# name: test/sql/dns_flat_mesh.test
+# description: Flat-mesh dns_domain control-plane validation, idle gossip default, secret redaction, collision-free hyphenated peer secrets, and restart persistence
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ---------------------------------------------------------------------------
+# 1. Fail-closed validation: dns_domain without auth/token/network must fail
+# ---------------------------------------------------------------------------
+statement error
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub.mesh.local:9501', dns_domain := 'mesh.local');
+----
+MESH_DNS_AUTH_REQUIRED
+
+# Invalid dns_trust value must fail cleanly
+statement error
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub.mesh.local:9501', dns_domain := 'mesh.local', dns_trust := 'bogus');
+----
+dns_trust
+
+# Invalid dns_port out of range must fail cleanly
+statement error
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub.mesh.local:9501', dns_domain := 'mesh.local', dns_trust := 'network', dns_port := 70000);
+----
+dns_port
+
+# ---------------------------------------------------------------------------
+# 2. Bootstrap flat-DNS mode with cluster_token -> dns_trust='tofu', gossip=0s
+# ---------------------------------------------------------------------------
+statement ok
+CALL mesh_up(
+    node_id := 'hub',
+    listen := '',
+    advertise := 'quack:hub.mesh.local:9501',
+    dns_domain := 'mesh.local',
+    dns_port := 9501,
+    dns_srv := true,
+    dns_srv_name := '_quack-mesh._tcp.mesh.local',
+    cluster_token := 's3cr3t-cluster-tok-xyz'
+);
+
+# Config persists flat-DNS columns (and NEVER stores plaintext cluster_token)
+query TITBTI
+SELECT dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, pull_interval_ms
+FROM _quack_mesh.config;
+----
+mesh.local	9501	tofu	true	_quack-mesh._tcp.mesh.local	0
+
+# cluster_token lives redacted inside DuckDB SecretManager
+query TT
+SELECT type, CASE WHEN secret_string LIKE '%redacted%' AND secret_string NOT LIKE '%s3cr3t-cluster-tok-xyz%' THEN 'REDACTED' ELSE 'EXPOSED' END
+FROM duckdb_secrets()
+WHERE type = 'quack_mesh_peer' AND name = 'quack_mesh_cluster_token';
+----
+quack_mesh_peer	REDACTED
+
+# mesh_status() surfaces dns_domain, dns_port, dns_trust
+query TIT
+SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
+----
+mesh.local	9501	tofu
+
+# mesh_doctor() includes dns_resolver check when dns_domain is configured
+query I
+SELECT count(*) FROM mesh_doctor() WHERE check_name = 'dns_resolver';
+----
+1
+
+# ---------------------------------------------------------------------------
+# 3. Collision-free peer secret names for hyphenated vs underscore IDs
+# ---------------------------------------------------------------------------
+statement ok
+SELECT * FROM mesh_link_add('plant-17', 'quack:plant-17.mesh.local:9501', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok-hyphen');
+
+statement ok
+SELECT * FROM mesh_link_add('plant_17', 'quack:plant_17.mesh.local:9501', 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', token := 'tok-underscore');
+
+query I
+SELECT count(DISTINCT name) FROM duckdb_secrets()
+WHERE type = 'quack_mesh_peer' AND name LIKE 'quack_mesh_in_plant%17%';
+----
+2
+
+query I
+SELECT count(DISTINCT secret_name) FROM _quack_mesh.links
+WHERE peer_id IN ('plant-17', 'plant_17');
+----
+2
+
+# ---------------------------------------------------------------------------
+# 4. Restart persistence via persistent DB file (load + zero-arg CALL mesh_up())
+# ---------------------------------------------------------------------------
+statement ok
+CALL mesh_down();
+
+load __TEST_DIR__/dns_flat_restart.db
+
+statement ok
+CALL mesh_up(
+    node_id := 'hub-eu',
+    listen := '',
+    advertise := 'quack:hub-eu.mesh.local:9501',
+    dns_domain := 'Mesh.Local.',
+    dns_port := 9502,
+    dns_srv := true,
+    dns_srv_name := '_quack-mesh._tcp.mesh.local',
+    cluster_token := 'persist-tok-999'
+);
+
+statement ok
+CALL mesh_down();
+
+restart
+
+statement ok
+CALL mesh_up();
+
+query TITBTI
+SELECT dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, pull_interval_ms
+FROM _quack_mesh.config;
+----
+mesh.local	9502	tofu	true	_quack-mesh._tcp.mesh.local	0
+
+query TT
+SELECT type, CASE WHEN secret_string LIKE '%redacted%' AND secret_string NOT LIKE '%persist-tok-999%' THEN 'REDACTED' ELSE 'EXPOSED' END
+FROM duckdb_secrets()
+WHERE type = 'quack_mesh_peer' AND name = 'quack_mesh_cluster_token';
+----
+quack_mesh_peer	REDACTED
+
+query TIT
+SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
+----
+mesh.local	9502	tofu

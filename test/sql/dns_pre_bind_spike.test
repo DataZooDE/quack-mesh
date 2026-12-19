@@ -99,13 +99,25 @@ MESH_OWNER_UNREACHABLE
 statement ok
 ROLLBACK;
 
+# 13. Cold remote INSERT target catalog (ins.qualified_name.Catalog())
+statement error
+INSERT INTO "plant-28".main.t VALUES (1);
+----
+MESH_OWNER_UNREACHABLE
+
+# 14. Cold remote CREATE TABLE AS target catalog (s.info->GetQualifiedName().Catalog())
+statement error
+CREATE TABLE "plant-29".main.summary AS SELECT 1 AS id;
+----
+MESH_OWNER_UNREACHABLE
+
 # Confirm catalogs are actually attached in duckdb_databases()
 query I
 SELECT count(*) FROM duckdb_databases()
 WHERE database_name IN (
     'peer_unattached', 'plant-17', 'plant-18', 'plant-19', 'plant-20',
     'plant-21', 'plant-22', 'plant-23', 'plant-24', 'plant-25', 'plant-26',
-    'plant-27'
+    'plant-27', 'plant-28', 'plant-29'
 ) AND type = 'mesh';
 ----
-12
+14

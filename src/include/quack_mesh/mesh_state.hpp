@@ -30,6 +30,7 @@ struct MeshPeerLink {
 	string state = "UP";
 	string inbound_token;
 	string outbound_token;
+	string source = "paired"; // "paired" | "dns" | "srv"
 	double rtt_ms = 0.0;
 	double mbps = 0.0;
 	bool metrics_initialized = false;
@@ -121,6 +122,14 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	string auth_mode = "mesh_key";
 	string server_internal_token;
 
+	// Flat-mesh DNS mode configuration (Tailscale MagicDNS / Kubernetes CoreDNS)
+	string dns_domain;
+	uint16_t dns_port = 9494;
+	string dns_trust = "auto"; // "auto" | "oauth" | "tofu" | "dns_txt" | "network"
+	bool dns_srv = false;
+	string dns_srv_name;
+	string cluster_token; // stored redacted in DuckDB SecretManager (quack_mesh_peer)
+
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> identity_keys;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
@@ -195,6 +204,7 @@ void DeletePeerSecrets(ClientContext &context, MeshInstanceState &state, const s
 
 void PersistInviteSecret(ClientContext &context, MeshInstanceState &state, const MeshInviteRecord &inv);
 void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, const MeshPendingPeer &pending);
+void PersistClusterTokenSecret(ClientContext &context, MeshInstanceState &state);
 
 /// SQL table persistence helpers (serialized via state.db_write_mu).
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms);
