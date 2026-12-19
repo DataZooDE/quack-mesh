@@ -1,0 +1,138 @@
+# name: test/sql/m3_federated_planner.test
+# description: QM-10/11/12/13 mesh_bloom_contains, optimizer fragment collapsing, partial agg pushdown, IN-list/Bloom semi-join, settings
+# group: [quack_mesh]
+
+require quack_mesh
+
+# Extension settings exist and can be configured
+statement ok
+SET mesh_inline_limit = 4194304;
+
+statement ok
+SET mesh_in_list_max = 50000;
+
+statement ok
+SET mesh_max_inflight = 16;
+
+# mesh_bloom_contains scalar function handles NULL and rejects invalid blobs
+query T
+SELECT mesh_bloom_contains(NULL::BLOB, 'MAT-000001') IS NULL;
+----
+true
+
+statement error
+SELECT mesh_bloom_contains('\x00\x01\x02'::BLOB, 'MAT-000001');
+----
+Invalid
+
+statement error
+SELECT mesh_bloom_contains(''::BLOB, 'MAT-000001');
+----
+Invalid
+
+# Setup local node and two mesh catalogs for fragment planner tests
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 2 SECOND);
+
+statement ok
+CREATE TABLE main.orders (id INTEGER, grp VARCHAR, qty DOUBLE);
+
+statement ok
+INSERT INTO main.orders VALUES
+    (1, 'A', 10.0),
+    (2, 'A', 20.0),
+    (3, 'B', 30.0),
+    (4, 'B', 40.0),
+    (5, 'C', 50.0);
+
+statement ok
+CREATE TABLE main.small_keys AS SELECT id FROM range(1, 4) t(id);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_r1 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_r2 (TYPE mesh);
+
+# Single-owner subtree collapse + EXPLAIN annotation
+query TT
+EXPLAIN SELECT grp, count(*)::BIGINT, sum(qty) FROM hub_r1.main.orders WHERE id >= 2 GROUP BY grp;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*hub.*
+
+query TIR
+SELECT grp, count(*)::BIGINT, sum(qty)
+FROM hub_r1.main.orders
+WHERE id >= 2
+GROUP BY grp
+ORDER BY grp;
+----
+A	1	20.0
+B	2	70.0
+C	1	50.0
+
+# UNION ALL partial aggregate pushdown (COUNT, SUM, MIN, MAX, AVG)
+query TT
+EXPLAIN
+SELECT grp, count(*)::BIGINT, sum(qty), min(qty), max(qty), avg(qty)
+FROM (
+    SELECT grp, qty FROM hub_r1.main.orders
+    UNION ALL
+    SELECT grp, qty FROM hub_r2.main.orders
+) u
+GROUP BY grp;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*MeshFragmentScan.*GROUP BY.*
+
+query TIRRRR
+SELECT grp, count(*)::BIGINT, sum(qty), min(qty), max(qty), avg(qty)
+FROM (
+    SELECT grp, qty FROM hub_r1.main.orders
+    UNION ALL
+    SELECT grp, qty FROM hub_r2.main.orders
+) u
+GROUP BY grp
+ORDER BY grp;
+----
+A	4	60.0	10.0	20.0	15.0
+B	4	140.0	30.0	40.0	35.0
+C	2	100.0	50.0	50.0	50.0
+
+# Semi-join reduction: IN-list when keys <= mesh_in_list_max
+query IR
+SELECT o.id, o.qty
+FROM hub_r1.main.orders o
+JOIN main.small_keys k USING (id)
+ORDER BY o.id;
+----
+1	10.0
+2	20.0
+3	30.0
+
+# Semi-join reduction: Bloom filter when keys > mesh_in_list_max
+statement ok
+CREATE TABLE main.orders_big AS SELECT i AS id, 10.0::DOUBLE AS qty FROM range(1, 1001) t(i);
+
+statement ok
+SET mesh_in_list_max = 2;
+
+query TT
+EXPLAIN
+SELECT count(*)::BIGINT, sum(o.qty)
+FROM hub_r1.main.orders_big o
+JOIN main.small_keys k USING (id);
+----
+physical_plan	<REGEX>:(?is).*bloom.*
+
+query IR
+SELECT count(*)::BIGINT, sum(o.qty)
+FROM hub_r1.main.orders_big o
+JOIN main.small_keys k USING (id);
+----
+3	30.0
+
+statement ok
+SET mesh_in_list_max = 50000;
+
+statement ok
+CALL mesh_down();

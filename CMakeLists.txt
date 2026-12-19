@@ -38,6 +38,7 @@ set(EXTENSION_SOURCES
     src/control/gossip_agent.cpp
     src/control/control_functions.cpp
     src/exec/mesh_exec.cpp
+    src/planner/mesh_optimizer.cpp
     src/storage/mesh_storage.cpp
     src/quack_mesh_extension.cpp
 )
