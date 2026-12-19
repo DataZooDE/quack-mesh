@@ -1557,7 +1557,8 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 	} catch (std::exception &ex) {
 		const string msg = ex.what();
 		if (msg.find("MESH_SCHEMA_CHANGED") != string::npos || msg.find("MESH_REVOKED") != string::npos ||
-		    msg.find("MESH_AUTHZ_DENIED") != string::npos || route.size() < 2) {
+		    msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_AUTHN_FAILED") != string::npos ||
+		    msg.find("MESH_BAD_SIGNATURE") != string::npos || route.size() < 2) {
 			throw;
 		}
 		MarkLinkSuspect(db, state, route[1]);

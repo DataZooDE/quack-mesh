@@ -33,6 +33,27 @@ SELECT * FROM hub_remote.main.items;
 ----
 MESH_AUTHN_FAILED
 
+# SET mesh_auth_mode = 'quack_oauth' is honored by mesh_up when auth_mode arg is omitted
+statement ok
+CALL mesh_down();
+
+statement ok
+DROP SCHEMA IF EXISTS _quack_mesh CASCADE;
+
+statement ok
+SET mesh_auth_mode = 'quack_oauth';
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
+
+statement error
+SELECT * FROM hub_remote.main.items;
+----
+MESH_AUTHN_FAILED
+
+statement ok
+SET mesh_auth_mode = 'mesh_key';
+
 # Switch to mesh_key mode and verify mesh_allow_writes = false blocks remote writes
 statement ok
 CALL mesh_down();

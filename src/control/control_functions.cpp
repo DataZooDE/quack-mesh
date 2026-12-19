@@ -1,4 +1,5 @@
 #include "quack_mesh/control_functions.hpp"
+#include "quack_mesh/auth_bridge_core.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
@@ -505,7 +506,18 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const string req_listen = GetStringParam(input, "listen");
 	const string req_advertise = GetStringParam(input, "advertise");
 	const string req_join = GetStringParam(input, "join");
-	const string req_auth_mode = GetStringParam(input, "auth_mode", "mesh_key");
+	const bool has_auth_mode_param =
+	    input.named_parameters.find(Identifier("auth_mode")) != input.named_parameters.end() &&
+	    !input.named_parameters.at(Identifier("auth_mode")).IsNull();
+	const string req_auth_mode =
+	    has_auth_mode_param ? GetStringParam(input, "auth_mode", "mesh_key")
+	                        : GetMeshConfigString(context, "mesh_auth_mode", "mesh_key");
+	quack_mesh::AuthMode parsed_auth_mode = quack_mesh::AuthMode::MESH_KEY;
+	if (!quack_mesh::ParseAuthMode(req_auth_mode, parsed_auth_mode)) {
+		throw InvalidInputException("mesh_up: invalid auth_mode '%s' (expected 'mesh_key' or 'quack_oauth')",
+		                            req_auth_mode);
+	}
+	const string canonical_auth_mode = quack_mesh::AuthModeToString(parsed_auth_mode);
 	const string ssl_cert = GetStringParam(input, "ssl_cert_file");
 	const string ssl_key = GetStringParam(input, "ssl_key_file");
 	const string ssl_ca = GetStringParam(input, "ssl_ca_file");
@@ -515,6 +527,14 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	ResolveStateCatalog(context, state, req_catalog);
 	state.disable_ssl = req_disable_ssl;
 	state.ssl_ca_file = ssl_ca;
+	if (!state.ssl_ca_file.empty()) {
+		EnsureQuackExtensionLoaded(*context.db);
+		Connection ca_conn(*context.db);
+		ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
+		              "; SET GLOBAL enable_server_cert_verification = true;");
+		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
+		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
+	}
 	state.started_at_ms = NowEpochMs();
 	auto pi_it = input.named_parameters.find(Identifier("pull_interval"));
 	if (pi_it != input.named_parameters.end() && !pi_it->second.IsNull()) {
@@ -549,9 +569,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			if (!req_advertise.empty()) {
 				state.advertise = req_advertise;
 			}
-			if (input.named_parameters.find(Identifier("auth_mode")) != input.named_parameters.end()) {
-				state.auth_mode = req_auth_mode;
-			}
+			state.auth_mode = canonical_auth_mode;
 			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
 			if (loaded && state.node_id != req_node_id) {
@@ -568,7 +586,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			state.advertise = req_advertise.empty() ? req_listen : req_advertise;
 			state.epoch = 1;
 			state.lsa_seq = 0;
-			state.auth_mode = req_auth_mode;
+			state.auth_mode = canonical_auth_mode;
 			state.identity_pubkey_b64 = quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(),
 			                                                        state.identity_keys.public_key.size());
 			state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
@@ -1377,7 +1395,7 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("advertise"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("join"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("state_catalog"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
-		sig.AddKeywordOnly(Identifier("auth_mode"), LogicalType::VARCHAR, Value("mesh_key"));
+		sig.AddKeywordOnly(Identifier("auth_mode"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("disable_ssl"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		sig.AddKeywordOnly(Identifier("ssl_cert_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("ssl_key_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));

@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <functional>
+#include <random>
 #include <vector>
 
 namespace duckdb {
@@ -189,6 +191,13 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 	state.owner_db = &db;
 	state.stop_gossip.store(false);
 	state.gossip_thread = std::thread([&db, &state]() {
+		std::random_device rd;
+		uint64_t seed = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			seed ^= std::hash<string>{}(state.node_id);
+		}
+		std::mt19937_64 rng(seed);
 		// Short initial delay so newly joined nodes discover multi-hop topology quickly.
 		{
 			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
@@ -201,10 +210,10 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 				std::lock_guard<std::mutex> guard(state.mu);
 				interval_ms = std::max<int64_t>(200, state.pull_interval_ms);
 			}
-			// +/- 15% deterministic/fast jitter to prevent 20-node gossip herd synchronization
+			// +/- 15% per-node decorrelated jitter to prevent 20-node gossip herd synchronization
 			const int64_t jitter_span = std::max<int64_t>(interval_ms / 7, 1);
-			const int64_t jitter = (NowEpochMs() % (2 * jitter_span + 1)) - jitter_span;
-			const int64_t wait_ms = std::max<int64_t>(200, interval_ms + jitter);
+			std::uniform_int_distribution<int64_t> dist(-jitter_span, jitter_span);
+			const int64_t wait_ms = std::max<int64_t>(200, interval_ms + dist(rng));
 			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
 			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
 			                         [&]() { return state.stop_gossip.load(); });

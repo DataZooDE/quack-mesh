@@ -400,7 +400,8 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 		    err_msg.find("Transferred a partial file") != string::npos) {
 			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
 		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
+		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
 			throw InvalidInputException("%s", err_msg);
 		}
 
@@ -657,7 +658,8 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 		    err_msg.find("Transferred a partial file") != string::npos) {
 			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
 		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
+		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
 			throw InvalidInputException("%s", err_msg);
 		}
 		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
@@ -839,6 +841,7 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 		return;
 	}
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	for (const auto &w : writes) {
 		try {
 			ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);

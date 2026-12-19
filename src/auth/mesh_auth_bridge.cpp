@@ -1,6 +1,7 @@
 #include "quack_mesh/mesh_auth_bridge.hpp"
 #include "quack_mesh/auth_bridge_core.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -62,7 +63,9 @@ bool MatchObjectPattern(const string &pattern, const string &object_name) {
 	}
 	if (p.size() >= 2 && p.substr(p.size() - 2) == ".*") {
 		const string prefix = p.substr(0, p.size() - 1); // "schema."
-		return o.rfind(prefix, 0) == 0;
+		if (o.rfind(prefix, 0) == 0) {
+			return true;
+		}
 	}
 	// Match unqualified table against schema.table or vice versa if object_name has catalog prefix
 	const auto dot_o = o.find('.');
@@ -176,7 +179,8 @@ void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &st
 		}
 	}
 	if (objects.empty()) {
-		return;
+		// Require an explicit wildcard policy match when no table object was extracted (e.g. table functions).
+		objects.push_back("*");
 	}
 
 	string sub;
@@ -185,11 +189,33 @@ void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &st
 		throw InvalidInputException("MESH_AUTHN_FAILED: malformed JWT claims payload");
 	}
 
-	const string policy_table = ResolvePolicyTable(conn);
-	auto pres = conn.Query("SELECT subject, any_scope, actions, object_pattern, allow FROM " + policy_table +
+	const string raw_policy_table = ResolvePolicyTable(conn);
+	vector<string> pt_parts;
+	{
+		std::istringstream iss(raw_policy_table);
+		string seg;
+		while (std::getline(iss, seg, '.')) {
+			if (seg.empty()) {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: invalid policy_table '%s'", raw_policy_table);
+			}
+			pt_parts.push_back(QuoteMeshSqlIdentifier(seg));
+		}
+	}
+	if (pt_parts.empty() || pt_parts.size() > 3) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: invalid policy_table '%s'", raw_policy_table);
+	}
+	string quoted_policy_table;
+	for (size_t i = 0; i < pt_parts.size(); ++i) {
+		if (i > 0) {
+			quoted_policy_table += ".";
+		}
+		quoted_policy_table += pt_parts[i];
+	}
+
+	auto pres = conn.Query("SELECT subject, any_scope, actions, object_pattern, allow FROM " + quoted_policy_table +
 	                       " ORDER BY priority ASC");
 	if (pres->HasError()) {
-		throw InvalidInputException("MESH_AUTHZ_DENIED: failed to read policy table '%s': %s", policy_table,
+		throw InvalidInputException("MESH_AUTHZ_DENIED: failed to read policy table '%s': %s", raw_policy_table,
 		                            pres->GetError());
 	}
 
