@@ -6,53 +6,125 @@ federated joins, Tailscale-style pairing and control, and delegated
 authentication/authorization via
 [`quack-oauth`](https://github.com/DataZooDE/quack-oauth).
 
-> **Status:** Early development (scaffold).
-
 ## Highlights
 
 - **Tailscale-style onboarding & control:** Start a node with `mesh_up(...)`,
   mint one-time or reusable pre-auth invite tokens with `mesh_invite(...)`,
   join in one call with `mesh_join('qmesh-join-...')`, optionally require
-  explicit approval (`mesh_approve` / `mesh_revoke`), and inspect health with
-  `mesh_status()`, `mesh_ping()`, and `mesh_doctor()`.
-- **Multi-hop routing without a central daemon:** Link-state pull gossip over
+  explicit approval (`mesh_pending` / `mesh_approve` / `mesh_reject` / `mesh_revoke`),
+  and inspect health with `mesh_status()`, `mesh_ping()`, `mesh_doctor()`, and `mesh_trace()`.
+- **Multi-hop routing without a central daemon:** Jittered link-state pull gossip over
   Quack + coordinator source routing (loop-free, fail-fast with one automatic
   reroute before the first result chunk).
 - **Federated joins with bounded data movement:** Node-qualified names
-  (`node.schema.table`), fragment collapsing, DuckDB runtime join-filter
-  pushdown (IN-lists), Bloom semi-join reduction, and inline small-side
-  shipping.
-- **Single-owner idempotent writes:** DML/DDL routed to the table owner with
-  query-ID deduplication.
-- **Composable security:** Node identity & envelope signing via Ed25519; user
-  authentication (OIDC/JWT) and SQL authorization factored out to `quack-oauth`.
+  (`node.schema.table`), single-owner subtree collapsing (`MeshFragmentScan`),
+  `UNION ALL` partial-aggregate pushdown, runtime IN-list and 1%-FPR Bloom
+  semi-join reduction (`mesh_bloom_contains`), and cost-based planning.
+- **Single-owner idempotent writes:** `INSERT`, `UPDATE`, `DELETE`, and `CTAS`
+  routed atomically to the table owner with query-ID deduplication (`> 4 MiB` staged
+  via `mesh_tmp`).
+- **Composable security:** Node identity & envelope signing via Ed25519, link
+  TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`), and user OIDC/JWT
+  authentication & SQL policy authorization delegated to `quack-oauth`.
 
-## Quick example (target UX)
+## Quick Example
 
 ```sql
--- On hub
+-- 1. On hub (use a persistent DuckDB file + secret_directory for restarts)
+LOAD httpfs;
+LOAD quack;
 LOAD quack_mesh;
-CALL mesh_up(node_id := 'hub', listen := 'quack:0.0.0.0:9494');
-SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE);
--- -> qmesh-join-v1-...
 
--- On plant_17 (even behind a relay)
+CALL mesh_up(
+    node_id := 'hub',
+    listen := 'quack:0.0.0.0:9494',
+    advertise := 'quack:hub.internal:9494'
+);
+
+-- Mint an auto-approved invite (or omit auto_approve and use mesh_pending/mesh_approve)
+SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE, auto_approve := true);
+
+-- 2. On plant_17 (in another DuckDB instance; can be behind a relay)
+LOAD httpfs;
+LOAD quack;
 LOAD quack_mesh;
-CALL mesh_up(node_id := 'plant_17', listen := 'quack:0.0.0.0:9494',
-             join := 'qmesh-join-v1-...');
 
--- From any node in the mesh
+CALL mesh_up(
+    node_id := 'plant_17',
+    listen := 'quack:0.0.0.0:9494',
+    advertise := 'quack:plant_17.internal:9494',
+    join := 'qmesh-join-v1-...'
+);
+
+-- Interactive approval alternative (if auto_approve := false):
+-- FROM mesh_pending();
+-- CALL mesh_approve('plant_17');
+
+-- 3. Federated query from hub (paired peers auto-attach as TYPE mesh catalogs)
 SELECT m.matnr, m.maktx, sum(o.qty) AS qty
 FROM   plant_17.mes.orders o
 JOIN   hub.sap.mara       m USING (matnr)
 WHERE  m.mtart = 'FERT'
 GROUP  BY ALL;
 
--- Diagnostics
+-- 4. Diagnostics & zero-argument restart
 FROM mesh_status();
+FROM mesh_nodes();
+FROM mesh_links();
 FROM mesh_routes();
+FROM mesh_doctor();
 FROM mesh_ping('plant_17');
 ```
+
+Restarting a persistent node later only requires:
+
+```sql
+CALL mesh_up();
+```
+
+> **Persistence & Backups:** Node state lives in `_quack_mesh.*` tables inside
+> `state_catalog` (default: active catalog; pass `state_catalog := '...'` if
+> using `:memory:` with an attached persistent database), while Ed25519 private
+> keys and link tokens are stored in DuckDB's `SecretManager` (`secret_directory`).
+> Back up both the database file and `secret_directory` together.
+
+## SQL Reference
+
+### Control & Diagnostics Functions
+
+| Function | Description |
+|---|---|
+| `mesh_up(node_id, listen, advertise, join, state_catalog, auth_mode, disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval)` | Bootstrap or zero-arg restart (`CALL mesh_up()`). |
+| `mesh_down()` | Stop background gossip and Quack listener. |
+| `mesh_invite(ttl, reusable, ephemeral, auto_approve, tags, max_uses)` | Mint signed `qmesh-join-v1-...` invite token. |
+| `mesh_join(token)` | Pair with an inviter using an invite token. |
+| `mesh_pending()` | List peers awaiting approval. |
+| `mesh_approve(node_id)` / `mesh_reject(node_id)` | Approve or reject a pending peer. |
+| `mesh_revoke(node_id, reason)` | Publish signed revocation for a peer. |
+| `mesh_rotate_key()` | Rotate local Ed25519 identity keypair (24h grace window for `prev_pubkey`). |
+| `mesh_link_add(peer_id, uri, pubkey, token)` / `mesh_link_drop(peer_id)` | Manually manage a direct peer link. |
+| `mesh_status()` / `mesh_doctor()` | Inspect node health and run readiness diagnostics. |
+| `mesh_nodes()` / `mesh_links()` / `mesh_routes()` | Inspect discovered mesh nodes, direct links, and Dijkstra routes. |
+| `mesh_ping(node_id, count)` | Measure round-trip latency to a node. |
+| `mesh_last_query_info()` / `mesh_trace(qid)` | Inspect last federated query metrics and per-hop traces. |
+| `mesh_bloom_contains(blob, key)` | Scalar Bloom filter membership predicate (`quack_mesh::BloomFilter`). |
+| `quack_mesh_version()` | Return extension version string. |
+
+### Configuration Settings
+
+| Setting | Default | Description |
+|---|---|---|
+| `mesh_inline_limit` | `4194304` (4 MiB) | Max bytes for inline `VALUES` / semi-join predicates. |
+| `mesh_in_list_max` | `50000` | Distinct key threshold before switching from `IN (...)` to Bloom semi-join. |
+| `mesh_max_inflight` | `16` | Max concurrent remote fragment scans. |
+| `mesh_auth_mode` | `'mesh_key'` | Default auth mode (`'mesh_key'` or `'quack_oauth'`). |
+| `mesh_principal_token` | `''` | Caller OIDC/JWT bearer token forwarded in `quack_oauth` mode. |
+| `mesh_allow_writes` | `true` | Allow remote writes in `mesh_key` mode. |
+
+### Supported Statements on Remote `TYPE mesh` Catalogs
+
+- **Reads:** `SELECT`, `WHERE`, `JOIN` (co-located and cross-node), `GROUP BY` / aggregates, `UNION ALL` (with partial-aggregate pushdown), `ORDER BY`, `LIMIT`, `EXPLAIN`.
+- **Single-Owner Writes:** `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`). Multi-node writes in one transaction and `RETURNING` are rejected.
 
 ## Building & Testing
 

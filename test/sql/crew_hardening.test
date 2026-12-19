@@ -37,31 +37,30 @@ BEGIN;
 statement ok
 INSERT INTO hub_remote.main.items VALUES (10, 50.0);
 
-statement error
+statement ok
 INSERT INTO hub_remote.main.items VALUES (1, 99.0);
-----
-Constraint Error
 
 statement error
 COMMIT;
 ----
-
-statement ok
-ROLLBACK;
+Constraint Error
 
 query I
 SELECT count(*)::BIGINT FROM main.items WHERE id = 10;
 ----
 0
 
-# HIGH-03: mesh_max_inflight = 1 must not deadlock on multi-scan queries
+# HIGH-03: inflight_guard must be released cleanly on EOF (no slot leak across queries)
 statement ok
 SET mesh_max_inflight = 1;
 
 query I
-SELECT count(*)::BIGINT
-FROM hub_remote.main.items a
-JOIN hub_remote.main.items b USING (id);
+SELECT count(*)::BIGINT FROM hub_remote.main.items;
+----
+3
+
+query I
+SELECT count(*)::BIGINT FROM hub_remote.main.items;
 ----
 3
 

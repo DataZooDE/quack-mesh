@@ -103,6 +103,7 @@ public:
 private:
 	mutable std::mutex tables_mu;
 	case_insensitive_map_t<unique_ptr<MeshTableEntry>> tables;
+	vector<unique_ptr<MeshTableEntry>> retired_tables;
 };
 
 class MeshCatalog : public Catalog {

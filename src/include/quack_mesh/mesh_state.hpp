@@ -95,10 +95,13 @@ struct MeshInstanceState : public ObjectCacheEntry {
 
 	std::mutex mu;
 	std::mutex db_write_mu;
+	std::mutex lifecycle_mu;
 
 	bool initialized = false;
 	bool serving = false;
 	bool disable_ssl = true;
+	string ssl_cert_file;
+	string ssl_key_file;
 	string ssl_ca_file;
 
 	string state_catalog;
@@ -119,6 +122,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	quack_mesh::Ed25519KeyPair identity_keys;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
+	int64_t key_rotated_at_ms = 0;
 	string identity_fingerprint;
 
 	std::unordered_map<string, MeshPeerLink> links;
@@ -186,6 +190,7 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 /// SQL table persistence helpers (serialized via state.db_write_mu).
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms);
 void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
+void UpdateLinkMetricsRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
 void DeleteLinkRow(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
 void PersistInviteRow(DatabaseInstance &db, MeshInstanceState &state, const MeshInviteRecord &inv);
 void UpdateInviteRemainingUses(DatabaseInstance &db, MeshInstanceState &state, const string &token_id,

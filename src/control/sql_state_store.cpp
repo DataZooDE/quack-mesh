@@ -197,7 +197,17 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "config") +
 	                 " (node_id VARCHAR PRIMARY KEY, listen VARCHAR NOT NULL, advertise VARCHAR NOT NULL, "
 	                 "epoch BIGINT NOT NULL, pubkey VARCHAR NOT NULL, prev_pubkey VARCHAR, "
-	                 "auth_mode VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL)");
+	                 "auth_mode VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL, "
+	                 "disable_ssl BOOLEAN NOT NULL DEFAULT true, ssl_cert_file VARCHAR, ssl_key_file VARCHAR, "
+	                 "ssl_ca_file VARCHAR, pull_interval_ms BIGINT NOT NULL DEFAULT 5000, "
+	                 "key_rotated_at_ms BIGINT NOT NULL DEFAULT 0)");
+	const string cfg_tbl = QualifiedMeshTable(state, "config");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS disable_ssl BOOLEAN DEFAULT true");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_cert_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_key_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_ca_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS pull_interval_ms BIGINT DEFAULT 5000");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS key_rotated_at_ms BIGINT DEFAULT 0");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
@@ -349,14 +359,30 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms) {
 	const string tbl = QualifiedMeshTable(state, "config");
-	ExecWriteSql(db, state, "DELETE FROM " + tbl);
 	const string prev_sql = state.prev_identity_pubkey_b64.empty() ? "NULL" : SqlQuote(state.prev_identity_pubkey_b64);
+	const string cert_sql = state.ssl_cert_file.empty() ? "NULL" : SqlQuote(state.ssl_cert_file);
+	const string key_sql = state.ssl_key_file.empty() ? "NULL" : SqlQuote(state.ssl_key_file);
+	const string ca_sql = state.ssl_ca_file.empty() ? "NULL" : SqlQuote(state.ssl_ca_file);
 	const string sql = StringUtil::Format(
-	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at) "
-	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s)",
-	    tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
+	    "BEGIN TRANSACTION; DELETE FROM %s; "
+	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
+	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms) "
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld); COMMIT;",
+	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
-	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)));
+	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)),
+	    state.disable_ssl ? "true" : "false", cert_sql, key_sql, ca_sql,
+	    static_cast<long long>(state.pull_interval_ms), static_cast<long long>(state.key_rotated_at_ms));
+	ExecWriteSql(db, state, sql);
+}
+
+void UpdateLinkMetricsRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link) {
+	const string tbl = QualifiedMeshTable(state, "links");
+	const string last_ok_sql =
+	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
+	const string sql = StringUtil::Format(
+	    "UPDATE %s SET state = %s, rtt_ms = %f, mbps = %f, failures = %d, last_ok = %s WHERE peer_id = %s",
+	    tbl, SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql, SqlQuote(link.peer_id));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -433,12 +459,17 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa) {
 	const string tbl = QualifiedMeshTable(state, "lsa");
 	const string sql = StringUtil::Format(
-	    "INSERT OR REPLACE INTO %s "
+	    "INSERT INTO %s "
 	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, received_at, rx_seq) "
-	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, TIMESTAMP %s, %lld)",
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
+	    "ON CONFLICT (node_id) DO UPDATE SET "
+	    "epoch = excluded.epoch, seq = excluded.seq, links_json = excluded.links_json, "
+	    "catalog_digest = excluded.catalog_digest, stats_digest = excluded.stats_digest, "
+	    "pubkey = excluded.pubkey, received_at = excluded.received_at, rx_seq = excluded.rx_seq "
+	    "WHERE excluded.epoch > %s.epoch OR (excluded.epoch = %s.epoch AND excluded.seq > %s.seq)",
 	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
 	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
-	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq));
+	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
 	ExecWriteSql(db, state, sql);
 }
 
@@ -478,13 +509,16 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	auto cfg_res = ExecReadSql(
-	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode FROM " +
+	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, "
+	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
+	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0) FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
 		return false;
 	}
 
+	std::lock_guard<std::mutex> state_guard(state.mu);
 	state.node_id = cfg_chunk->GetValue(0, 0).ToString();
 	state.listen = cfg_chunk->GetValue(1, 0).ToString();
 	state.advertise = cfg_chunk->GetValue(2, 0).ToString();
@@ -492,6 +526,12 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.identity_pubkey_b64 = cfg_chunk->GetValue(4, 0).ToString();
 	state.prev_identity_pubkey_b64 = cfg_chunk->GetValue(5, 0).IsNull() ? "" : cfg_chunk->GetValue(5, 0).ToString();
 	state.auth_mode = cfg_chunk->GetValue(6, 0).ToString();
+	state.disable_ssl = cfg_chunk->GetValue(7, 0).GetValue<bool>();
+	state.ssl_cert_file = cfg_chunk->GetValue(8, 0).IsNull() ? "" : cfg_chunk->GetValue(8, 0).ToString();
+	state.ssl_key_file = cfg_chunk->GetValue(9, 0).IsNull() ? "" : cfg_chunk->GetValue(9, 0).ToString();
+	state.ssl_ca_file = cfg_chunk->GetValue(10, 0).IsNull() ? "" : cfg_chunk->GetValue(10, 0).ToString();
+	state.pull_interval_ms = std::max<int64_t>(200, cfg_chunk->GetValue(11, 0).GetValue<int64_t>());
+	state.key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
 
 	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, state.identity_keys)) {
 		throw InvalidInputException(
@@ -501,8 +541,10 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
 
 	state.links.clear();
-	auto links_res = ExecReadSql(db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures FROM " +
-	                                     QualifiedMeshTable(state, "links"));
+	auto links_res = ExecReadSql(
+	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0) "
+	        "FROM " +
+	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
 			MeshPeerLink link;
@@ -514,6 +556,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.rtt_ms = chunk->GetValue(5, r).GetValue<double>();
 			link.mbps = chunk->GetValue(6, r).GetValue<double>();
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
+			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
 			state.links[link.peer_id] = std::move(link);
 		}
 	}
@@ -641,10 +684,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	state.initialized = true;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		RecomputeRoutingTableLocked(state);
-	}
+	RecomputeRoutingTableLocked(state);
 	return true;
 }
 

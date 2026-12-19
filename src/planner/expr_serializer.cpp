@@ -1,0 +1,316 @@
+#include "quack_mesh/expr_serializer.hpp"
+#include "quack_mesh/mesh_exec.hpp"
+
+#include "duckdb/common/enums/expression_type.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/planner/expression/bound_aggregate_expression.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_cast_expression.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "duckdb/planner/expression/bound_operator_expression.hpp"
+
+namespace duckdb {
+
+bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, string &sql_out) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF: {
+		const auto &ref = expr.Cast<BoundColumnRefExpression>();
+		auto it = bindings.find(ref.Binding());
+		if (it == bindings.end()) {
+			return false;
+		}
+		sql_out = it->second.sql_name;
+		return true;
+	}
+	case ExpressionClass::BOUND_CONSTANT: {
+		const auto &c = expr.Cast<BoundConstantExpression>();
+		sql_out = FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
+		return true;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		const auto &children = conj.GetChildren();
+		if (children.empty()) {
+			return false;
+		}
+		const string op = (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) ? " AND " : " OR ";
+		string out = "(";
+		for (size_t i = 0; i < children.size(); ++i) {
+			string part;
+			if (!TryDeparseBoundExpr(*children[i], bindings, part)) {
+				return false;
+			}
+			if (i > 0) {
+				out += op;
+			}
+			out += part;
+		}
+		out += ")";
+		sql_out = std::move(out);
+		return true;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		const auto &op = expr.Cast<BoundOperatorExpression>();
+		const auto &children = op.GetChildren();
+		const auto etype = expr.GetExpressionType();
+		if (etype == ExpressionType::OPERATOR_IS_NULL && children.size() == 1) {
+			string child_sql;
+			if (!TryDeparseBoundExpr(*children[0], bindings, child_sql)) {
+				return false;
+			}
+			sql_out = "(" + child_sql + " IS NULL)";
+			return true;
+		}
+		if (etype == ExpressionType::OPERATOR_IS_NOT_NULL && children.size() == 1) {
+			string child_sql;
+			if (!TryDeparseBoundExpr(*children[0], bindings, child_sql)) {
+				return false;
+			}
+			sql_out = "(" + child_sql + " IS NOT NULL)";
+			return true;
+		}
+		if (etype == ExpressionType::OPERATOR_NOT && children.size() == 1) {
+			string child_sql;
+			if (!TryDeparseBoundExpr(*children[0], bindings, child_sql)) {
+				return false;
+			}
+			sql_out = "(NOT " + child_sql + ")";
+			return true;
+		}
+		if ((etype == ExpressionType::COMPARE_IN || etype == ExpressionType::COMPARE_NOT_IN) &&
+		    children.size() >= 2) {
+			string lhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs)) {
+				return false;
+			}
+			string out = "(" + lhs + (etype == ExpressionType::COMPARE_NOT_IN ? " NOT IN (" : " IN (");
+			for (size_t i = 1; i < children.size(); ++i) {
+				string item;
+				if (!TryDeparseBoundExpr(*children[i], bindings, item)) {
+					return false;
+				}
+				if (i > 1) {
+					out += ", ";
+				}
+				out += item;
+			}
+			out += "))";
+			sql_out = std::move(out);
+			return true;
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &fn = expr.Cast<BoundFunctionExpression>();
+		if (BoundComparisonExpression::IsComparison(expr)) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(BoundComparisonExpression::Left(fn), bindings, lhs) ||
+			    !TryDeparseBoundExpr(BoundComparisonExpression::Right(fn), bindings, rhs)) {
+				return false;
+			}
+			string cmp;
+			switch (expr.GetExpressionType()) {
+			case ExpressionType::COMPARE_EQUAL:
+				cmp = " = ";
+				break;
+			case ExpressionType::COMPARE_NOTEQUAL:
+				cmp = " <> ";
+				break;
+			case ExpressionType::COMPARE_LESSTHAN:
+				cmp = " < ";
+				break;
+			case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+				cmp = " <= ";
+				break;
+			case ExpressionType::COMPARE_GREATERTHAN:
+				cmp = " > ";
+				break;
+			case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+				cmp = " >= ";
+				break;
+			case ExpressionType::COMPARE_DISTINCT_FROM:
+				cmp = " IS DISTINCT FROM ";
+				break;
+			case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
+				cmp = " IS NOT DISTINCT FROM ";
+				break;
+			default:
+				return false;
+			}
+			sql_out = "(" + lhs + cmp + rhs + ")";
+			return true;
+		}
+		if (BoundCastExpression::IsCast(expr)) {
+			string child_sql;
+			if (!TryDeparseBoundExpr(BoundCastExpression::Child(fn), bindings, child_sql)) {
+				return false;
+			}
+			if (BoundCastExpression::IsTryCast(fn)) {
+				sql_out = "TRY_CAST(" + child_sql + " AS " + BoundCastExpression::TargetType(fn).ToString() + ")";
+			} else {
+				sql_out = "CAST(" + child_sql + " AS " + BoundCastExpression::TargetType(fn).ToString() + ")";
+			}
+			return true;
+		}
+		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN ||
+		    expr.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
+			string input_sql, lo_sql, hi_sql;
+			if (!TryDeparseBoundExpr(BoundBetweenExpression::Input(fn), bindings, input_sql) ||
+			    !TryDeparseBoundExpr(BoundBetweenExpression::LowerBound(fn), bindings, lo_sql) ||
+			    !TryDeparseBoundExpr(BoundBetweenExpression::UpperBound(fn), bindings, hi_sql)) {
+				return false;
+			}
+			string op_low = BoundBetweenExpression::LowerInclusive(fn) ? " >= " : " > ";
+			string op_high = BoundBetweenExpression::UpperInclusive(fn) ? " <= " : " < ";
+			string between_sql =
+			    "((" + input_sql + op_low + lo_sql + ") AND (" + input_sql + op_high + hi_sql + "))";
+			if (expr.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
+				between_sql = "(NOT " + between_sql + ")";
+			}
+			sql_out = std::move(between_sql);
+			return true;
+		}
+
+		const string fname = StringUtil::Lower(fn.Function().GetName().GetIdentifierName());
+		const auto &children = fn.GetChildren();
+		if ((fname == "+" || fname == "-" || fname == "*" || fname == "/" || fname == "||") &&
+		    children.size() == 2) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
+			    !TryDeparseBoundExpr(*children[1], bindings, rhs)) {
+				return false;
+			}
+			sql_out = "(" + lhs + " " + fname + " " + rhs + ")";
+			return true;
+		}
+		if (fname == "-" && children.size() == 1) {
+			string child_sql;
+			if (!TryDeparseBoundExpr(*children[0], bindings, child_sql)) {
+				return false;
+			}
+			sql_out = "(-" + child_sql + ")";
+			return true;
+		}
+		if (fname == "~~" && children.size() == 2) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
+			    !TryDeparseBoundExpr(*children[1], bindings, rhs)) {
+				return false;
+			}
+			sql_out = "(" + lhs + " LIKE " + rhs + ")";
+			return true;
+		}
+		if (fname == "!~~" && children.size() == 2) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
+			    !TryDeparseBoundExpr(*children[1], bindings, rhs)) {
+				return false;
+			}
+			sql_out = "(" + lhs + " NOT LIKE " + rhs + ")";
+			return true;
+		}
+		if (fname == "mesh_semi_join_collect") {
+			return false;
+		}
+		string out = fn.Function().GetName().GetIdentifierName() + "(";
+		for (size_t i = 0; i < children.size(); ++i) {
+			string arg;
+			if (!TryDeparseBoundExpr(*children[i], bindings, arg)) {
+				return false;
+			}
+			if (i > 0) {
+				out += ", ";
+			}
+			out += arg;
+		}
+		out += ")";
+		sql_out = std::move(out);
+		return true;
+	}
+	case ExpressionClass::BOUND_AGGREGATE: {
+		const auto &agg = expr.Cast<BoundAggregateExpression>();
+		if (agg.GetFilter()) {
+			return false;
+		}
+		const string fname = StringUtil::Lower(agg.Function().GetName().GetIdentifierName());
+		const auto &children = agg.GetChildren();
+		if (fname == "count_star" && children.empty()) {
+			sql_out = "COUNT(*)";
+			return true;
+		}
+		if (children.size() != 1) {
+			return false;
+		}
+		string arg;
+		if (!TryDeparseBoundExpr(*children[0], bindings, arg)) {
+			return false;
+		}
+		const string dist = agg.IsDistinct() ? "DISTINCT " : "";
+		sql_out = StringUtil::Upper(agg.Function().GetName().GetIdentifierName()) + "(" + dist + arg + ")";
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+bool TrySerializeBoundExprToSql(const Expression &expr, const vector<ColumnIndex> &column_ids,
+                                const vector<string> &table_columns, string &sql_out) {
+	BindingMap bm;
+	// Populate BindingMap for any BoundColumnRefExpression in expr
+	auto populate = [&](auto &self, const Expression &e) -> void {
+		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			const auto &ref = e.Cast<BoundColumnRefExpression>();
+			const auto col_idx = ref.Binding().column_index;
+			if (col_idx < column_ids.size()) {
+				const auto primary = column_ids[col_idx].GetPrimaryIndex();
+				if (primary == COLUMN_IDENTIFIER_ROW_ID) {
+					bm[ref.Binding()] = {"rowid", LogicalType::ROW_TYPE};
+				} else if (primary < table_columns.size()) {
+					bm[ref.Binding()] = {QuoteMeshSqlIdentifier(table_columns[primary]), ref.GetReturnType()};
+				}
+			}
+			return;
+		}
+		switch (e.GetExpressionClass()) {
+		case ExpressionClass::BOUND_CONJUNCTION:
+			for (const auto &c : e.Cast<BoundConjunctionExpression>().GetChildren()) {
+				if (c) {
+					self(self, *c);
+				}
+			}
+			break;
+		case ExpressionClass::BOUND_OPERATOR:
+			for (const auto &c : e.Cast<BoundOperatorExpression>().GetChildren()) {
+				if (c) {
+					self(self, *c);
+				}
+			}
+			break;
+		case ExpressionClass::BOUND_FUNCTION:
+			for (const auto &c : e.Cast<BoundFunctionExpression>().GetChildren()) {
+				if (c) {
+					self(self, *c);
+				}
+			}
+			break;
+		case ExpressionClass::BOUND_AGGREGATE:
+			for (const auto &c : e.Cast<BoundAggregateExpression>().GetChildren()) {
+				if (c) {
+					self(self, *c);
+				}
+			}
+			break;
+		default:
+			break;
+		}
+	};
+	populate(populate, expr);
+	return TryDeparseBoundExpr(expr, bm, sql_out);
+}
+
+} // namespace duckdb

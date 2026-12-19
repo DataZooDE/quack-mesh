@@ -1,7 +1,9 @@
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/bloom.hpp"
+#include "quack_mesh/expr_serializer.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/quack_transport.hpp"
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
@@ -54,205 +56,6 @@ namespace {
 using Json = nlohmann::json;
 
 inline constexpr idx_t kMaxWriteStageBatchBytes = 4ULL * 1024ULL * 1024ULL;
-
-// ---------------------------------------------------------------------------
-// Complex Filter -> SQL Serializer (for MeshFragmentScan predicate pushdown)
-// ---------------------------------------------------------------------------
-
-bool TrySerializeBoundExprToSql(const Expression &expr, const vector<ColumnIndex> &column_ids,
-                                const vector<string> &table_columns, string &sql_out) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::BOUND_COLUMN_REF: {
-		const auto &col_ref = expr.Cast<BoundColumnRefExpression>();
-		const auto col_idx = col_ref.Binding().column_index;
-		if (col_idx >= column_ids.size()) {
-			return false;
-		}
-		const auto primary = column_ids[col_idx].GetPrimaryIndex();
-		if (primary == COLUMN_IDENTIFIER_ROW_ID) {
-			sql_out = "rowid";
-			return true;
-		}
-		if (primary >= table_columns.size()) {
-			return false;
-		}
-		sql_out = QuoteMeshSqlIdentifier(table_columns[primary]);
-		return true;
-	}
-	case ExpressionClass::BOUND_CONSTANT: {
-		const auto &c = expr.Cast<BoundConstantExpression>();
-		sql_out = FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
-		return true;
-	}
-	case ExpressionClass::BOUND_CONJUNCTION: {
-		const auto &conj = expr.Cast<BoundConjunctionExpression>();
-		const auto &children = conj.GetChildren();
-		if (children.empty()) {
-			return false;
-		}
-		const char *op = (conj.GetExpressionType() == ExpressionType::CONJUNCTION_AND) ? " AND " : " OR ";
-		string parts = "(";
-		for (size_t i = 0; i < children.size(); ++i) {
-			string part;
-			if (!TrySerializeBoundExprToSql(*children[i], column_ids, table_columns, part)) {
-				return false;
-			}
-			if (i > 0) {
-				parts += op;
-			}
-			parts += part;
-		}
-		parts.push_back(')');
-		sql_out = std::move(parts);
-		return true;
-	}
-	case ExpressionClass::BOUND_OPERATOR: {
-		const auto &op = expr.Cast<BoundOperatorExpression>();
-		const auto &children = op.GetChildren();
-		switch (op.GetExpressionType()) {
-		case ExpressionType::OPERATOR_IS_NULL:
-		case ExpressionType::OPERATOR_IS_NOT_NULL: {
-			if (children.size() != 1) {
-				return false;
-			}
-			string inner;
-			if (!TrySerializeBoundExprToSql(*children[0], column_ids, table_columns, inner)) {
-				return false;
-			}
-			sql_out = "(" + inner +
-			          (op.GetExpressionType() == ExpressionType::OPERATOR_IS_NULL ? " IS NULL)" : " IS NOT NULL)");
-			return true;
-		}
-		case ExpressionType::OPERATOR_NOT: {
-			if (children.size() != 1) {
-				return false;
-			}
-			string inner;
-			if (!TrySerializeBoundExprToSql(*children[0], column_ids, table_columns, inner)) {
-				return false;
-			}
-			sql_out = "(NOT " + inner + ")";
-			return true;
-		}
-		case ExpressionType::COMPARE_IN:
-		case ExpressionType::COMPARE_NOT_IN: {
-			if (children.size() < 2) {
-				return false;
-			}
-			string lhs;
-			if (!TrySerializeBoundExprToSql(*children[0], column_ids, table_columns, lhs)) {
-				return false;
-			}
-			string rhs_list;
-			for (size_t i = 1; i < children.size(); ++i) {
-				string item;
-				if (!TrySerializeBoundExprToSql(*children[i], column_ids, table_columns, item)) {
-					return false;
-				}
-				if (i > 1) {
-					rhs_list += ", ";
-				}
-				rhs_list += item;
-			}
-			sql_out = "(" + lhs + (op.GetExpressionType() == ExpressionType::COMPARE_IN ? " IN (" : " NOT IN (") +
-			          rhs_list + "))";
-			return true;
-		}
-		default:
-			return false;
-		}
-	}
-	case ExpressionClass::BOUND_FUNCTION: {
-		const auto &fn = expr.Cast<BoundFunctionExpression>();
-		if (BoundComparisonExpression::IsComparison(expr)) {
-			string lhs;
-			string rhs;
-			if (!TrySerializeBoundExprToSql(BoundComparisonExpression::Left(fn), column_ids, table_columns, lhs) ||
-			    !TrySerializeBoundExprToSql(BoundComparisonExpression::Right(fn), column_ids, table_columns, rhs)) {
-				return false;
-			}
-			const char *cmp = nullptr;
-			switch (expr.GetExpressionType()) {
-			case ExpressionType::COMPARE_EQUAL:
-				cmp = " = ";
-				break;
-			case ExpressionType::COMPARE_NOTEQUAL:
-				cmp = " <> ";
-				break;
-			case ExpressionType::COMPARE_LESSTHAN:
-				cmp = " < ";
-				break;
-			case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-				cmp = " <= ";
-				break;
-			case ExpressionType::COMPARE_GREATERTHAN:
-				cmp = " > ";
-				break;
-			case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-				cmp = " >= ";
-				break;
-			case ExpressionType::COMPARE_DISTINCT_FROM:
-				cmp = " IS DISTINCT FROM ";
-				break;
-			case ExpressionType::COMPARE_NOT_DISTINCT_FROM:
-				cmp = " IS NOT DISTINCT FROM ";
-				break;
-			default:
-				return false;
-			}
-			sql_out = "(" + lhs + cmp + rhs + ")";
-			return true;
-		}
-		if (BoundCastExpression::IsCast(expr)) {
-			if (BoundCastExpression::IsTryCast(fn)) {
-				return false;
-			}
-			string inner;
-			if (!TrySerializeBoundExprToSql(BoundCastExpression::Child(fn), column_ids, table_columns, inner)) {
-				return false;
-			}
-			sql_out = "CAST(" + inner + " AS " + BoundCastExpression::TargetType(fn).ToString() + ")";
-			return true;
-		}
-		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN ||
-		    expr.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
-			string input_sql;
-			string lower_sql;
-			string upper_sql;
-			if (!TrySerializeBoundExprToSql(BoundBetweenExpression::Input(fn), column_ids, table_columns, input_sql) ||
-			    !TrySerializeBoundExprToSql(BoundBetweenExpression::LowerBound(fn), column_ids, table_columns,
-			                                lower_sql) ||
-			    !TrySerializeBoundExprToSql(BoundBetweenExpression::UpperBound(fn), column_ids, table_columns,
-			                                upper_sql)) {
-				return false;
-			}
-			string op_low = BoundBetweenExpression::LowerInclusive(fn) ? " >= " : " > ";
-			string op_high = BoundBetweenExpression::UpperInclusive(fn) ? " <= " : " < ";
-			string between_sql = "((" + input_sql + op_low + lower_sql + ") AND (" + input_sql + op_high + upper_sql + "))";
-			if (expr.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
-				between_sql = "(NOT " + between_sql + ")";
-			}
-			sql_out = std::move(between_sql);
-			return true;
-		}
-		const string &fname = fn.Function().GetName().GetIdentifierName();
-		const auto &fn_children = fn.GetChildren();
-		if ((fname == "~~" || fname == "!~~") && fn_children.size() == 2) {
-			string lhs;
-			string rhs;
-			if (!TrySerializeBoundExprToSql(*fn_children[0], column_ids, table_columns, lhs) ||
-			    !TrySerializeBoundExprToSql(*fn_children[1], column_ids, table_columns, rhs)) {
-				return false;
-			}
-			sql_out = "(" + lhs + (fname == "~~" ? " LIKE " : " NOT LIKE ") + rhs + ")";
-			return true;
-		}
-		return false;
-	}
-	default:
-		return false;
-	}
-}
 
 // ---------------------------------------------------------------------------
 // MeshFragmentScan TableFunction
@@ -392,22 +195,17 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 
 	string err_msg = try_route(primary_route, 1);
 	if (!err_msg.empty()) {
-		if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-			throw InvalidInputException("%s", err_msg);
-		}
-		if (err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
-		    err_msg.find("Transferred a partial file") != string::npos) {
-			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
-		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
-		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
-			throw InvalidInputException("%s", err_msg);
+		if (!IsRetryableMeshTransportError(err_msg)) {
+			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+			}
+			throw InvalidInputException("%s", SanitizeMeshError(err_msg));
 		}
 
+		const string safe_err = SanitizeMeshError(err_msg);
 		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
 		RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", peer_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-		                 err_msg, 1, 0);
+		                 safe_err, 1, 0);
 
 		vector<string> alt_route;
 		if (primary_route.size() >= 2) {
@@ -464,10 +262,11 @@ void MeshScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk
 		try {
 			gs.current_chunk = gs.stream->Fetch();
 		} catch (std::exception &ex) {
-			const string msg = ex.what();
+			gs.inflight_guard.reset();
+			const string msg = SanitizeMeshError(ex.what());
 			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw;
+				throw InvalidInputException("%s", msg);
 			}
 			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
 			                           ? ("MESH_STREAM_ABORTED(" + bind.remote_node_id + "): " + msg)
@@ -479,15 +278,13 @@ void MeshScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk
 				state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
 				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
 			}
-			if (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos) {
-				throw InvalidInputException("%s", err_out);
-			}
-			throw;
+			throw InvalidInputException("%s", err_out);
 		}
 	}
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
 		gs.closed = true;
+		gs.inflight_guard.reset();
 		output.SetCardinalityUnsafe(0);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
@@ -650,21 +447,17 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 
 	string err_msg = try_route(primary_route, 1);
 	if (!err_msg.empty()) {
-		if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-			throw InvalidInputException("%s", err_msg);
+		if (!IsRetryableMeshTransportError(err_msg)) {
+			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+			}
+			gs->inflight_guard.reset();
+			throw InvalidInputException("%s", SanitizeMeshError(err_msg));
 		}
-		if (err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
-		    err_msg.find("Transferred a partial file") != string::npos) {
-			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
-		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
-		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
-			throw InvalidInputException("%s", err_msg);
-		}
+		const string safe_err = SanitizeMeshError(err_msg);
 		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
 		RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", peer_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-		                 err_msg, 1, 0);
+		                 safe_err, 1, 0);
 		vector<string> alt_route;
 		if (primary_route.size() >= 2) {
 			MarkLinkSuspect(*context.db, state, primary_route[1]);
@@ -829,6 +622,48 @@ string MakeSchemaHashJson(const string &schema_name, const string &table_name, c
 	return j.dump();
 }
 
+void ExecuteAtomicMeshWrites(DatabaseInstance &db, MeshInstanceState &state, const vector<PendingMeshWrite> &writes) {
+	if (writes.empty()) {
+		return;
+	}
+	bool all_plain_writes = (writes.size() > 1);
+	const string &target = writes[0].target_node;
+	size_t total_sql_bytes = 0;
+	for (const auto &w : writes) {
+		if (w.kind != quack_mesh::EnvelopeKind::WRITE || w.target_node != target) {
+			all_plain_writes = false;
+			break;
+		}
+		total_sql_bytes += w.sql.size() + 2;
+	}
+	if (all_plain_writes && total_sql_bytes <= kMaxWriteStageBatchBytes) {
+		string combined_sql;
+		combined_sql.reserve(total_sql_bytes);
+		Json merged_sh = Json::object();
+		for (size_t i = 0; i < writes.size(); ++i) {
+			if (i > 0) {
+				combined_sql += "; ";
+			}
+			combined_sql += writes[i].sql;
+			if (!writes[i].schema_hash.empty()) {
+				Json j = Json::parse(writes[i].schema_hash, nullptr, false);
+				if (j.is_object()) {
+					for (auto it = j.begin(); it != j.end(); ++it) {
+						merged_sh[it.key()] = it.value();
+					}
+				}
+			}
+		}
+		const string sh_spec = merged_sh.empty() ? "" : merged_sh.dump();
+		ExecuteMeshEnvelope(db, state, target, quack_mesh::EnvelopeKind::WRITE, combined_sql, sh_spec,
+		                    writes[0].qid, writes[0].batch);
+		return;
+	}
+	for (const auto &w : writes) {
+		ExecuteMeshEnvelope(db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
+	}
+}
+
 void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vector<PendingMeshWrite> &writes) {
 	if (writes.empty()) {
 		return;
@@ -842,15 +677,13 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 	}
 	auto &state = GetMeshState(context);
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	for (const auto &w : writes) {
-		try {
-			ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
-		} catch (std::exception &ex) {
-			if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, w.target_node);
-			}
-			throw;
+	try {
+		ExecuteAtomicMeshWrites(*context.db, state, writes);
+	} catch (std::exception &ex) {
+		if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
+			InvalidatePeerCatalogCache(*context.db, writes[0].target_node);
 		}
+		throw;
 	}
 }
 
@@ -1333,9 +1166,7 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 				                 "MESH_AUTHZ_DENIED: writes are disabled (mesh_allow_writes = false)");
 			}
 			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-			for (const auto &w : owned->pending_writes) {
-				ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
-			}
+			ExecuteAtomicMeshWrites(*context.db, state, owned->pending_writes);
 		} catch (std::exception &ex) {
 			return ErrorData(ex);
 		}
@@ -1403,12 +1234,21 @@ MeshSchemaEntry::MeshSchemaEntry(Catalog &catalog, CreateSchemaInfo &info) : Sch
 
 void MeshSchemaEntry::ClearTables() {
 	std::lock_guard<std::mutex> guard(tables_mu);
+	for (auto &kv : tables) {
+		if (kv.second) {
+			retired_tables.push_back(std::move(kv.second));
+		}
+	}
 	tables.clear();
 }
 
 void MeshSchemaEntry::AddOrReplaceTable(unique_ptr<MeshTableEntry> entry) {
 	std::lock_guard<std::mutex> guard(tables_mu);
 	const string key = entry->name.GetIdentifierName();
+	auto it = tables.find(key);
+	if (it != tables.end() && it->second) {
+		retired_tables.push_back(std::move(it->second));
+	}
 	tables[key] = std::move(entry);
 }
 

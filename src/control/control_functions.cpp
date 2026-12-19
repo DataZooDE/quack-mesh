@@ -3,6 +3,7 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
+#include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/invite_token.hpp"
@@ -88,6 +89,9 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 
 		    std::lock_guard<std::mutex> guard(mesh.mu);
 		    mesh.auth_sessions.erase(sid);
+		    if (mesh.auth_sessions.size() > 10000) {
+			    mesh.auth_sessions.clear();
+		    }
 
 		    // 1) Check active peer link inbound tokens (constant-time comparison).
 		    for (const auto &kv : mesh.links) {
@@ -320,9 +324,7 @@ PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceStat
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-	const string query = StringUtil::Format(
-	    "FROM quack_query(%s, %s, disable_ssl=%s, token=%s)", SqlQuote(inv_tok.inviter_uri), SqlQuote(inner),
-	    state.disable_ssl ? "true" : "false", SqlQuote(inv_tok.secret_nonce));
+	const string query = BuildQuackQueryCall(inv_tok.inviter_uri, inner, state.disable_ssl, inv_tok.secret_nonce);
 
 	Connection conn(db);
 	auto res = conn.Query(query);
@@ -525,8 +527,32 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool req_disable_ssl = GetBoolParam(input, "disable_ssl", default_disable_ssl);
 
 	ResolveStateCatalog(context, state, req_catalog);
-	state.disable_ssl = req_disable_ssl;
-	state.ssl_ca_file = ssl_ca;
+	StopBackgroundGossipAgent(state);
+	const bool has_disable_ssl_param =
+	    input.named_parameters.find(Identifier("disable_ssl")) != input.named_parameters.end() &&
+	    !input.named_parameters.at(Identifier("disable_ssl")).IsNull();
+	const bool has_pull_interval_param =
+	    input.named_parameters.find(Identifier("pull_interval")) != input.named_parameters.end() &&
+	    !input.named_parameters.at(Identifier("pull_interval")).IsNull();
+
+	const bool loaded = LoadStateFromSql(context, state);
+
+	if (!ssl_cert.empty()) {
+		state.ssl_cert_file = ssl_cert;
+	}
+	if (!ssl_key.empty()) {
+		state.ssl_key_file = ssl_key;
+	}
+	if (!ssl_ca.empty()) {
+		state.ssl_ca_file = ssl_ca;
+	}
+	if (has_disable_ssl_param || !ssl_cert.empty() || !ssl_key.empty() || !loaded) {
+		state.disable_ssl = req_disable_ssl;
+	}
+	if (!state.disable_ssl && !state.listen.empty() && (state.ssl_cert_file.empty() || state.ssl_key_file.empty())) {
+		throw InvalidInputException(
+		    "MESH_TLS_CONFIG_MISSING: disable_ssl=false requires ssl_cert_file and ssl_key_file");
+	}
 	if (!state.ssl_ca_file.empty()) {
 		EnsureQuackExtensionLoaded(*context.db);
 		Connection ca_conn(*context.db);
@@ -536,14 +562,12 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
 	}
 	state.started_at_ms = NowEpochMs();
-	auto pi_it = input.named_parameters.find(Identifier("pull_interval"));
-	if (pi_it != input.named_parameters.end() && !pi_it->second.IsNull()) {
-		state.pull_interval_ms = std::max<int64_t>(200, IntervalToMs(pi_it->second.GetValue<interval_t>()));
+	if (has_pull_interval_param) {
+		state.pull_interval_ms = std::max<int64_t>(
+		    200, IntervalToMs(input.named_parameters.at(Identifier("pull_interval")).GetValue<interval_t>()));
 	} else if (state.pull_interval_ms <= 0) {
 		state.pull_interval_ms = 5000;
 	}
-
-	const bool loaded = LoadStateFromSql(context, state);
 
 	if (req_node_id.empty()) {
 		// Zero-arg restart recovery: CALL mesh_up()
@@ -601,7 +625,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	PublishSelfLsa(*context.db, state);
 
 	if (!state.listen.empty()) {
-		StartQuackListener(context, state, ssl_cert, ssl_key);
+		StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
 		// Ensure TYPE quack outbound secrets exist once quack is loaded.
 		vector<MeshPeerLink> snapshot;
 		{
@@ -1245,6 +1269,7 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
+		state.key_rotated_at_ms = NowEpochMs();
 		state.identity_keys = std::move(next_keys);
 		state.identity_pubkey_b64 =
 		    quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(), state.identity_keys.public_key.size());
@@ -1325,11 +1350,27 @@ unique_ptr<GlobalTableFunctionState> MeshDoctorInit(ClientContext &context, Tabl
 
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
-		gs->rows.push_back({Value("peer_links"), Value("OK"),
-		                    Value(StringUtil::Format("%zu configured links, %zu revocations", state.links.size(),
-		                                             state.revocations.size()))});
+		size_t down_links = 0;
+		for (const auto &kv : state.links) {
+			if (kv.second.state == "DOWN") {
+				++down_links;
+			}
+		}
+		string link_status = "OK";
+		if (state.links.empty()) {
+			link_status = "WARN";
+		} else if (down_links == state.links.size()) {
+			link_status = "FAIL";
+		} else if (down_links > 0) {
+			link_status = "WARN";
+		}
+		gs->rows.push_back({Value("peer_links"), Value(link_status),
+		                    Value(StringUtil::Format("%zu configured links (%zu DOWN), %zu revocations",
+		                                             state.links.size(), down_links, state.revocations.size()))});
 	}
 
+	gs->rows.push_back({Value("tls_transport"), Value(state.disable_ssl ? "WARN" : "OK"),
+	                    Value(state.disable_ssl ? "disable_ssl=true (plaintext)" : "TLS enabled")});
 	gs->rows.push_back({Value("auth_mode"), Value("OK"), Value("mode=" + state.auth_mode)});
 	return std::move(gs);
 }
