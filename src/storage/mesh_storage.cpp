@@ -535,10 +535,11 @@ void MeshFragmentScanExecute(ClientContext &context, TableFunctionInput &data, D
 		try {
 			gs.current_chunk = gs.stream->Fetch();
 		} catch (std::exception &ex) {
-			const string msg = ex.what();
+			gs.inflight_guard.reset();
+			const string msg = SanitizeMeshError(ex.what());
 			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw;
+				throw InvalidInputException("%s", msg);
 			}
 			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
 			                           ? ("MESH_STREAM_ABORTED(" + bind.remote_node_id + "): " + msg)
@@ -550,10 +551,7 @@ void MeshFragmentScanExecute(ClientContext &context, TableFunctionInput &data, D
 				state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
 				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
 			}
-			if (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos) {
-				throw InvalidInputException("%s", err_out);
-			}
-			throw;
+			throw InvalidInputException("%s", err_out);
 		}
 	}
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
