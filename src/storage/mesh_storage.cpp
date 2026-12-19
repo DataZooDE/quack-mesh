@@ -536,16 +536,16 @@ public:
 
 			DataChunk normalized;
 			normalized.Initialize(Allocator::Get(context.client), update_row_types, chunk.size());
-			ExpressionExecutor default_exec(context.client);
-			for (const auto &def : bound_defaults) {
-				if (def) {
-					default_exec.AddExpression(*def);
-				}
-			}
-			default_exec.SetChunk(chunk);
 			for (idx_t i = 0; i < update_exprs.size(); ++i) {
 				if (update_exprs[i]->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
-					default_exec.ExecuteExpression(update_cols[i].index, normalized.data[i]);
+					const idx_t col_idx = update_cols[i].index;
+					if (col_idx >= bound_defaults.size() || !bound_defaults[col_idx]) {
+						throw InternalException("PhysicalMeshWrite: missing bound default for column %llu",
+						                        static_cast<unsigned long long>(col_idx));
+					}
+					ExpressionExecutor def_exec(context.client, *bound_defaults[col_idx]);
+					def_exec.SetChunk(chunk);
+					def_exec.ExecuteExpression(0, normalized.data[i]);
 				} else {
 					auto &ref = update_exprs[i]->Cast<BoundReferenceExpression>();
 					normalized.data[i].Reference(chunk.data[ref.Index()]);

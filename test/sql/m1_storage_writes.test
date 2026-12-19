@@ -121,6 +121,35 @@ SELECT count(*)::BIGINT FROM main.items WHERE id IN (99, 100);
 ----
 0
 
+# Multi-batch (>4 MB) staged write via WRITE_STAGE + WRITE_COMMIT (batch = -1)
+statement ok
+CREATE TABLE main.big_items (id INTEGER, payload VARCHAR);
+
+statement ok
+INSERT INTO hub_remote.main.big_items
+SELECT i::INTEGER, repeat('x', 2000)
+FROM range(2500) t(i);
+
+query I
+SELECT count(*)::BIGINT FROM main.big_items;
+----
+2500
+
+query T
+SELECT count(*) >= 2 FROM _quack_mesh.write_log WHERE batch > 0;
+----
+true
+
+query T
+SELECT count(*) >= 1 FROM _quack_mesh.write_log WHERE batch = -1 AND rows = 2500;
+----
+true
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
 # Zero-arg restart restores attached mesh peer catalogs
 statement ok
 DETACH peer_x;

@@ -242,4 +242,24 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		REQUIRE_FALSE(res.ok());
 		REQUIRE(res.code == EnvelopeErrorCode::MESH_BAD_SIGNATURE);
 	}
+
+	SECTION("WRITE_COMMIT allows batch = -1 while other kinds reject negative batch") {
+		Envelope commit_env = env;
+		commit_env.kind = EnvelopeKind::WRITE_COMMIT;
+		commit_env.batch = -1;
+		REQUIRE(SignEnvelope(commit_env, kp.private_key, err));
+		const std::string wire = EncodeEnvelopeWire(commit_env);
+		Envelope decoded;
+		REQUIRE(DecodeEnvelopeWire(wire, decoded, err));
+		REQUIRE(decoded.kind == EnvelopeKind::WRITE_COMMIT);
+		REQUIRE(decoded.batch == -1);
+		REQUIRE(VerifyEnvelopeSignature(decoded, kp.public_key));
+
+		Envelope bad_query = env;
+		bad_query.kind = EnvelopeKind::QUERY;
+		bad_query.batch = -1;
+		const std::string bad_json = EncodeEnvelopeJson(bad_query);
+		Envelope bad_decoded;
+		REQUIRE_FALSE(DecodeEnvelopeJson(bad_json, bad_decoded, err));
+	}
 }
