@@ -37,6 +37,7 @@ set(EXTENSION_SOURCES
     src/control/sql_state_store.cpp
     src/control/control_functions.cpp
     src/exec/mesh_exec.cpp
+    src/storage/mesh_storage.cpp
     src/quack_mesh_extension.cpp
 )
 

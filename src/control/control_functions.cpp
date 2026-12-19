@@ -1,5 +1,6 @@
 #include "quack_mesh/control_functions.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/invite_token.hpp"
@@ -419,6 +420,7 @@ void PerformJoin(ClientContext &context, MeshInstanceState &state, const string 
 	PersistLinkRow(*context.db, state, finalized);
 	MergeLsdbSyncJson(*context.db, state, resp.initial_lsdb);
 	PublishSelfLsa(*context.db, state);
+	SyncAttachedPeerCatalogs(*context.db, state);
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +578,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	if (!req_join.empty()) {
 		PerformJoin(context, state, req_join, 30000);
 	}
+
+	SyncAttachedPeerCatalogs(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(state.node_id), Value("UP"), Value(state.identity_pubkey_b64),
@@ -795,6 +799,7 @@ unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, Tab
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
 	PublishSelfLsa(*context.db, state);
+	SyncAttachedPeerCatalogs(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(target_id), Value("APPROVED")});
@@ -873,6 +878,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
 	PublishSelfLsa(*context.db, state);
+	SyncAttachedPeerCatalogs(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(link.peer_id), Value(link.state)});
