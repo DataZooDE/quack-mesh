@@ -9,6 +9,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <arpa/inet.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -17,6 +18,8 @@
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -147,14 +150,85 @@ void EnsureVizFunctionLoaded(DatabaseInstance &db, const string &fn_name) {
 	}
 }
 
-string CreateManagedDashboardDir() {
-	char tmpl[] = "/tmp/quack-mesh-viz-XXXXXX";
-	char *dir = ::mkdtemp(tmpl);
-	if (!dir) {
-		throw IOException("mesh_visualize: failed to create temporary dashboard directory");
+string SanitizeDirToken(const string &raw) {
+	string out;
+	out.reserve(raw.size());
+	for (unsigned char c : raw) {
+		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			out.push_back(static_cast<char>(c));
+		} else {
+			out.push_back('_');
+		}
 	}
-	::chmod(dir, 0700);
-	const string dir_str(dir);
+	return out.empty() ? "node" : out;
+}
+
+int32_t PickEphemeralLoopbackPort() {
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		throw IOException("mesh_visualize: failed to allocate loopback socket for port := 0");
+	}
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = 0;
+	if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+		::close(fd);
+		throw IOException("mesh_visualize: failed to bind ephemeral loopback port");
+	}
+	sockaddr_in bound{};
+	socklen_t len = sizeof(bound);
+	if (::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &len) != 0) {
+		::close(fd);
+		throw IOException("mesh_visualize: failed to inspect ephemeral loopback port");
+	}
+	const int32_t port = static_cast<int32_t>(ntohs(bound.sin_port));
+	::close(fd);
+	return port;
+}
+
+bool IsLoopbackPortFree(int32_t port) {
+	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return true;
+	}
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = htons(static_cast<uint16_t>(port));
+	const bool free_ok = (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+	::close(fd);
+	return free_ok;
+}
+
+string ExtractPortSuffix(const string &uri) {
+	const auto colon = uri.rfind(':');
+	if (colon == string::npos || colon + 1 >= uri.size()) {
+		return "";
+	}
+	const string tail = uri.substr(colon + 1);
+	for (unsigned char c : tail) {
+		if (c < '0' || c > '9') {
+			return "";
+		}
+	}
+	return ":" + tail;
+}
+
+string CreateManagedDashboardDir(const string &node_id, int32_t port) {
+	const string base = "/tmp/quack_mesh_viz_" + SanitizeDirToken(node_id) + "_" +
+	                    std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(port);
+	string dir_str = base;
+	if (::mkdir(dir_str.c_str(), 0700) != 0) {
+		// Fallback with mkdtemp if directory name already exists on same pid+port restart.
+		string tmpl = base + "_XXXXXX";
+		char *created = ::mkdtemp(tmpl.data());
+		if (!created) {
+			throw IOException("mesh_visualize: failed to create temporary dashboard directory");
+		}
+		dir_str = string(created);
+	}
+	::chmod(dir_str.c_str(), 0700);
 	const string sql_path = dir_str + "/mesh_console.sql";
 	std::ofstream ofs(sql_path, std::ios::out | std::ios::trunc | std::ios::binary);
 	if (!ofs) {
@@ -232,7 +306,9 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	const auto &args = init_input.bind_data->Cast<VizCallArgs>();
 	auto &state = GetMeshState(context);
 
-	const int32_t port = GetVizInt(args, "port", 8095);
+	const auto port_it = args.named.find("port");
+	const bool has_explicit_port = (port_it != args.named.end() && !port_it->second.IsNull());
+	int32_t port = GetVizInt(args, "port", 8095);
 	const string mode = StringUtil::Lower(GetVizString(args, "mode", "dashboard"));
 	const string plugin_path = GetVizString(args, "plugin_path", "");
 	const bool open_browser = GetVizBool(args, "open_browser", true);
@@ -240,8 +316,8 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	const string req_dir = GetVizString(args, "dashboard_dir", "");
 	const string writeback_raw = GetVizString(args, "writeback", "");
 
-	if (port < 1 || port > 65535) {
-		throw InvalidInputException("mesh_visualize: invalid port %d (expected 1..65535)", port);
+	if (port < 0 || port > 65535) {
+		throw InvalidInputException("mesh_visualize: invalid port %d (expected 0..65535; 0 picks a free port)", port);
 	}
 	if (mode != "dashboard" && mode != "builder") {
 		throw InvalidInputException("mesh_visualize: invalid mode '%s' (expected 'dashboard' or 'builder')", mode);
@@ -261,21 +337,36 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	const string target_fn = (mode == "dashboard") ? "anofox_serve_dashboards" : "anofox_serve";
 	EnsureVizFunctionLoaded(*context.db, target_fn);
 
-	string dir_to_use = req_dir;
-	bool is_managed = false;
-	if (mode == "dashboard" && dir_to_use.empty()) {
-		dir_to_use = CreateManagedDashboardDir();
-		is_managed = true;
+	// Resolve port: 0 always auto-picks; omitted default 8095 falls back cleanly when another
+	// local DuckDB instance already holds it. Explicit non-zero ports propagate bind errors.
+	if (port == 0) {
+		port = PickEphemeralLoopbackPort();
+	} else if (!has_explicit_port && !IsLoopbackPortFree(port)) {
+		port = PickEphemeralLoopbackPort();
 	}
 
 	string node_label;
+	string listen_uri;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		node_label = state.node_id.empty() ? "quack-mesh" : state.node_id;
+		listen_uri = state.listen.empty() ? state.advertise : state.listen;
 	}
 
+	string dir_to_use = req_dir;
+	bool is_managed = false;
+	if (mode == "dashboard" && dir_to_use.empty()) {
+		dir_to_use = CreateManagedDashboardDir(node_label, port);
+		is_managed = true;
+	}
+
+	const string port_suffix = ExtractPortSuffix(listen_uri);
+	const string app_name = "quack-mesh · " + node_label + port_suffix;
+	const string app_tagline = listen_uri.empty() ? ("Mesh console for " + node_label)
+	                                              : ("Mesh console for " + node_label + " (" + listen_uri + ")");
+
 	Json opts = Json::object();
-	opts["app"] = {{"name", "quack-mesh"}, {"tagline", "Mesh console for " + node_label}};
+	opts["app"] = {{"name", app_name}, {"tagline", app_tagline}};
 	if (mode == "dashboard") {
 		opts["refresh_s"] = refresh_s;
 	}

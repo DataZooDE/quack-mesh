@@ -11,6 +11,7 @@
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/invite_token.hpp"
+#include "quack_mesh/reconcile_plan.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
@@ -1920,7 +1921,69 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 // ---------------------------------------------------------------------------
 // Graph-contract views for anofox-visualization:
 //   mesh_topology_nodes(), mesh_topology_edges(include_trace := false)
+//   and desired-state reconciliation: mesh_reconcile(...)
 // ---------------------------------------------------------------------------
+
+string ExtractHostPortDisplay(const string &uri) {
+	if (StringUtil::StartsWith(uri, "quack:")) {
+		return uri.substr(6);
+	}
+	return uri;
+}
+
+string QuoteQualifiedRelation(const string &raw) {
+	const string low = StringUtil::Lower(raw);
+	if (StringUtil::EndsWith(low, ".jsonl") || StringUtil::EndsWith(low, ".json")) {
+		return "read_json_auto(" + SqlQuote(raw) + ")";
+	}
+	vector<string> parts;
+	size_t start = 0;
+	while (start <= raw.size()) {
+		const size_t dot = raw.find('.', start);
+		const string part = (dot == string::npos) ? raw.substr(start) : raw.substr(start, dot - start);
+		if (part.empty()) {
+			throw InvalidInputException("mesh_reconcile: invalid table reference '%s'", raw);
+		}
+		parts.push_back(QuoteMeshSqlIdentifier(part));
+		if (dot == string::npos) {
+			break;
+		}
+		start = dot + 1;
+	}
+	string out;
+	for (size_t i = 0; i < parts.size(); ++i) {
+		if (i > 0) {
+			out.push_back('.');
+		}
+		out += parts[i];
+	}
+	return out;
+}
+
+std::unordered_set<string> QueryRelationColumns(Connection &conn, const string &rel_sql) {
+	std::unordered_set<string> cols;
+	auto res = conn.Query("DESCRIBE SELECT * FROM " + rel_sql);
+	if (res->HasError()) {
+		throw InvalidInputException("mesh_reconcile: failed to read '%s': %s", rel_sql, res->GetError());
+	}
+	while (auto chunk = res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			if (!chunk->GetValue(0, r).IsNull()) {
+				cols.insert(StringUtil::Lower(chunk->GetValue(0, r).ToString()));
+			}
+		}
+	}
+	return cols;
+}
+
+string OptionalColExpr(const std::unordered_set<string> &cols, const char *name, const char *fallback_sql) {
+	return cols.count(name) ? StringUtil::Format("coalesce(CAST(%s AS VARCHAR), %s)", name, fallback_sql)
+	                        : string(fallback_sql);
+}
+
+string OptionalBoolColExpr(const std::unordered_set<string> &cols, const char *name) {
+	return cols.count(name) ? StringUtil::Format("coalesce(CAST(%s AS BOOLEAN), false)", name) : string("false");
+}
 
 string MapLinkStateToBadge(const string &link_state) {
 	const string up = StringUtil::Upper(link_state);
@@ -2006,9 +2069,12 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 	};
 
 	// 1. Self (Coordinator)
-	const string self_stat = state.listen.empty() ? "client" : state.listen;
-	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", "Coordinator",
-	            "Local node (" + state.auth_mode + ")", 0.0, 0, "self");
+	const string self_endpoint = !state.listen.empty() ? state.listen : state.advertise;
+	const string self_hp = ExtractHostPortDisplay(self_endpoint);
+	const string self_stat = self_hp.empty() ? "client" : self_hp;
+	const string self_story = self_hp.empty() ? ("Local node (" + state.auth_mode + ")")
+	                                          : (self_hp + " · Local node (" + state.auth_mode + ")");
+	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", "Coordinator", self_story, 0.0, 0, "self");
 
 	// 2. Direct links
 	for (const auto &kv : state.links) {
@@ -2025,7 +2091,8 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		}
 		const string mainstat =
 		    l.rtt_ms > 0.0 ? StringUtil::Format("%.1f ms", l.rtt_ms) : (l.state.empty() ? "UP" : l.state);
-		string story = l.uri;
+		const string display_uri = l.via_tunnel.empty() ? l.uri : (l.remote_uri.empty() ? l.uri : l.remote_uri);
+		string story = ExtractHostPortDisplay(display_uri);
 		if (!l.via_tunnel.empty()) {
 			story += " via " + l.via_tunnel;
 		}
@@ -2081,6 +2148,16 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		const string reason = kv.second.empty() ? "revoked" : kv.second;
 		upsert_node(nid, nid, "REVOKED", "bad", "revoked", "Revoked", reason, 0.0, -1, "revoked");
 	}
+
+	// Deterministic ordering (lane, id) prevents visual layout jitter across refreshes.
+	std::sort(gs->rows.begin(), gs->rows.end(), [](const vector<Value> &a, const vector<Value> &b) {
+		const string lane_a = a[5].ToString();
+		const string lane_b = b[5].ToString();
+		if (lane_a != lane_b) {
+			return lane_a < lane_b;
+		}
+		return a[0].ToString() < b[0].ToString();
+	});
 
 	return std::move(gs);
 }
@@ -2212,6 +2289,189 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 					}
 				}
 			}
+		}
+	}
+
+	// Deterministic ordering (source, target, style) prevents layout jitter across refreshes.
+	std::sort(gs->rows.begin(), gs->rows.end(), [](const vector<Value> &a, const vector<Value> &b) {
+		const string sa = a[0].ToString();
+		const string sb = b[0].ToString();
+		if (sa != sb) {
+			return sa < sb;
+		}
+		const string ta = a[1].ToString();
+		const string tb = b[1].ToString();
+		if (ta != tb) {
+			return ta < tb;
+		}
+		return a[4].ToString() < b[4].ToString();
+	});
+
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// Desired-state reconciliation: CALL mesh_reconcile(desired_links, decisions, dry_run)
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshReconcileBind(ClientContext &, TableFunctionBindInput &input,
+                                           vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"action", "target", "detail", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &args = init_input.bind_data->Cast<CallArgsBindData>();
+	const string desired_links_src = GetStringParam(args, "desired_links");
+	const string decisions_src = GetStringParam(args, "decisions");
+	const bool dry_run = GetBoolParam(args, "dry_run", true);
+
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_reconcile: node is not initialized (run CALL mesh_up)");
+	}
+
+	// Load desired_links & decisions outside state.mu.
+	std::vector<quack_mesh::DesiredLinkSpec> desired_links;
+	std::vector<quack_mesh::DesiredDecision> decisions;
+	Connection read_conn(*context.db);
+
+	if (!desired_links_src.empty()) {
+		const string rel = QuoteQualifiedRelation(desired_links_src);
+		const auto cols = QueryRelationColumns(read_conn, rel);
+		if (!cols.count("peer_id") || !cols.count("uri")) {
+			throw InvalidInputException("mesh_reconcile: desired_links '%s' requires columns 'peer_id' and 'uri'",
+			                            desired_links_src);
+		}
+		const string q = StringUtil::Format(
+		    "SELECT coalesce(CAST(peer_id AS VARCHAR), ''), coalesce(CAST(uri AS VARCHAR), ''), %s, %s, %s FROM %s",
+		    OptionalColExpr(cols, "pubkey", "''"), OptionalColExpr(cols, "via_tunnel", "''"),
+		    OptionalBoolColExpr(cols, "remove"), rel);
+		auto res = read_conn.Query(q);
+		if (res->HasError()) {
+			throw InvalidInputException("mesh_reconcile: failed to query desired_links '%s': %s", desired_links_src,
+			                            res->GetError());
+		}
+		while (auto chunk = res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				quack_mesh::DesiredLinkSpec spec;
+				spec.peer_id = chunk->GetValue(0, r).ToString();
+				spec.uri = chunk->GetValue(1, r).ToString();
+				spec.pubkey = chunk->GetValue(2, r).ToString();
+				spec.via_tunnel = chunk->GetValue(3, r).ToString();
+				spec.remove = chunk->GetValue(4, r).GetValue<bool>();
+				desired_links.push_back(std::move(spec));
+			}
+		}
+	}
+
+	if (!decisions_src.empty()) {
+		const string rel = QuoteQualifiedRelation(decisions_src);
+		const auto cols = QueryRelationColumns(read_conn, rel);
+		if (!cols.count("node_id") || !cols.count("action")) {
+			throw InvalidInputException("mesh_reconcile: decisions '%s' requires columns 'node_id' and 'action'",
+			                            decisions_src);
+		}
+		const string q = StringUtil::Format(
+		    "SELECT coalesce(CAST(node_id AS VARCHAR), ''), coalesce(CAST(action AS VARCHAR), ''), %s, %s FROM %s",
+		    OptionalColExpr(cols, "reason", "''"), OptionalColExpr(cols, "stamped_by", "''"), rel);
+		auto res = read_conn.Query(q);
+		if (res->HasError()) {
+			throw InvalidInputException("mesh_reconcile: failed to query decisions '%s': %s", decisions_src,
+			                            res->GetError());
+		}
+		while (auto chunk = res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				quack_mesh::DesiredDecision dec;
+				dec.node_id = chunk->GetValue(0, r).ToString();
+				dec.action = chunk->GetValue(1, r).ToString();
+				dec.reason = chunk->GetValue(2, r).ToString();
+				dec.stamped_by = chunk->GetValue(3, r).ToString();
+				decisions.push_back(std::move(dec));
+			}
+		}
+	}
+
+	// Snapshot current state under state.mu.
+	quack_mesh::ReconcileStateSnapshot snap;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		snap.self_node_id = state.node_id;
+		for (const auto &kv : state.links) {
+			const auto &l = kv.second;
+			quack_mesh::CurrentPeerLink cur;
+			cur.peer_id = l.peer_id;
+			// Compare desired URIs against the original remote URI for tunneled links (#303).
+			cur.uri = l.via_tunnel.empty() ? l.uri : (l.remote_uri.empty() ? l.uri : l.remote_uri);
+			cur.pubkey = l.pubkey;
+			cur.via_tunnel = l.via_tunnel;
+			cur.source = l.source;
+			cur.state = l.state;
+			snap.links.push_back(std::move(cur));
+		}
+		for (const auto &kv : state.pending_peers) {
+			const auto &p = kv.second;
+			if (p.status == "PENDING") {
+				snap.pending.push_back({p.node_id, p.pubkey, p.advertise_uri});
+			}
+		}
+		for (const auto &kv : state.revocations) {
+			snap.revoked_nodes.insert(kv.first);
+		}
+		snap.revoked_pubkeys = state.revoked_pubkeys;
+	}
+
+	const auto plan = quack_mesh::ComputeReconcilePlan(snap, desired_links, decisions);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+
+	Connection exec_conn(*context.db);
+	for (const auto &act : plan) {
+		const string op_str = quack_mesh::ReconcileOpToString(act.op);
+		if (act.op == quack_mesh::ReconcileOp::CONFLICT) {
+			gs->rows.push_back({Value(op_str), Value(act.target), Value(act.detail), Value("CONFLICT")});
+			continue;
+		}
+		if (act.op == quack_mesh::ReconcileOp::NOOP) {
+			gs->rows.push_back({Value(op_str), Value(act.target), Value(act.detail), Value("NOOP")});
+			continue;
+		}
+		if (dry_run) {
+			gs->rows.push_back({Value(op_str), Value(act.target), Value(act.detail), Value("PLANNED")});
+			continue;
+		}
+
+		string cmd;
+		switch (act.op) {
+		case quack_mesh::ReconcileOp::APPROVE:
+			cmd = "CALL mesh_approve(" + SqlQuote(act.target) + ")";
+			break;
+		case quack_mesh::ReconcileOp::REJECT:
+			cmd = "CALL mesh_reject(" + SqlQuote(act.target) + ")";
+			break;
+		case quack_mesh::ReconcileOp::REVOKE:
+			cmd = "CALL mesh_revoke(" + SqlQuote(act.target) + ", reason := " +
+			      SqlQuote(act.detail.empty() ? "revoked" : act.detail) + ", force := true)";
+			break;
+		case quack_mesh::ReconcileOp::LINK_DROP:
+			cmd = "CALL mesh_link_drop(" + SqlQuote(act.target) + ")";
+			break;
+		case quack_mesh::ReconcileOp::LINK_ADD:
+			cmd = "CALL mesh_link_add(" + SqlQuote(act.target) + ", " + SqlQuote(act.uri) + ", " +
+			      SqlQuote(act.pubkey);
+			if (!act.via_tunnel.empty()) {
+				cmd += ", via_tunnel := " + SqlQuote(act.via_tunnel);
+			}
+			cmd += ")";
+			break;
+		default:
+			break;
+		}
+		auto eres = exec_conn.Query(cmd);
+		if (eres->HasError()) {
+			gs->rows.push_back({Value(op_str), Value(act.target), Value(eres->GetError()), Value("FAILED")});
+		} else {
+			gs->rows.push_back({Value(op_str), Value(act.target), Value(act.detail), Value("APPLIED")});
 		}
 	}
 
@@ -2650,6 +2910,16 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("include_trace"), LogicalType::BOOLEAN, Value::BOOLEAN(false));
 		TableFunction fn("mesh_topology_edges", std::move(sig), ScanVectorRows, MeshTopologyEdgesBind,
 		                 MeshTopologyEdgesInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_reconcile(desired_links := '', decisions := '', dry_run := true)
+	{
+		FunctionSignature sig;
+		sig.AddKeywordOnly(Identifier("desired_links"), LogicalType::VARCHAR, Value(""));
+		sig.AddKeywordOnly(Identifier("decisions"), LogicalType::VARCHAR, Value(""));
+		sig.AddKeywordOnly(Identifier("dry_run"), LogicalType::BOOLEAN, Value::BOOLEAN(true));
+		TableFunction fn("mesh_reconcile", std::move(sig), ScanVectorRows, MeshReconcileBind, MeshReconcileInit);
 		loader.RegisterFunction(fn);
 	}
 

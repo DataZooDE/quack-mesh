@@ -85,7 +85,7 @@ hub	region	flow	80000.0
 # 4. mesh_visualize*() validation and MESH_VIZ_EXTENSION_MISSING
 # ---------------------------------------------------------------------------
 statement error
-CALL mesh_visualize(port := 0, open_browser := false);
+CALL mesh_visualize(port := -1, open_browser := false);
 ----
 port
 
@@ -168,8 +168,19 @@ SELECT status FROM mesh_visualize_stop(port := 18096);
 ----
 stopped:18096
 
+# Auto-port (port := 0) picks a free loopback port and unique per-instance dashboard_dir
+query TTT
+SELECT mode, status, (dashboard_dir LIKE '/tmp/quack_mesh_viz_hub_%')::VARCHAR
+FROM mesh_visualize(
+    port         := 0,
+    mode         := 'dashboard',
+    open_browser := false
+);
+----
+dashboard	STARTED	true
+
 # ---------------------------------------------------------------------------
-# 6. mesh_reconcile() contract (pending Stage 2 merge of feat/viz-reconcile-core)
+# 6. mesh_reconcile() — dry_run, apply, idempotent re-run, conflict rejection
 # ---------------------------------------------------------------------------
 statement ok
 CREATE TABLE desired_links (peer_id VARCHAR, uri VARCHAR, pubkey VARCHAR, via_tunnel VARCHAR);
@@ -178,14 +189,119 @@ statement ok
 CREATE TABLE desired_decisions (node_id VARCHAR, action VARCHAR, reason VARCHAR, stamped_by VARCHAR);
 
 statement ok
-INSERT INTO desired_decisions VALUES ('plant_18', 'approve', 'verified rack 4', 'ops@example.com');
+INSERT INTO desired_decisions VALUES
+    ('plant_18', 'approve', 'verified rack 4', 'ops@example.com'),
+    ('conflict_node', 'approve', 'req 1', 'alice'),
+    ('conflict_node', 'revoke', 'req 2', 'bob');
 
+statement ok
+INSERT INTO desired_links VALUES
+    ('plant_19', 'quack:127.0.0.1:19519', 'pk_plant19', '');
+
+# Dry run plans without mutating state
 query TTT
 SELECT action, target, status
 FROM mesh_reconcile(
     desired_links := 'desired_links',
     decisions     := 'desired_decisions',
     dry_run       := true
-);
+)
+ORDER BY action, target;
 ----
 APPROVE	plant_18	PLANNED
+CONFLICT	conflict_node	CONFLICT
+LINK_ADD	plant_19	PLANNED
+
+# Still pending before dry_run := false
+query I
+SELECT count(*) FROM mesh_pending() WHERE node_id = 'plant_18';
+----
+1
+
+# Apply plan
+query TTT
+SELECT action, target, status
+FROM mesh_reconcile(
+    desired_links := 'desired_links',
+    decisions     := 'desired_decisions',
+    dry_run       := false
+)
+ORDER BY action, target;
+----
+APPROVE	plant_18	APPLIED
+CONFLICT	conflict_node	CONFLICT
+LINK_ADD	plant_19	APPLIED
+
+# Verify live state updated (and conflict_node NOT revoked/approved)
+query I
+SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'plant_19';
+----
+1
+
+query I
+SELECT count(*) FROM _quack_mesh.revocations WHERE revoked_node_id = 'conflict_node';
+----
+0
+
+# Re-running mesh_reconcile with same desired state yields NOOP for applied items
+query TTT
+SELECT action, target, status
+FROM mesh_reconcile(
+    desired_links := 'desired_links',
+    decisions     := 'desired_decisions',
+    dry_run       := true
+)
+ORDER BY action, target;
+----
+CONFLICT	conflict_node	CONFLICT
+NOOP	plant_18	NOOP
+NOOP	plant_19	NOOP
+
+# ---------------------------------------------------------------------------
+# 7. Same-host 25-node mesh clarity & deterministic ordering (127.0.0.1:19501..19525)
+# ---------------------------------------------------------------------------
+load {TEST_DIR}/viz_25node.db
+
+statement ok
+CALL mesh_up(
+    node_id   := 'hub00',
+    listen    := '',
+    advertise := 'quack:127.0.0.1:19500'
+);
+
+statement ok
+INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, source, via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override)
+SELECT
+    printf('node_%02d', i),
+    printf('quack:127.0.0.1:%d', 19500 + i),
+    printf('pk_%02d', i),
+    printf('quack_mesh_link_node_%02d', i),
+    'UP',
+    1.0 + i * 0.5,
+    100.0,
+    0,
+    'paired',
+    '',
+    '',
+    false,
+    false
+FROM range(1, 26) t(i);
+
+statement ok
+CALL mesh_up();
+
+query II
+SELECT
+    count(*),
+    count(*) FILTER (WHERE story LIKE '127.0.0.1:195%')
+FROM mesh_topology_nodes();
+----
+26	26
+
+query II
+SELECT
+    count(*),
+    count(*) FILTER (WHERE tip LIKE 'quack:127.0.0.1:195%')
+FROM mesh_topology_edges();
+----
+25	25
