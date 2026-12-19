@@ -271,6 +271,7 @@ def test_05_qs7_all_relays_down_and_nfr6_local_unaffected(diamond_cluster: Chain
 def test_06_revocation_last_query_info_and_key_rotation(diamond_cluster: Chain3Cluster) -> None:
     """Verify mesh_last_query_info(), mesh_rotate_key(), and mesh_revoke('plant_17') propagation <=20s."""
     diamond_cluster.start_service("region_south")
+    diamond_cluster.shape_service_port("region_south", 9502, 9512, net_suffix="net_hub_rs", delay_ms=10.0)
     diamond_cluster.node_sql("region_south", "CALL mesh_up()")
 
     deadline = time.monotonic() + 20.0
