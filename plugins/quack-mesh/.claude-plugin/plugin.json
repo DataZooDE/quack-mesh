@@ -1,0 +1,12 @@
+{
+  "name": "quack-mesh",
+  "description": "Multi-hop peer-to-peer federated SQL mesh for DuckDB 2.0.1 over Quack: Tailscale-style node pairing and SQL-first state (_quack_mesh.* + SecretManager), pull-gossip LSDB and Dijkstra failover routing, cost-based cross-node joins (IN-list, Bloom semi-join, UNION ALL pushdown), routed single-owner idempotent writes, link TLS, and quack-oauth OIDC/JWT AuthN/AuthZ delegation.",
+  "version": "2026.12.19",
+  "author": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "homepage": "https://github.com/DataZooDE/quack-mesh",
+  "repository": "https://github.com/DataZooDE/quack-mesh",
+  "license": "BUSL-1.1"
+}

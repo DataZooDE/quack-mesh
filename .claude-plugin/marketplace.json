@@ -1,0 +1,26 @@
+{
+  "name": "quack-mesh",
+  "description": "Claude Code plugin for quack-mesh — multi-hop peer-to-peer federated SQL mesh over Quack in DuckDB 2.0.1.",
+  "owner": {
+    "name": "DataZoo GmbH",
+    "url": "https://github.com/DataZooDE"
+  },
+  "plugins": [
+    {
+      "name": "quack-mesh",
+      "source": "./plugins/quack-mesh",
+      "description": "Multi-hop peer-to-peer federated SQL mesh for DuckDB 2.0.1 over Quack: Tailscale-style node pairing and SQL-first state (_quack_mesh.* + SecretManager), pull-gossip LSDB and Dijkstra failover routing, cost-based cross-node joins (IN-list, Bloom semi-join, UNION ALL pushdown), routed single-owner idempotent writes, link TLS, and quack-oauth OIDC/JWT AuthN/AuthZ delegation.",
+      "keywords": [
+        "duckdb",
+        "quack",
+        "mesh",
+        "federated-sql",
+        "distributed-query",
+        "tailscale",
+        "oauth",
+        "tls",
+        "claude-code"
+      ]
+    }
+  ]
+}
