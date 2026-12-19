@@ -227,8 +227,13 @@ std::string EncodeEnvelopeWire(const Envelope &env) {
 
 bool DecodeEnvelopeWire(const std::string &wire, Envelope &out, std::string &err) {
 	err.clear();
+	constexpr size_t kMaxEnvelopeWireBytes = 16U * 1024U * 1024U;
 	if (wire.empty()) {
 		err = "empty envelope wire payload";
+		return false;
+	}
+	if (wire.size() > kMaxEnvelopeWireBytes) {
+		err = "MESH_PAYLOAD_TOO_LARGE: envelope wire payload exceeds 16 MiB cap";
 		return false;
 	}
 	std::vector<uint8_t> raw;

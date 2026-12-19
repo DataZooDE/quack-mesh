@@ -67,10 +67,10 @@ SET mesh_allow_writes = false;
 statement error
 INSERT INTO hub_remote.main.items VALUES (2, 'b');
 ----
-MESH_AUTHZ_DENIED
+MESH_WRITE_DENIED
 
 statement ok
-SET mesh_allow_writes = true;
+SET GLOBAL mesh_allow_writes = true;
 
 statement ok
 CALL mesh_down();

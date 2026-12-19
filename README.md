@@ -100,13 +100,13 @@ CALL mesh_up();
 | `mesh_join(token)` | Pair with an inviter using an invite token. |
 | `mesh_pending()` | List peers awaiting approval. |
 | `mesh_approve(node_id)` / `mesh_reject(node_id)` | Approve or reject a pending peer. |
-| `mesh_revoke(node_id, reason)` | Publish signed revocation for a peer. |
+| `mesh_revoke(node_id, reason, force)` | Publish signed revocation for a peer (`force := true` for unknown nodes). |
 | `mesh_rotate_key()` | Rotate local Ed25519 identity keypair (24h grace window for `prev_pubkey`). |
 | `mesh_link_add(peer_id, uri, pubkey, token)` / `mesh_link_drop(peer_id)` | Manually manage a direct peer link. |
 | `mesh_status()` / `mesh_doctor()` | Inspect node health and run readiness diagnostics. |
 | `mesh_nodes()` / `mesh_links()` / `mesh_routes()` | Inspect discovered mesh nodes, direct links, and Dijkstra routes. |
 | `mesh_ping(node_id, count)` | Measure round-trip latency to a node. |
-| `mesh_last_query_info()` / `mesh_trace(qid)` | Inspect last federated query metrics and per-hop traces. |
+| `mesh_last_query_info()` / `mesh_trace([qid])` | Inspect last federated query metrics and per-hop traces. |
 | `mesh_bloom_contains(blob, key)` | Scalar Bloom filter membership predicate (`quack_mesh::BloomFilter`). |
 | `quack_mesh_version()` | Return extension version string. |
 
@@ -118,13 +118,18 @@ CALL mesh_up();
 | `mesh_in_list_max` | `50000` | Distinct key threshold before switching from `IN (...)` to Bloom semi-join. |
 | `mesh_max_inflight` | `16` | Max concurrent remote fragment scans. |
 | `mesh_auth_mode` | `'mesh_key'` | Default auth mode (`'mesh_key'` or `'quack_oauth'`). |
-| `mesh_principal_token` | `''` | Caller OIDC/JWT bearer token forwarded in `quack_oauth` mode. |
-| `mesh_allow_writes` | `true` | Allow remote writes in `mesh_key` mode. |
+| `mesh_principal_token` | `''` | Session-scoped caller OIDC/JWT bearer token forwarded in `quack_oauth` mode. |
+| `mesh_query_timeout` | `60000` | Default remote query deadline in milliseconds. |
+| `mesh_allow_writes` | `false` | Allow remote writes in `mesh_key` mode (deny-by-default; opt in on owner via `SET GLOBAL mesh_allow_writes = true`). |
 
 ### Supported Statements on Remote `TYPE mesh` Catalogs
 
-- **Reads:** `SELECT`, `WHERE`, `JOIN` (co-located and cross-node), `GROUP BY` / aggregates, `UNION ALL` (with partial-aggregate pushdown), `ORDER BY`, `LIMIT`, `EXPLAIN`.
-- **Single-Owner Writes:** `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`). Multi-node writes in one transaction and `RETURNING` are rejected.
+| Statement | Status | Notes |
+|---|---|---|
+| `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `UNION ALL`, `ORDER BY`, `LIMIT`, `EXPLAIN` | Supported | Co-located & cross-node pushdown, IN/Bloom semi-join. |
+| `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`) | Supported (Single-Owner) | Requires owner `SET GLOBAL mesh_allow_writes = true` in `mesh_key` mode (or OAuth write policy). Multi-node writes in one TX are rejected. |
+| `RETURNING`, `MERGE INTO` | Unsupported | Rejected with `MESH_UNSUPPORTED_RETURNING` / `MESH_UNSUPPORTED_MERGE`. |
+| Remote DDL (`CREATE TABLE`, `ALTER`, `DROP`, `CREATE/DROP SCHEMA`) | Unsupported | Execute DDL directly on the owner node. |
 
 ## Building & Testing
 

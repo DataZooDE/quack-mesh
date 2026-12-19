@@ -620,13 +620,16 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 		} else {
 			Value aw_val;
-			bool allow_writes = true;
+			bool allow_writes = false;
 			if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
 				allow_writes = aw_val.GetValue<bool>();
 			}
 			const auto dec = quack_mesh::EvaluateMeshKeyFallback(true, allow_writes, true);
 			if (!dec.allowed) {
-				throw InvalidInputException("%s: %s", dec.code, dec.reason);
+				throw InvalidInputException(
+				    "MESH_WRITE_DENIED(%s): remote writes are disabled by default in mesh_key mode; "
+				    "run SET GLOBAL mesh_allow_writes = true on owner '%s' to enable",
+				    state.node_id, state.node_id);
 			}
 		}
 		if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
@@ -1062,8 +1065,8 @@ unique_ptr<FunctionData> MeshPingBind(ClientContext &context, TableFunctionBindI
 	auto cnt_it = input.named_parameters.find(Identifier("count"));
 	if (cnt_it != input.named_parameters.end() && !cnt_it->second.IsNull()) {
 		bd->count = cnt_it->second.GetValue<int32_t>();
-		if (bd->count <= 0) {
-			throw InvalidInputException("mesh_ping: count must be positive");
+		if (bd->count <= 0 || bd->count > 100) {
+			throw InvalidInputException("mesh_ping: count must be between 1 and 100");
 		}
 	}
 
@@ -1217,6 +1220,17 @@ string FormatMeshSqlLiteral(const Value &val, const LogicalType &type) {
 		return val.ToString() + "::" + type.ToString();
 	case LogicalTypeId::VARCHAR:
 		return SqlQuote(val.ToString());
+	case LogicalTypeId::BLOB: {
+		const string raw = StringValue::Get(val);
+		static constexpr char kHex[] = "0123456789abcdef";
+		string hex;
+		hex.reserve(raw.size() * 2);
+		for (unsigned char b : raw) {
+			hex.push_back(kHex[(b >> 4) & 0x0F]);
+			hex.push_back(kHex[b & 0x0F]);
+		}
+		return "from_hex('" + hex + "')";
+	}
 	default:
 		return "CAST(" + SqlQuote(val.ToString()) + " AS " + type.ToString() + ")";
 	}
@@ -1274,26 +1288,25 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 				}
 			});
 		});
+		for (const auto &vp : views_to_prepare) {
+			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
+			                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
+			auto prep = conn.Prepare(q);
+			if (prep->HasError()) {
+				continue;
+			}
+			auto &meta = schemas[vp.first][vp.second];
+			meta.table_type = "VIEW";
+			const auto &vnames = prep->GetNames();
+			const auto &vtypes = prep->GetTypes();
+			for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+				meta.columns.emplace_back(vnames[i], vtypes[i].ToString());
+			}
+		}
 		conn.Commit();
 	} catch (...) {
 		conn.Rollback();
 		throw;
-	}
-
-	for (const auto &vp : views_to_prepare) {
-		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
-		                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
-		auto prep = conn.Prepare(q);
-		if (prep->HasError()) {
-			continue;
-		}
-		auto &meta = schemas[vp.first][vp.second];
-		meta.table_type = "VIEW";
-		const auto &vnames = prep->GetNames();
-		const auto &vtypes = prep->GetTypes();
-		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
-			meta.columns.emplace_back(vnames[i], vtypes[i].ToString());
-		}
 	}
 
 	Json root = Json::object();
@@ -1888,8 +1901,10 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	               LogicalType::VARCHAR, Value("mesh_key"));
 	add_global_opt("mesh_principal_token", "Caller bearer JWT forwarded in quack_oauth mode",
 	               LogicalType::VARCHAR, Value(""), SetScope::SESSION, reject_global_scope);
-	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default true)",
-	               LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	add_global_opt("mesh_query_timeout", "Default remote query deadline in milliseconds (default 60000)",
+	               LogicalType::UBIGINT, Value::UBIGINT(60000));
+	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default false)",
+	               LogicalType::BOOLEAN, Value::BOOLEAN(false));
 
 	{
 		ScalarFunctionSet bloom_set("mesh_bloom_contains");

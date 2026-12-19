@@ -1066,10 +1066,6 @@ public:
 // ---------------------------------------------------------------------------
 
 void CheckSingleNodeWriteTarget(ClientContext &context, AttachedDatabase &target_db) {
-	auto &state = GetMeshState(context);
-	if (state.auth_mode != "quack_oauth" && !GetMeshConfigBool(context, "mesh_allow_writes", true)) {
-		throw InvalidInputException("MESH_AUTHZ_DENIED: writes are disabled (mesh_allow_writes = false)");
-	}
 	auto &meta = MetaTransaction::Get(context);
 	auto modified = meta.ModifiedDatabase();
 	if (modified && modified.get() != &target_db) {
@@ -1189,10 +1185,6 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 	if (owned && !owned->pending_writes.empty()) {
 		try {
 			auto &state = GetMeshState(context);
-			if (state.auth_mode != "quack_oauth" && !GetMeshConfigBool(context, "mesh_allow_writes", true)) {
-				return ErrorData(ExceptionType::INVALID_INPUT,
-				                 "MESH_AUTHZ_DENIED: writes are disabled (mesh_allow_writes = false)");
-			}
 			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 			ExecuteAtomicMeshWrites(*context.db, state, owned->pending_writes);
 		} catch (std::exception &ex) {
@@ -1595,6 +1587,13 @@ void MeshCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaC
 	}
 	try {
 		EnsureCatalogLoaded(context);
+	} catch (std::exception &ex) {
+		const string msg = ex.what();
+		if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+		    msg.find("MESH_REVOKED") != string::npos) {
+			throw;
+		}
+		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
 	} catch (...) {
 		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
 	}
@@ -1651,6 +1650,9 @@ PhysicalOperator &MeshCatalog::PlanCreateTableAs(ClientContext &context, Physica
 PhysicalOperator &MeshCatalog::PlanInsert(ClientContext &context, PhysicalPlanGenerator &planner, LogicalInsert &op,
                                           optional_ptr<PhysicalOperator> plan) {
 	D_ASSERT(plan);
+	if (op.return_chunk) {
+		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
+	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
 	if (!op.column_index_map.empty()) {
 		plan = planner.ResolveDefaultsProjection(op, *plan);
@@ -1673,6 +1675,9 @@ PhysicalOperator &MeshCatalog::PlanInsert(ClientContext &context, PhysicalPlanGe
 
 PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
                                           PhysicalOperator &plan) {
+	if (op.return_chunk) {
+		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
+	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
 	auto &mtable = op.table.Cast<MeshTableEntry>();
 	auto &bound_ref = op.expressions[0]->Cast<BoundReferenceExpression>();
@@ -1687,6 +1692,9 @@ PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGe
 
 PhysicalOperator &MeshCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGenerator &planner, LogicalUpdate &op,
                                           PhysicalOperator &plan) {
+	if (op.return_chunk) {
+		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
+	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
 	auto &mtable = op.table.Cast<MeshTableEntry>();
 	vector<string> col_names;
@@ -1701,6 +1709,11 @@ PhysicalOperator &MeshCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGe
 	    std::move(op.expressions), std::move(op.bound_defaults), op.columns, op.estimated_cardinality);
 	w.children.push_back(plan);
 	return w;
+}
+
+PhysicalOperator &MeshCatalog::PlanMergeInto(ClientContext &, PhysicalPlanGenerator &, LogicalMergeInto &,
+                                             PhysicalOperator &) {
+	throw NotImplementedException("MESH_UNSUPPORTED_MERGE: MERGE INTO is not supported on remote mesh tables");
 }
 
 DatabaseSize MeshCatalog::GetDatabaseSize(ClientContext &) {

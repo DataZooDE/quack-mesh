@@ -65,6 +65,9 @@ SELECT id, val FROM hub_remote.main.items ORDER BY id;
 
 # QM-5: Routed INSERT writes to owner and records entry in _quack_mesh.write_log
 statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
 INSERT INTO hub_remote.main.items VALUES (3, 30);
 
 query I

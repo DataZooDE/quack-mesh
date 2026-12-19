@@ -32,6 +32,9 @@ JOIN main.keys k ON o.qty < k.max_qty AND o.id = k.id;
 
 # CRIT-02: Single-owner explicit multi-statement transaction must NOT partially commit on error
 statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
 BEGIN;
 
 statement ok

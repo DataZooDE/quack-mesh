@@ -487,8 +487,16 @@ bool GetBoolParam(const CallArgsBindData &input, const char *name, bool fallback
 }
 
 int64_t IntervalToMs(interval_t iv) {
-	return static_cast<int64_t>(iv.months) * 30LL * 86400LL * 1000LL + static_cast<int64_t>(iv.days) * 86400LL * 1000LL +
-	       (iv.micros / 1000LL);
+	constexpr __int128 kMaxMs = std::numeric_limits<int64_t>::max() / 2;
+	__int128 total = static_cast<__int128>(iv.months) * 30 * 86400 * 1000 +
+	                 static_cast<__int128>(iv.days) * 86400 * 1000 + (iv.micros / 1000);
+	if (total > kMaxMs) {
+		return static_cast<int64_t>(kMaxMs);
+	}
+	if (total < -kMaxMs) {
+		return static_cast<int64_t>(-kMaxMs);
+	}
+	return static_cast<int64_t>(total);
 }
 
 // ---------------------------------------------------------------------------
@@ -716,6 +724,9 @@ unique_ptr<GlobalTableFunctionState> MeshInviteInit(ClientContext &context, Tabl
 	auto max_it = input.named_parameters.find(Identifier("max_uses"));
 	if (max_it != input.named_parameters.end() && !max_it->second.IsNull()) {
 		max_uses = max_it->second.GetValue<int32_t>();
+		if (max_uses <= 0) {
+			throw InvalidInputException("mesh_invite: max_uses must be positive");
+		}
 	}
 
 	vector<string> tags;
@@ -1014,10 +1025,16 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	}
 	const string target_id = input.inputs[0].ToString();
 	const string reason = GetStringParam(input, "reason", "revoked");
+	const bool force = GetBoolParam(input, "force", false);
 	const int64_t now_ms = NowEpochMs();
 
 	string revoked_pubkey;
-	LookupNodePubkey(state, target_id, revoked_pubkey);
+	const bool known = LookupNodePubkey(state, target_id, revoked_pubkey);
+	if (!known && !force) {
+		throw InvalidInputException(
+		    "MESH_UNKNOWN_NODE: node '%s' is not known in links or LSDB (pass force := true to revoke anyway)",
+		    target_id);
+	}
 
 	quack_mesh::RevocationRecord rev;
 	rev.revoked_node_id = target_id;
@@ -1185,8 +1202,17 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 	if (!state.initialized) {
 		throw InvalidInputException("mesh_trace: node is not initialized");
 	}
-	const string qid = input.inputs[0].ToString();
+	string qid;
+	if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
+		qid = input.inputs[0].ToString();
+	} else {
+		std::lock_guard<std::mutex> guard(state.mu);
+		qid = state.last_query_info.qid;
+	}
 	auto gs = make_uniq<VectorRowsGlobalState>();
+	if (qid.empty()) {
+		return std::move(gs);
+	}
 
 	const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
 	Connection conn(*context.db);
@@ -1528,11 +1554,12 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		loader.RegisterFunction(fn);
 	}
 
-	// mesh_revoke(node_id, reason := ...)
+	// mesh_revoke(node_id, reason := ..., force := ...)
 	{
 		FunctionSignature sig;
 		sig.AddParameter(LogicalType::VARCHAR);
 		sig.AddKeywordOnly(Identifier("reason"), LogicalType::VARCHAR, Value("revoked"));
+		sig.AddKeywordOnly(Identifier("force"), LogicalType::BOOLEAN, Value::BOOLEAN(false));
 		TableFunction fn("mesh_revoke", std::move(sig), ScanVectorRows, MeshRevokeBind, MeshRevokeInit);
 		loader.RegisterFunction(fn);
 	}
@@ -1573,10 +1600,13 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		loader.RegisterFunction(fn);
 	}
 
-	// mesh_trace(qid)
+	// mesh_trace([qid])
 	{
-		TableFunction fn("mesh_trace", {LogicalType::VARCHAR}, ScanVectorRows, MeshTraceBind, MeshTraceInit);
-		loader.RegisterFunction(fn);
+		TableFunctionSet trace_set("mesh_trace");
+		trace_set.AddFunction(TableFunction({}, ScanVectorRows, MeshTraceBind, MeshTraceInit));
+		trace_set.AddFunction(
+		    TableFunction({LogicalType::VARCHAR}, ScanVectorRows, MeshTraceBind, MeshTraceInit));
+		loader.RegisterFunction(trace_set);
 	}
 
 	// mesh_rotate_key()
