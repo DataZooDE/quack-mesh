@@ -6,6 +6,7 @@ over the isolated 3-container Docker Compose chain (node_c <-> node_b <-> node_a
 
 from __future__ import annotations
 
+import subprocess
 import threading
 import time
 
@@ -191,7 +192,7 @@ def test_04_container_restart_persistence(mesh_cluster: Chain3Cluster) -> None:
     raise AssertionError(f"2-hop query failed after node_b restart: {last_err}")
 
 
-def test_05_twop_hop_ping_qualified_reads_and_schema_drift(mesh_cluster: Chain3Cluster) -> None:
+def test_05_two_hop_ping_qualified_reads_and_schema_drift(mesh_cluster: Chain3Cluster) -> None:
     """(d) 2-hop mesh_ping, node-qualified reads (incl. 100k rows), and MESH_SCHEMA_CHANGED on drift."""
     pings = mesh_cluster.node_sql("node_c", "FROM mesh_ping('node_a', count := 3)")
     assert len(pings["rows"]) == 3, f"Expected 3 ping replies, got {pings}"
@@ -236,7 +237,7 @@ def test_05_twop_hop_ping_qualified_reads_and_schema_drift(mesh_cluster: Chain3C
     )
 
 
-def test_06_twop_hop_idempotent_writes_and_replay_dedupe(mesh_cluster: Chain3Cluster) -> None:
+def test_06_two_hop_idempotent_writes_and_replay_dedupe(mesh_cluster: Chain3Cluster) -> None:
     """(e) 2-hop single-owner write, cross-node INSERT...SELECT, MESH_MULTI_NODE_WRITE, and qid replay dedupe."""
     mesh_cluster.node_sql("node_a", "DELETE FROM main.work_instructions WHERE wi_id < 0")
 
@@ -287,30 +288,77 @@ def test_06_twop_hop_idempotent_writes_and_replay_dedupe(mesh_cluster: Chain3Clu
     assert "MESH_MULTI_NODE_WRITE" in multi_res["error"], f"Expected MESH_MULTI_NODE_WRITE, got: {multi_res}"
     mesh_cluster.node_sql("node_c", "ROLLBACK", check=False)
 
-    # 4) Simulated relay response drop + replay of same qid -> exact 1x row count on node_a
-    # Note: verifies _quack_mesh.write_log enforces PK uniqueness on (qid, batch)
-    mesh_cluster.node_sql(
-        "node_c",
-        """
-        INSERT INTO node_a.main.work_instructions
-        VALUES (-4001, 'MAT-000001', 'P10', 10, 'idempotent-write', TIMESTAMP '2026-01-01 00:00:00')
-        """,
+    # 4) Replay same signed WRITE envelope (same qid) twice via mesh_exec -> idempotent 1x row count on node_a
+    iface_c = mesh_cluster.iface_for_network("node_c", "net_cb")
+    sniffer_code = f"""
+import base64, json, re, socket, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("{iface_c}", 0))
+s.settimeout(0.2)
+print("SNIFF_READY", flush=True)
+deadline = time.monotonic() + 20.0
+pat = re.compile(rb"mesh_exec\\('([A-Za-z0-9_=-]{{20,}})'\\)")
+buf = b""
+while time.monotonic() < deadline:
+    try:
+        pkt = s.recv(65535)
+    except TimeoutError:
+        continue
+    buf = (buf + pkt)[-32768:]
+    for m in pat.finditer(buf):
+        raw_b64 = m.group(1).decode("ascii")
+        padded = raw_b64 + "=" * (-len(raw_b64) % 4)
+        try:
+            env = json.loads(base64.urlsafe_b64decode(padded))
+            if env.get("kind") == "WRITE":
+                print("CAPTURED:" + raw_b64, flush=True)
+                sys.exit(0)
+        except Exception:
+            continue
+sys.exit(1)
+"""
+    cid_c = mesh_cluster.container_id("node_c")
+    sniffer = subprocess.Popen(
+        ["docker", "exec", "-i", cid_c, "python3", "-u", "-c", sniffer_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
     )
+    try:
+        ready = sniffer.stdout.readline().strip()
+        assert ready == "SNIFF_READY", f"Sniffer failed to start: {ready} / {sniffer.stderr.read()}"
+
+        mesh_cluster.node_sql(
+            "node_c",
+            """
+            INSERT INTO node_a.main.work_instructions
+            VALUES (-4001, 'MAT-000001', 'P10', 10, 'idempotent-write', TIMESTAMP '2026-01-01 00:00:00')
+            """,
+        )
+        out, err = sniffer.communicate(timeout=15)
+        assert sniffer.returncode == 0, f"Failed to capture mesh_exec WRITE envelope: {out} / {err}"
+        captured_line = [ln for ln in out.splitlines() if ln.startswith("CAPTURED:")][0]
+        envelope_b64 = captured_line.split(":", 1)[1].strip()
+    finally:
+        if sniffer.poll() is None:
+            sniffer.kill()
+            sniffer.wait(timeout=5)
+
     wlog = mesh_cluster.node_sql(
         "node_a",
         "SELECT qid, batch, rows FROM _quack_mesh.write_log ORDER BY applied_at DESC LIMIT 1",
     )
     assert len(wlog["rows"]) == 1, f"Expected write_log entry on node_a: {wlog}"
-    last_qid = wlog["rows"][0][0]
-    # Attempting to insert duplicate (qid, batch=0) into _quack_mesh.write_log must reject/dedupe cleanly
-    dup = mesh_cluster.node_sql(
-        "node_a",
-        f"INSERT INTO _quack_mesh.write_log(qid, batch, rows) VALUES ('{last_qid}', 0, 1)",
-        check=False,
+
+    # Replay the exact same signed WRITE envelope (same qid) over the 2-hop Quack link via mesh_exec
+    replay_res = mesh_cluster.node_sql(
+        "node_c",
+        f"FROM quack_query('quack:node_b:9502', 'FROM mesh_exec(''{envelope_b64}'')', disable_ssl=true)",
     )
-    assert not dup["ok"], "Duplicate (qid, batch) write_log insert should violate PK"
+    assert replay_res["ok"], f"Replay of duplicate qid WRITE envelope failed: {replay_res}"
+
     cnt_4001 = mesh_cluster.node_sql(
         "node_a",
         "SELECT count(*)::BIGINT FROM main.work_instructions WHERE wi_id = -4001",
     )["rows"][0][0]
-    assert cnt_4001 == 1, f"Expected exact 1x row count for -4001, got {cnt_4001}"
+    assert cnt_4001 == 1, f"Expected exact 1x row count for -4001 after replay, got {cnt_4001}"

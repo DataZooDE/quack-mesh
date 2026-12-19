@@ -136,6 +136,9 @@ def main() -> None:
     ext_file = os.environ.get("QUACK_MESH_EXT_FILE", "").strip()
 
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    secret_dir = Path(db_path).parent / "secrets"
+    secret_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(secret_dir, 0o700)
     if os.path.exists(READY_FILE):
         os.remove(READY_FILE)
     if os.path.exists(SOCK_PATH):
@@ -143,6 +146,8 @@ def main() -> None:
 
     init_error: str | None = None
     con = duckdb.connect(db_path, config={"allow_unsigned_extensions": "true"})
+    escaped_sec_dir = str(secret_dir).replace("'", "''")
+    con.sql(f"SET secret_directory = '{escaped_sec_dir}'")
     con.sql("LOAD httpfs")
     con.sql("LOAD quack")
     seed_initial_data(con, role)
