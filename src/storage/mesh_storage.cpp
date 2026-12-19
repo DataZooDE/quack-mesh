@@ -353,6 +353,7 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	sh_spec[bind.schema_name + "." + bind.table_name] = bind.schema_hash;
 
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	gs->inflight_guard =
 	    std::make_unique<MeshInflightGuard>(state, GetMeshConfigUInt64(context, "mesh_max_inflight", 16));
 	gs->qid = GenerateQid();
@@ -399,7 +400,8 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 		    err_msg.find("Transferred a partial file") != string::npos) {
 			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
 		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
+		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
 			throw InvalidInputException("%s", err_msg);
 		}
 
@@ -609,6 +611,7 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	}
 
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	gs->inflight_guard =
 	    std::make_unique<MeshInflightGuard>(state, GetMeshConfigUInt64(context, "mesh_max_inflight", 16));
 	gs->qid = GenerateQid();
@@ -655,7 +658,8 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 		    err_msg.find("Transferred a partial file") != string::npos) {
 			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
 		}
-		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
+		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+		    err_msg.find("MESH_AUTHN_FAILED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos) {
 			throw InvalidInputException("%s", err_msg);
 		}
 		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
@@ -837,6 +841,7 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 		return;
 	}
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	for (const auto &w : writes) {
 		try {
 			ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
@@ -1200,6 +1205,10 @@ public:
 // ---------------------------------------------------------------------------
 
 void CheckSingleNodeWriteTarget(ClientContext &context, AttachedDatabase &target_db) {
+	auto &state = GetMeshState(context);
+	if (state.auth_mode != "quack_oauth" && !GetMeshConfigBool(context, "mesh_allow_writes", true)) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: writes are disabled (mesh_allow_writes = false)");
+	}
 	auto &meta = MetaTransaction::Get(context);
 	auto modified = meta.ModifiedDatabase();
 	if (modified && modified.get() != &target_db) {
@@ -1319,6 +1328,11 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 	if (owned && !owned->pending_writes.empty()) {
 		try {
 			auto &state = GetMeshState(context);
+			if (state.auth_mode != "quack_oauth" && !GetMeshConfigBool(context, "mesh_allow_writes", true)) {
+				return ErrorData(ExceptionType::INVALID_INPUT,
+				                 "MESH_AUTHZ_DENIED: writes are disabled (mesh_allow_writes = false)");
+			}
+			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 			for (const auto &w : owned->pending_writes) {
 				ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
 			}
@@ -1493,6 +1507,7 @@ void MeshCatalog::InvalidateCache() {
 
 void MeshCatalog::RefreshStatsLocked(ClientContext &context) {
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::STATS, "");
 	auto chunk = res->Fetch();
 	if (!chunk || chunk->size() == 0) {
@@ -1569,6 +1584,7 @@ bool MeshCatalog::GetTableStats(ClientContext &context, const string &schema, co
 
 void MeshCatalog::RefreshCatalogLocked(ClientContext &context) {
 	auto &state = GetMeshState(context);
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
 	auto chunk = res->Fetch();
 	if (!chunk || chunk->size() == 0) {

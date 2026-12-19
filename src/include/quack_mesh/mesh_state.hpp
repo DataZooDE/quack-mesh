@@ -99,6 +99,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	bool initialized = false;
 	bool serving = false;
 	bool disable_ssl = true;
+	string ssl_ca_file;
 
 	string state_catalog;
 	bool state_in_memory = true;
