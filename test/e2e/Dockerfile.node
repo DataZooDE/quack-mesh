@@ -1,5 +1,5 @@
 # Lightweight E2E node image for quack-mesh Docker network tests
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-trixie
 
 ARG TARGETARCH=amd64
 ARG DUCKDB_VERSION=2.0.1
