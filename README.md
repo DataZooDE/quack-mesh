@@ -52,7 +52,7 @@ SELECT quack_mesh_version();
 
 Consider a 3-node chain where `hub` can reach `region`, `region` can reach `plant_17`, and `hub` has **no direct network route** to `plant_17`:
 
-<p align="center"><img src="docs/assets/two-hop-setting.svg" alt="3-node chain setting: hub on port 19501 pairs with region on port 19502, region pairs with plant_17 on port 19503, and there is no direct network route between hub and plant_17" width="880"></p>
+<p align="center"><img src="docs/assets/two-hop-step1-setting.svg" alt="Step 1 of 3: 3 standalone DuckDB instances across segmented networks where hub reaches region, region reaches plant_17, and there is no direct route between hub and plant_17" width="880"></p>
 
 ```sql
 -- check:multi-node
@@ -106,16 +106,34 @@ FROM mesh_pending();
 CALL mesh_approve('plant_17');
 ```
 
-Within one 5-second gossip cycle, `hub` discovers `plant_17`, computes the 2-hop Dijkstra route, and auto-attaches `plant_17` as a `TYPE mesh` catalog. Now run a federated join from `hub`:
+Within one 5-second gossip cycle, `hub` discovers `plant_17`, computes the 2-hop Dijkstra route, and auto-attaches `plant_17` as a `TYPE mesh` catalog:
 
-<p align="center"><img src="docs/assets/two-hop-query-flow.svg" alt="2-hop federated join execution: hub filters local sap.mara, pushes matnr IN keys through region relay to plant_17, pruning 100,000 mes.orders rows down to 4,000 streamed rows (80 KB)" width="880"></p>
+<p align="center"><img src="docs/assets/two-hop-step2-paired-gossip.svg" alt="Step 2 of 3: paired Ed25519 links and 5-second LSDB gossip compute the 2-hop Dijkstra route from hub through region to plant_17 and auto-attach plant_17 as a mesh catalog" width="880"></p>
 
 ```sql
 -- check:multi-node
 SELECT dest, path, round(cost, 1) AS cost, hops, reachable
 FROM   mesh_routes()
 ORDER  BY hops, dest;
+```
 
+```text
+┌──────────┬─────────────────────────┬────────┬───────┬───────────┐
+│   dest   │          path           │  cost  │ hops  │ reachable │
+│ varchar  │        varchar[]        │ double │ int32 │  boolean  │
+├──────────┼─────────────────────────┼────────┼───────┼───────────┤
+│ hub      │ [hub]                   │    0.0 │     0 │ true      │
+│ region   │ [hub, region]           │   11.0 │     1 │ true      │
+│ plant_17 │ [hub, region, plant_17] │   22.0 │     2 │ true      │
+└──────────┴─────────────────────────┴────────┴───────┴───────────┘
+```
+
+Now run a federated join from `hub` and inspect the hop-by-hop byte trace:
+
+<p align="center"><img src="docs/assets/two-hop-step3-query-flow.svg" alt="Step 3 of 3: 2-hop federated join execution where hub filters sap.mara, pushes matnr IN keys through region relay to plant_17, pruning 100,000 mes.orders rows down to 4,000 streamed rows (80 KB)" width="880"></p>
+
+```sql
+-- check:multi-node
 SELECT m.matnr, m.maktx, sum(o.qty)::BIGINT AS qty
 FROM   plant_17.mes.orders o
 JOIN   hub.sap.mara m USING (matnr)
@@ -129,15 +147,6 @@ FROM   mesh_trace();
 ```
 
 ```text
-┌──────────┬─────────────────────────┬────────┬───────┬───────────┐
-│   dest   │          path           │  cost  │ hops  │ reachable │
-│ varchar  │        varchar[]        │ double │ int32 │  boolean  │
-├──────────┼─────────────────────────┼────────┼───────┼───────────┤
-│ hub      │ [hub]                   │    0.0 │     0 │ true      │
-│ region   │ [hub, region]           │   11.0 │     1 │ true      │
-│ plant_17 │ [hub, region, plant_17] │   22.0 │     2 │ true      │
-└──────────┴─────────────────────────┴────────┴───────┴───────────┘
-
 ┌──────────┬────────────┬───────┐
 │  matnr   │   maktx    │  qty  │
 │ varchar  │  varchar   │ int64 │

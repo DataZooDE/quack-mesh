@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="218" viewBox="0 0 960 218" role="img" aria-label="Stage 2 of 3: hub and region pair via auto-approved invite, region and plant_17 pair via mesh_approve, 5-second LSDB gossip discovers the 2-hop Dijkstra route from hub through region to plant_17 with cost 22.0, and hub auto-attaches plant_17 as a mesh catalog">
+  <title>Stage 2 / 3 — Paired Links, 5s LSDB Gossip &amp; 2-Hop Dijkstra Route</title>
+  <defs>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 0 1.2 L 9 5 L 0 8.8 Z" fill="#00897B"/>
+    </marker>
+    <marker id="arrow-teal-rev" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M 10 1.2 L 1 5 L 10 8.8 Z" fill="#00897B"/>
+    </marker>
+  </defs>
+
+  <!-- DataZoo warm cream canvas -->
+  <rect x="1" y="1" width="958" height="216" rx="10" fill="#FFF8E1" stroke="#1A1A1A" stroke-width="2"/>
+
+  <!-- Subtle architectural dot grid -->
+  <g fill="#E6DEC3" opacity="0.75">
+    <circle cx="274" cy="74" r="1.5"/><circle cx="304" cy="74" r="1.5"/><circle cx="334" cy="74" r="1.5"/>
+    <circle cx="626" cy="74" r="1.5"/><circle cx="656" cy="74" r="1.5"/><circle cx="686" cy="74" r="1.5"/>
+    <circle cx="274" cy="154" r="1.5"/><circle cx="304" cy="154" r="1.5"/><circle cx="334" cy="154" r="1.5"/>
+    <circle cx="626" cy="154" r="1.5"/><circle cx="656" cy="154" r="1.5"/><circle cx="686" cy="154" r="1.5"/>
+  </g>
+
+  <!-- ==================== 1. DISCOVERED 2-HOP DIJKSTRA ROUTE ARC ==================== -->
+  <path d="M 138 56 L 138 28 Q 138 20 146 20 L 814 20 Q 822 20 822 28 L 822 50"
+        fill="none" stroke="#00897B" stroke-width="2.2" stroke-dasharray="6,3" marker-end="url(#arrow-teal)"/>
+  <circle cx="138" cy="56" r="3.5" fill="#00897B"/>
+
+  <rect x="278" y="9" width="404" height="22" rx="11" fill="#E0F2F1" stroke="#00897B" stroke-width="1.4"/>
+  <text x="480" y="23.5" text-anchor="middle" font-family="SF Mono, Consolas, Menlo, monospace" font-size="10" font-weight="700" fill="#004D40">Dijkstra route: [hub, region, plant_17] · cost 22.0 · 2 hops</text>
+
+  <!-- ==================== 2. PAIRED QUACK LINKS + 5s LSDB GOSSIP ==================== -->
+  <g fill="none" stroke="#00897B" stroke-width="2.8" stroke-linecap="round">
+    <line x1="262" y1="98" x2="358" y2="98" marker-start="url(#arrow-teal-rev)" marker-end="url(#arrow-teal)"/>
+    <line x1="602" y1="98" x2="700" y2="98" marker-start="url(#arrow-teal-rev)" marker-end="url(#arrow-teal)"/>
+  </g>
+
+  <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="9.5" font-weight="600">
+    <text x="310" y="88" text-anchor="middle" fill="#00695C">auto-approved</text>
+    <rect x="268" y="109" width="84" height="17" rx="4" fill="#FFFDF5" stroke="#64748B" stroke-width="1"/>
+    <text x="310" y="121" text-anchor="middle" font-size="9" fill="#334155">5s LSDB · 11.0</text>
+
+    <text x="651" y="88" text-anchor="middle" fill="#00695C">mesh_approve</text>
+    <rect x="609" y="109" width="84" height="17" rx="4" fill="#FFFDF5" stroke="#64748B" stroke-width="1"/>
+    <text x="651" y="121" text-anchor="middle" font-size="9" fill="#334155">5s LSDB · 11.0</text>
+  </g>
+
+  <!-- ==================== 3. THREE PAIRED & DISCOVERED DUCKDB NODES ==================== -->
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" fill="#1A1A1A">
+
+    <!-- NODE 1: hub -->
+    <rect x="19" y="53" width="238" height="112" rx="10" fill="none" stroke="#00897B" stroke-width="2" opacity="0.4"/>
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="22" y="56" width="232" height="106" rx="8" fill="#FFFDE7"/>
+      <rect x="22" y="56" width="232" height="29" rx="8" fill="#FDD835"/>
+      <rect x="22" y="76" width="232" height="9" fill="#FDD835" stroke="none"/>
+      <line x1="22" y1="85" x2="254" y2="85" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="34" y="75.5" font-size="13" font-weight="700">hub</text>
+    <text x="65" y="75.5" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="600" fill="#475569">:19501</text>
+    <rect x="192" y="61" width="52" height="19" rx="4" fill="#1A1A1A"/>
+    <text x="218" y="74" text-anchor="middle" font-size="10" font-weight="700" fill="#FDD835">DuckDB</text>
+
+    <text x="34" y="105" font-size="10.5" font-weight="700" fill="#00695C">Discovered plant_17 via LSDB</text>
+    <text x="34" y="122" font-size="9.5" fill="#475569">Signed invite + Ed25519 peer link</text>
+    <rect x="34" y="132" width="208" height="20" rx="4" fill="#E0F2F1" stroke="#00897B" stroke-width="1.2"/>
+    <text x="138" y="145.5" text-anchor="middle" font-size="9.5" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="700" fill="#004D40">ATTACH plant_17 (TYPE mesh)</text>
+
+    <!-- NODE 2: region -->
+    <rect x="363" y="53" width="234" height="112" rx="10" fill="none" stroke="#00897B" stroke-width="2" opacity="0.4"/>
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="366" y="56" width="228" height="106" rx="8" fill="#FFFDE7"/>
+      <rect x="366" y="56" width="228" height="29" rx="8" fill="#00897B"/>
+      <rect x="366" y="76" width="228" height="9" fill="#00897B" stroke="none"/>
+      <line x1="366" y1="85" x2="594" y2="85" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="378" y="75.5" font-size="13" font-weight="700" fill="#FFFFFF">region</text>
+    <text x="424" y="75.5" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="600" fill="#E0F2F1">:19502</text>
+    <rect x="532" y="61" width="52" height="19" rx="4" fill="#FDD835"/>
+    <text x="558" y="74" text-anchor="middle" font-size="10" font-weight="700" fill="#1A1A1A">DuckDB</text>
+
+    <text x="378" y="105" font-size="10.5" font-weight="700" fill="#00695C">Active Relay · 2 peer links</text>
+    <text x="378" y="122" font-size="9.5" fill="#475569">Gossips signed LSA for hub &amp; plant_17</text>
+    <rect x="378" y="132" width="204" height="20" rx="4" fill="#FFFDF5" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="480" y="145.5" text-anchor="middle" font-size="9.5" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="600" fill="#334155">links: hub ↔ region ↔ plant_17</text>
+
+    <!-- NODE 3: plant_17 -->
+    <rect x="705" y="53" width="236" height="112" rx="10" fill="none" stroke="#00897B" stroke-width="2" opacity="0.4"/>
+    <g stroke="#1A1A1A" stroke-width="2">
+      <rect x="708" y="56" width="230" height="106" rx="8" fill="#FFFDE7"/>
+      <rect x="708" y="56" width="230" height="29" rx="8" fill="#FDD835"/>
+      <rect x="708" y="76" width="230" height="9" fill="#FDD835" stroke="none"/>
+      <line x1="708" y1="85" x2="938" y2="85" stroke="#1A1A1A" stroke-width="2"/>
+    </g>
+    <text x="720" y="75.5" font-size="13" font-weight="700">plant_17</text>
+    <text x="782" y="75.5" font-size="10" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="600" fill="#475569">:19503</text>
+    <rect x="876" y="61" width="52" height="19" rx="4" fill="#1A1A1A"/>
+    <text x="902" y="74" text-anchor="middle" font-size="10" font-weight="700" fill="#FDD835">DuckDB</text>
+
+    <text x="720" y="105" font-size="10.5" font-weight="700" fill="#00695C">Approved Peer · Ready</text>
+    <text x="720" y="122" font-size="9.5" fill="#475569">Exposes mes.orders via region relay</text>
+    <rect x="720" y="132" width="206" height="20" rx="4" fill="#FFFDF5" stroke="#CBD5E1" stroke-width="1"/>
+    <text x="823" y="145.5" text-anchor="middle" font-size="9.5" font-family="SF Mono, Consolas, Menlo, monospace" font-weight="600" fill="#334155">plant_17.mes.orders (100k)</text>
+  </g>
+
+  <!-- ==================== 4. BOTTOM STAGE BAR ==================== -->
+  <rect x="22" y="178" width="916" height="26" rx="6" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.5"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1A1A1A">
+    <rect x="30" y="182.5" width="66" height="17" rx="4" fill="#00897B"/>
+    <text x="63" y="194.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#FFFFFF">Step 2 / 3</text>
+    <text x="108" y="195">Discovery: Paired links + 5s LSDB gossip compute 2-hop routes &amp; auto-attach catalogs</text>
+    <text x="924" y="195" text-anchor="end" fill="#475569">Verify with mesh_routes()</text>
+  </g>
+</svg>
