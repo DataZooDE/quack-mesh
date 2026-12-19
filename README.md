@@ -10,7 +10,7 @@
   <a href="#claude-code-plugin"><img src="https://img.shields.io/badge/Claude_Code-skills_plugin-8A2BE2.svg" alt="Claude Code plugin"></a>
 </p>
 
-<p align="center"><img src="docs/assets/header.svg" alt="quack_mesh connects Cloud Hub, Region Relay, and Plant 17 over Quack: SQL fragments flow right and reduced semi-join chunks stream back" width="860"></p>
+<p align="center"><img src="docs/assets/header.svg" alt="quack_mesh connects 6 DuckDB instances in a peer-to-peer multi-hop mesh over Quack with active routing, failover relays, and streamed semi-join chunks" width="880"></p>
 
 `quack_mesh` turns DuckDB instances speaking [Quack](https://github.com/duckdb/duckdb-quack) into a routed, self-discovering peer-to-peer mesh with federated query optimization and zero external daemons.
 
