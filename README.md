@@ -33,8 +33,6 @@ Who it is for: manufacturing and edge data teams connecting plant MES/LIMS DuckD
 
 `quack_mesh` targets unmodified DuckDB `v2.0.1` alongside the `quack` and `httpfs` extensions.
 
-### DuckDB CLI
-
 ```sql
 -- check:synopsis
 -- Start DuckDB with unsigned extensions enabled when loading a local build:
@@ -44,17 +42,6 @@ LOAD quack;
 LOAD httpfs;
 
 SELECT quack_mesh_version();
-```
-
-### Python (`duckdb >= 2.0`)
-
-```python
-import duckdb
-
-con = duckdb.connect("hub.duckdb", config={"allow_unsigned_extensions": "true"})
-con.execute("LOAD '/path/to/quack_mesh.duckdb_extension'")
-con.execute("LOAD quack; LOAD httpfs;")
-print(con.execute("SELECT quack_mesh_version()").fetchall())
 ```
 
 > **Persistence & Backups:** Control-plane state lives in `_quack_mesh.*` tables inside `state_catalog` (default: active catalog; pass `state_catalog := '<attached_db>'` when running `:memory:`). Private Ed25519 keys and peer link tokens are stored via DuckDB's `SecretManager` inside `secret_directory` (redacted in `duckdb_secrets()`). Back up **both** the database file and `secret_directory` together.
