@@ -47,7 +47,12 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 | `dns_trust` | `VARCHAR` | `'auto'` | Flat-DNS trust mode: `'auto'` (selects `'oauth'` for `quack_oauth`, `'tofu'` for `cluster_token`, else throws `MESH_DNS_AUTH_REQUIRED`), `'oauth'`, `'tofu'`, `'dns_txt'`, or explicit opt-in `'network'`. |
 | `dns_srv` | `BOOLEAN` | `false` | Run best-effort DNS `SRV` peer discovery on startup when `dns_domain` is set. |
 | `dns_srv_name` | `VARCHAR` | `''` | Override `SRV` query name (default tries `_quack-mesh._tcp.<dns_domain>`, then `<dns_domain>` for Kubernetes headless Services). |
-| `cluster_token` | `VARCHAR` | `''` | Shared cluster bearer token for `dns_trust := 'tofu'` flat-DNS link authentication (constant-time comparison; persisted redacted in `SecretManager` as `quack_mesh_cluster_token`). |
+| `cluster_token` | `VARCHAR` | `''` | Shared cluster bearer token for `dns_trust := 'tofu'` flat-DNS / tunnel / mDNS link authentication (constant-time comparison; persisted redacted in `SecretManager` as `quack_mesh_cluster_token`). |
+| `tunnel_secret` | `VARCHAR` | `''` | Name of an `erpl_tunnel` secret (`TYPE tunnel` or `TYPE ssh_tunnel`). Auto-exports local `quack_serve` port via `PRAGMA tunnel_export`, derives `advertise` from `tunnel_self()` (mesh), and enables tag discovery on Tailscale (`0 B/s` gossip default). Requires `LOAD erpl_tunnel;`. |
+| `tunnel_tag` | `VARCHAR` | `'tag:erpl-tunnel'` | Tailscale tag filter for `tunnel_peers()` discovery (normalized to `tag:...`; pass `''` to disable tag filtering). |
+| `tunnel_port` | `INTEGER` | `9494` (or inferred from `listen`) | Target peer port used when discovering Tailscale peers via `tunnel_secret`. |
+| `tunnel_remote_port` | `INTEGER` | `NULL` (`tunnel_port`) | Optional export port override for `PRAGMA tunnel_export` (`0` allowed for SSH server-allocated ports). |
+| `mdns` | `BOOLEAN` | `false` | Enable built-in pure POSIX RFC 6762/6763 mDNS/DNS-SD responder & browser (`_quack-mesh._tcp.local`, UDP `224.0.0.251:5353`, `0 B/s` gossip default, emits `TTL=0` goodbye on `mesh_down()`). |
 
 **Returns:** `node_id VARCHAR, status VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR`
 
@@ -55,7 +60,12 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 
 ### `mesh_discover()`
 
-Proactively queries DNS `SRV` records (`dns_srv_name`, or `_quack-mesh._tcp.<dns_domain>` falling back to `<dns_domain>` for Kubernetes headless Services), extracts exact RFC 1123 `node_id`s, registers `source = 'srv'` direct links (without overwriting paired links), and attaches `TYPE mesh` catalogs.
+Unified proactive discovery across all configured flat/standard providers in one call:
+- `dns_domain`: DNS `SRV` (`_quack-mesh._tcp.<dns_domain>`, falling back to `<dns_domain>` for Kubernetes headless Services; `source = 'srv'`).
+- `tunnel_secret` (`tailscale`/`netbird`): `tunnel_peers(secret)` filtered by `tunnel_tag` (`source = 'tunnel'`, opens/reuses managed `tunnel_import` forwards).
+- `mdns := true`: active mDNS `_quack-mesh._tcp.local` `PTR`+`SRV`+`TXT`+`A` browse (`source = 'mdns'`).
+
+Never overwrites an explicitly paired link (`source = 'paired'`).
 
 **Returns:** `node_id VARCHAR, fqdn VARCHAR, port INTEGER, source VARCHAR, status VARCHAR`
 
@@ -86,7 +96,7 @@ Mints an Ed25519-signed `qmesh-join-v1-<base64url(JSON)>` invite token.
 
 ---
 
-### `mesh_join(token, timeout_ms := 30000)`
+### `mesh_join(token, timeout_ms := 30000, via_tunnel := '')`
 
 Pairs an already-initialized node with an inviter using a `qmesh-join-v1-...` token. Polls `PAIR_STATUS` with backoff up to `timeout_ms` when `auto_approve = false`.
 
@@ -94,6 +104,7 @@ Pairs an already-initialized node with an inviter using a `qmesh-join-v1-...` to
 |---|---|---|---|
 | `col0` (positional) | `VARCHAR` | required | Signed `qmesh-join-v1-...` invite token. |
 | `timeout_ms` | `BIGINT` | `30000` | Maximum wait for interactive approval in milliseconds. |
+| `via_tunnel` | `VARCHAR` | `''` | Optional `erpl_tunnel` secret name; opens a managed `tunnel_import` forward to the inviter URI and forces per-link `disable_ssl = true`. |
 
 **Returns:** `node_id VARCHAR, status VARCHAR` (`'APPROVED'`)
 
@@ -127,7 +138,8 @@ Manually configures or removes a directed peer link.
 | `token` | `VARCHAR` | random 24B token | Shared token used for both `inbound_token` and `outbound_token` if not split. |
 | `inbound_token` | `VARCHAR` | `token` | Token accepted from this peer. |
 | `outbound_token` | `VARCHAR` | `token` | Token sent when dialing this peer. |
-| `mesh_link_drop` arg 0 (`peer_id`) | `VARCHAR` | required | Peer to drop (evicts `auth_sessions`, deletes link secrets/rows, publishes new LSA). |
+| `via_tunnel` | `VARCHAR` | `''` | Optional `erpl_tunnel` secret name (`TYPE ssh_tunnel` or `TYPE tunnel`); opens a managed `tunnel_import` forward on a free `127.0.0.1` port and forces per-link `disable_ssl = true`. |
+| `mesh_link_drop` arg 0 (`peer_id`) | `VARCHAR` | required | Peer to drop (evicts `auth_sessions`, closes any managed tunnel, deletes link secrets/rows, publishes new LSA). |
 
 **Returns:** `mesh_link_add` → `peer_id VARCHAR, state VARCHAR`; `mesh_link_drop` → `peer_id VARCHAR, status VARCHAR` (`'DROPPED'`)
 
@@ -159,17 +171,18 @@ Generates a new Ed25519 identity keypair, signs a dual-key rotation proof (`key_
 
 ### `mesh_status()`
 
-Returns local node identity, listener/advertise endpoints, epoch, link count, pending count, effective `auth_mode`, and flat-DNS configuration.
+Returns local node identity, listener/advertise endpoints, epoch, link count, pending count, effective `auth_mode`, flat-DNS configuration, `tunnel_secret`, and `mdns` state.
 
-**Returns:** `node_id VARCHAR, state VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR, epoch BIGINT, link_count BIGINT, pending_count BIGINT, auth_mode VARCHAR, dns_domain VARCHAR, dns_port INTEGER, dns_trust VARCHAR`
+**Returns:** `node_id VARCHAR, state VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR, epoch BIGINT, link_count BIGINT, pending_count BIGINT, auth_mode VARCHAR, dns_domain VARCHAR, dns_port INTEGER, dns_trust VARCHAR, tunnel_secret VARCHAR, mdns BOOLEAN`
 
 ---
 
 ### `mesh_doctor()`
 
-Runs 7 health checks (8 when `dns_domain` is configured) and reports `OK`, `WARN`, `FAIL`, or `SKIP` per check:
+Runs 7 base health checks (plus conditional flat-DNS, tunnel, and mDNS checks) and reports `OK`, `WARN`, `FAIL`, or `SKIP` per check:
 
-- `node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, `peer_links` (`FAIL` if all configured links are `DOWN`, `WARN` if `0` or partial `DOWN`), `tls_transport` (`WARN` when `disable_ssl=true`), `auth_mode`, and `dns_resolver` (when `dns_domain` is set).
+- Base: `node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, `peer_links` (`FAIL` if all configured links are `DOWN`, `WARN` if `0` or partial `DOWN`), `tls_transport` (`WARN` when `disable_ssl=true`), `auth_mode`.
+- Conditional: `dns_resolver` (when `dns_domain` set), `tunnel_export` (when `tunnel_secret` set), `tunnel_links` (when managed `via_tunnel` links exist), `mdns_sd` (when `mdns := true`).
 
 **Returns:** `check_name VARCHAR, status VARCHAR, detail VARCHAR`
 
@@ -255,8 +268,8 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 
 | Table / Schema | Primary Key | Columns |
 |---|---|---|
-| `_quack_mesh.config` | `node_id` | `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, `created_at`, `disable_ssl`, `ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `pull_interval_ms`, `key_rotated_at_ms`, `key_rotation_sig`, `dns_domain`, `dns_port`, `dns_trust`, `dns_srv`, `dns_srv_name` |
-| `_quack_mesh.links` | `peer_id` | `peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`, `source` (`'paired'`, `'dns'`, `'srv'`) |
+| `_quack_mesh.config` | `node_id` | `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, `created_at`, `disable_ssl`, `ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `pull_interval_ms`, `key_rotated_at_ms`, `key_rotation_sig`, `dns_domain`, `dns_port`, `dns_trust`, `dns_srv`, `dns_srv_name`, `tunnel_secret`, `tunnel_tag`, `tunnel_port`, `tunnel_remote_port`, `mdns_enabled` |
+| `_quack_mesh.links` | `peer_id` | `peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`, `source` (`'paired'`, `'dns'`, `'srv'`, `'tunnel'`, `'mdns'`), `via_tunnel`, `remote_uri`, `disable_ssl` |
 | `_quack_mesh.invites` | `token_id` | `token_id`, `expires_at`, `reusable`, `remaining_uses`, `ephemeral`, `auto_approve`, `tags` |
 | `_quack_mesh.pending_peers` | `node_id` | `node_id`, `pubkey`, `advertise_uri`, `requested_at`, `status` |
 | `_quack_mesh.revocations` | `revoked_node_id` | `revoked_node_id`, `revoked_pubkey`, `revoked_at`, `reason`, `issuer_id`, `issuer_sig` |

@@ -2,6 +2,8 @@
 
 This guide walks through starting a `quack_mesh` node, onboarding peers with Tailscale-style `mesh_invite` tokens (both pre-authorized and interactive approval), verifying SQL-first persistence, and recovering on restart with a single `CALL mesh_up();`.
 
+> **Deep dive:** For how paired relay onboarding compares to flat DNS, `erpl-tunnel`, and LAN mDNS — and why gossip runs here — see [Background 01: Mesh Modes & Discovery Principles](../background/01-mesh-modes-and-discovery.md).
+
 ---
 
 ## 1. Prerequisites

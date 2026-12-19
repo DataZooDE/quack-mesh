@@ -9,6 +9,7 @@
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/dns_resolver.hpp"
 #include "quack_mesh/lsdb.hpp"
+#include "quack_mesh/mdns_sd.hpp"
 #include "quack_mesh/router.hpp"
 
 #include <atomic>
@@ -31,7 +32,12 @@ struct MeshPeerLink {
 	string state = "UP";
 	string inbound_token;
 	string outbound_token;
-	string source = "paired"; // "paired" | "dns" | "srv"
+	string source = "paired"; // "paired" | "dns" | "srv" | "tunnel" | "mdns"
+	string via_tunnel;        // erpl_tunnel secret name (empty for direct links)
+	string remote_uri;        // original URI behind via_tunnel (uri holds local 127.0.0.1 forward)
+	int64_t tunnel_id = -1;   // managed erpl_tunnel import id (-1 if none)
+	bool disable_ssl = false;
+	bool has_disable_ssl_override = false;
 	double rtt_ms = 0.0;
 	double mbps = 0.0;
 	bool metrics_initialized = false;
@@ -130,8 +136,24 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	bool dns_srv = false;
 	string dns_srv_name;
 	string cluster_token; // stored redacted in DuckDB SecretManager (quack_mesh_peer)
-	std::atomic<bool> has_dns_domain{false};
 	std::shared_ptr<quack_mesh::CachingDnsResolver> dns_resolver;
+
+	// erpl_tunnel provider integration (Tailscale tags, NetBird, SSH bastion)
+	string tunnel_secret;
+	string tunnel_tag = "tag:erpl-tunnel";
+	uint16_t tunnel_port = 9494;
+	int32_t tunnel_remote_port = -1; // -1 = inherit local listen port, 0 = SSH server-allocated
+	int64_t export_tunnel_id = -1;
+	string tunnel_backend;
+	string tunnel_self_ip;
+	std::unordered_map<int64_t, string> managed_tunnels; // tunnel_id -> label (owned by quack_mesh only)
+
+	// Local LAN mDNS / DNS-SD (_quack-mesh._tcp.local)
+	bool mdns_enabled = false;
+	std::shared_ptr<quack_mesh::MdnsService> mdns_service;
+
+	// Lock-free O(1) fast path for PlannerExtension::pre_bind_function
+	std::atomic<bool> has_lazy_discovery{false};
 
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> identity_keys;
 	string identity_pubkey_b64;
@@ -171,13 +193,29 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	string GetObjectType() override {
 		return ObjectType();
 	}
-	optional_idx GetEstimatedCacheMemory() const {
+	optional_idx GetEstimatedCacheMemory() const override {
 		return optional_idx();
 	}
 };
 
 MeshInstanceState &GetMeshState(DatabaseInstance &db);
 MeshInstanceState &GetMeshState(ClientContext &context);
+
+/// Returns true if outbound Quack connections on `link` must disable TLS.
+/// Tunneled links (127.0.0.1 loopback forwards over SSH/WireGuard) always disable inner TLS.
+inline bool EffectiveLinkDisableSsl(const MeshInstanceState &state, const MeshPeerLink &link) {
+	if (!link.via_tunnel.empty()) {
+		return true;
+	}
+	return link.has_disable_ssl_override ? link.disable_ssl : state.disable_ssl;
+}
+
+/// Updates the lock-free pre_bind discovery fast-path flag (call under state.mu).
+inline void RefreshLazyDiscoveryFlagLocked(MeshInstanceState &state) {
+	state.has_lazy_discovery.store(
+	    !state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled,
+	    std::memory_order_release);
+}
 
 /// Returns a thread-safe snapshot of the node's Ed25519 identity keypair under `state.mu`.
 inline std::shared_ptr<const quack_mesh::Ed25519KeyPair> SnapshotIdentityKeys(const MeshInstanceState &state) {
@@ -251,6 +289,14 @@ bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &
 std::shared_ptr<quack_mesh::CachingDnsResolver> GetOrCreateDnsResolver(MeshInstanceState &state);
 void ClearDnsCache(MeshInstanceState &state);
 bool ResolveAndRegisterDnsPeer(MeshInstanceState &state, const string &node_id, string &fqdn_out, string &err_out);
+
+/// mDNS/DNS-SD (_quack-mesh._tcp.local) and erpl_tunnel discovery helpers.
+void StartMdnsService(MeshInstanceState &state);
+void StopMdnsService(MeshInstanceState &state);
+bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state, const string &node_id,
+                                  string &target_out, string &err_out);
+bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id, string &addr_out, string &err_out);
+bool HasAnyLazyDiscovery(const MeshInstanceState &state);
 
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);

@@ -1,0 +1,101 @@
+services:
+  bastion:
+    build:
+      context: ../configs/sshd
+      dockerfile: Dockerfile
+    image: quack-mesh-sshd:e2e
+    hostname: bastion
+    volumes:
+      - ${SSH_KEYS_DIR:-../configs/sshd}:/keys:ro
+    healthcheck:
+      test: ["CMD", "sh", "-c", "test -f /run/sshd.pid || pgrep sshd >/dev/null"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 40
+    networks:
+      hub_net:
+        ipv4_address: 10.239.52.2
+      plant_net:
+        ipv4_address: 10.239.53.2
+
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      bastion:
+        condition: service_started
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - ${SSH_KEYS_DIR:-../configs/sshd}:/keys:ro
+      - hub_ssh_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      hub_net:
+        ipv4_address: 10.239.52.10
+
+  plant-17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant-17
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      bastion:
+        condition: service_started
+    environment:
+      NODE_ROLE: plant_17
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      DB_PATH: /data/plant-17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - ${SSH_KEYS_DIR:-../configs/sshd}:/keys:ro
+      - plant17_ssh_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      plant_net:
+        ipv4_address: 10.239.53.17
+
+volumes:
+  hub_ssh_data:
+  plant17_ssh_data:
+
+networks:
+  hub_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.239.52.0/24
+  plant_net:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.239.53.0/24

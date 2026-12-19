@@ -4,6 +4,8 @@ When every node can already reach its peers over a flat L3 overlay (**Tailscale*
 
 Set `dns_domain` in `CALL mesh_up(...)` and `quack_mesh` lazily resolves `<node_id>.<dns_domain>` on first query via DuckDB's pre-bind planner hook, validates the peer according to your chosen `dns_trust` mode, and runs with **0 bytes/sec idle control traffic**.
 
+> **Deep dive:** For why exact-match RFC 1123 naming avoids silent collisions, see [Background 01: Mesh Modes & Discovery Principles](../background/01-mesh-modes-and-discovery.md). For what TOFU is, why `MESH_DNS_AUTH_REQUIRED` fails closed, and when to upgrade to `dns_txt` or `oauth`, see [Background 02: Security & Trust Principles](../background/02-security-and-trust-principles.md).
+
 ---
 
 ## 1. Exact-Match Naming & Quoted Identifiers

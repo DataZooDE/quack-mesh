@@ -2,6 +2,8 @@
 
 This guide covers day-2 mesh operations: link-state pull gossip, Dijkstra routing, pre-chunk failover (`QS1`), mid-stream abort (`QS2`), local plant autonomy (`NFR-6`), observability views, key rotation, peer revocation, and backups.
 
+> **Deep dive:** For the EWMA cost model, why relays pipe chunks without buffering (`QS1` vs `QS2`), and SQL-first state recovery, see [Background 03: Routing, Federated Execution & Failure Semantics](../background/03-routing-federation-and-failure-semantics.md) and [Background 01: Mesh Modes & Discovery Principles](../background/01-mesh-modes-and-discovery.md).
+
 ---
 
 ## 1. Pull Gossip, EWMA Metrics & Dijkstra Routing

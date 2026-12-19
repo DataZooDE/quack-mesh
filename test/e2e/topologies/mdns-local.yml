@@ -1,0 +1,91 @@
+services:
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - hub_mdns_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_mdns_local:
+        ipv4_address: 10.239.51.10
+
+  plant-17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant-17
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_17
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant-17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant17_mdns_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_mdns_local:
+        ipv4_address: 10.239.51.17
+
+  plant-03:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant-03
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_03
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant-03.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant03_mdns_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_mdns_local:
+        ipv4_address: 10.239.51.13
+
+volumes:
+  hub_mdns_data:
+  plant17_mdns_data:
+  plant03_mdns_data:
+
+networks:
+  net_mdns_local:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.239.51.0/24

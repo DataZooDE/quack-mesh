@@ -14,9 +14,9 @@ description: >
 
 | Function | Returns |
 |---|---|
-| `mesh_status()` | Local `node_id`, `state`, `pubkey`, `fingerprint`, `listen`, `advertise`, `epoch`, `link_count`, `pending_count`, `auth_mode`, `dns_domain`, `dns_port`, `dns_trust` |
-| `mesh_doctor()` | Health checks (`node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, links, TLS, `auth_mode`, `dns_resolver` when `dns_domain` set) |
-| `mesh_discover()` | Proactive DNS `SRV` discovery (`node_id`, `fqdn`, `port`, `source`, `status`) |
+| `mesh_status()` | Local `node_id`, `state`, `pubkey`, `fingerprint`, `listen`, `advertise`, `epoch`, `link_count`, `pending_count`, `auth_mode`, `dns_domain`, `dns_port`, `dns_trust`, `tunnel_secret`, `mdns` |
+| `mesh_doctor()` | Health checks (`node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, links, TLS, `auth_mode`, plus `dns_resolver`, `tunnel_export`, `tunnel_links`, `mdns_sd` when active) |
+| `mesh_discover()` | Unified zero-gossip discovery across DNS `SRV` (`srv`), `erpl_tunnel` Tailscale tags (`tunnel`), and local mDNS (`mdns`) (`node_id`, `fqdn`, `port`, `source`, `status`) |
 | `mesh_nodes()` | Known LSDB nodes (`node`, `epoch`, `last_seq`, `age_ms`, `reachable`) |
 | `mesh_links()` | Direct peer links (`peer_id`, `uri`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`) |
 | `mesh_routes()` | Shortest Dijkstra `path`, `cost`, `hops`, and disjoint backup `alt_path` per `dest` |

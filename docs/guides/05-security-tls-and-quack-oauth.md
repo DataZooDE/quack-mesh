@@ -2,6 +2,8 @@
 
 `quack_mesh` separates **node-to-node link trust** (Ed25519 keys, signed envelopes/LSAs, link TLS) from **end-user authentication & table authorization** (delegated to [`quack-oauth`](https://github.com/DataZooDE/quack-oauth)).
 
+> **Deep dive:** For the first-principles walkthrough of all five defense-in-depth layers, TOFU, link-caller binding, and the confused-deputy problem, see [Background 02: Security & Trust Principles](../background/02-security-and-trust-principles.md) and [`quack-oauth`'s Security Principles](https://github.com/DataZooDE/quack-oauth/blob/main/docs/background/01-oauth-security-principles.md).
+
 ---
 
 ## 1. Defense-in-Depth Architecture

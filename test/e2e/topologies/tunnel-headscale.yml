@@ -1,0 +1,136 @@
+services:
+  headscale:
+    image: headscale/headscale:0.26.1
+    hostname: headscale
+    command: serve
+    volumes:
+      - ../configs/headscale/config.yaml:/etc/headscale/config.yaml:ro
+      - ../configs/headscale/acl.hujson:/etc/headscale/acl.hujson:ro
+      - headscale_e2e_data:/var/lib/headscale
+    networks:
+      net_headscale:
+        ipv4_address: 10.239.54.5
+
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - headscale
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - hub_hs_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_headscale:
+        ipv4_address: 10.239.54.10
+
+  hub-lazy:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub-lazy
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - headscale
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      DB_PATH: /data/hub-lazy.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - hub_lazy_hs_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_headscale:
+        ipv4_address: 10.239.54.11
+
+  plant-17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant-17
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - headscale
+    environment:
+      NODE_ROLE: plant_17
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      DB_PATH: /data/plant-17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - plant17_hs_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      net_headscale:
+        ipv4_address: 10.239.54.17
+
+  # Untagged real Tailscale decoy node — must be ignored by default tunnel_tag := 'tag:erpl-tunnel'
+  decoy:
+    image: tailscale/tailscale:stable
+    hostname: decoy
+    profiles: ["decoy"]
+    cap_add:
+      - NET_ADMIN
+    environment:
+      TS_AUTHKEY: ${DECOY_AUTHKEY:-}
+      TS_HOSTNAME: decoy
+      TS_USERSPACE: "true"
+      TS_EXTRA_ARGS: --login-server=http://10.239.54.5:8080 --accept-dns=false
+      TS_STATE_DIR: /var/lib/tailscale
+    volumes:
+      - decoy_hs_data:/var/lib/tailscale
+    networks:
+      net_headscale:
+        ipv4_address: 10.239.54.99
+
+volumes:
+  headscale_e2e_data:
+  hub_hs_data:
+  hub_lazy_hs_data:
+  plant17_hs_data:
+  decoy_hs_data:
+
+networks:
+  net_headscale:
+    driver: bridge
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.239.54.0/24

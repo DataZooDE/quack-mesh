@@ -1,6 +1,8 @@
 #include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/tunnel_bridge.hpp"
+#include "quack_mesh/tunnel_spec.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
@@ -15,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <arpa/inet.h>
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -102,6 +105,7 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 
 MeshInstanceState::~MeshInstanceState() {
 	StopBackgroundGossipAgent(*this);
+	StopMdnsService(*this);
 }
 
 MeshInstanceState &GetMeshState(DatabaseInstance &db) {
@@ -236,16 +240,30 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_trust VARCHAR DEFAULT 'auto'");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv BOOLEAN DEFAULT false");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv_name VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_secret VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_tag VARCHAR DEFAULT 'tag:erpl-tunnel'");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_port INTEGER DEFAULT 9494");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_remote_port INTEGER DEFAULT -1");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS mdns_enabled BOOLEAN DEFAULT false");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
 	                 " (peer_id VARCHAR PRIMARY KEY, uri VARCHAR NOT NULL, pubkey VARCHAR NOT NULL, "
 	                 "secret_name VARCHAR NOT NULL, state VARCHAR NOT NULL, rtt_ms DOUBLE NOT NULL DEFAULT 0.0, "
 	                 "mbps DOUBLE NOT NULL DEFAULT 0.0, failures INTEGER NOT NULL DEFAULT 0, last_ok TIMESTAMP, "
-	                 "source VARCHAR NOT NULL DEFAULT 'paired')");
+	                 "source VARCHAR NOT NULL DEFAULT 'paired', via_tunnel VARCHAR NOT NULL DEFAULT '', "
+	                 "remote_uri VARCHAR NOT NULL DEFAULT '', disable_ssl BOOLEAN NOT NULL DEFAULT false, "
+	                 "has_disable_ssl_override BOOLEAN NOT NULL DEFAULT false)");
+	const string links_tbl = QualifiedMeshTable(state, "links");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'paired'");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS via_tunnel VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS remote_uri VARCHAR DEFAULT ''");
 	ExecWriteSql(db, state,
-	             "ALTER TABLE " + QualifiedMeshTable(state, "links") +
-	                 " ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'paired'");
+	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS disable_ssl BOOLEAN DEFAULT false");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS has_disable_ssl_override BOOLEAN DEFAULT false");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
@@ -415,8 +433,10 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    "BEGIN TRANSACTION; DELETE FROM %s; "
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
 	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig, "
-	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name) "
-	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s); "
+	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, "
+	    "tunnel_secret, tunnel_tag, tunnel_port, tunnel_remote_port, mdns_enabled) "
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s, "
+	    "%s, %s, %d, %d, %s); "
 	    "COMMIT;",
 	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
@@ -424,7 +444,9 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    state.disable_ssl ? "true" : "false", cert_sql, key_sql, ca_sql,
 	    static_cast<long long>(state.pull_interval_ms), static_cast<long long>(state.key_rotated_at_ms),
 	    SqlQuote(state.key_rotation_sig), SqlQuote(state.dns_domain), static_cast<int>(state.dns_port),
-	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name));
+	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name),
+	    SqlQuote(state.tunnel_secret), SqlQuote(state.tunnel_tag), static_cast<int>(state.tunnel_port),
+	    static_cast<int>(state.tunnel_remote_port), state.mdns_enabled ? "true" : "false");
 	ExecWriteSql(db, state, sql);
 }
 
@@ -443,11 +465,13 @@ void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPe
 	const string last_ok_sql =
 	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
 	const string sql = StringUtil::Format(
-	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source) "
-	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s)",
+	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source, "
+	    "via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override) "
+	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s, %s, %s, %s, %s)",
 	    tbl, SqlQuote(link.peer_id), SqlQuote(link.uri), SqlQuote(link.pubkey), SqlQuote(link.secret_name),
 	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql,
-	    SqlQuote(link.source.empty() ? "paired" : link.source));
+	    SqlQuote(link.source.empty() ? "paired" : link.source), SqlQuote(link.via_tunnel), SqlQuote(link.remote_uri),
+	    link.disable_ssl ? "true" : "false", link.has_disable_ssl_override ? "true" : "false");
 	ExecWriteSql(db, state, sql);
 }
 
@@ -568,7 +592,9 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
 	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, ''), "
 	        "COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), COALESCE(dns_trust, 'auto'), "
-	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, '') FROM " +
+	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
+	        "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:erpl-tunnel'), "
+	        "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false) FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
@@ -597,6 +623,13 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	string l_dns_trust = cfg_chunk->GetValue(16, 0).IsNull() ? "auto" : cfg_chunk->GetValue(16, 0).ToString();
 	bool l_dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
 	string l_dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
+	string l_tunnel_secret = cfg_chunk->GetValue(19, 0).IsNull() ? "" : cfg_chunk->GetValue(19, 0).ToString();
+	string l_tunnel_tag = cfg_chunk->GetValue(20, 0).IsNull() ? "tag:erpl-tunnel" : cfg_chunk->GetValue(20, 0).ToString();
+	const int32_t raw_tunnel_port = cfg_chunk->GetValue(21, 0).GetValue<int32_t>();
+	uint16_t l_tunnel_port =
+	    (raw_tunnel_port > 0 && raw_tunnel_port <= 65535) ? static_cast<uint16_t>(raw_tunnel_port) : 9494;
+	int32_t l_tunnel_remote_port = cfg_chunk->GetValue(22, 0).GetValue<int32_t>();
+	bool l_mdns_enabled = cfg_chunk->GetValue(23, 0).GetValue<bool>();
 	string l_cluster_token;
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
@@ -610,7 +643,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	std::unordered_map<string, MeshPeerLink> l_links;
 	auto links_res = ExecReadSql(
 	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
-	        "COALESCE(source, 'paired') FROM " +
+	        "COALESCE(source, 'paired'), COALESCE(via_tunnel, ''), COALESCE(remote_uri, ''), "
+	        "COALESCE(disable_ssl, false), COALESCE(has_disable_ssl_override, false) FROM " +
 	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -625,6 +659,10 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
 			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
 			link.source = chunk->GetValue(9, r).IsNull() ? "paired" : chunk->GetValue(9, r).ToString();
+			link.via_tunnel = chunk->GetValue(10, r).IsNull() ? "" : chunk->GetValue(10, r).ToString();
+			link.remote_uri = chunk->GetValue(11, r).IsNull() ? "" : chunk->GetValue(11, r).ToString();
+			link.disable_ssl = chunk->GetValue(12, r).GetValue<bool>();
+			link.has_disable_ssl_override = chunk->GetValue(13, r).GetValue<bool>();
 			l_links[link.peer_id] = std::move(link);
 		}
 	}
@@ -779,11 +817,16 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.key_rotated_at_ms = l_key_rotated_at_ms;
 	state.key_rotation_sig = std::move(l_key_rotation_sig);
 	state.dns_domain = std::move(l_dns_domain);
-	state.has_dns_domain.store(!state.dns_domain.empty(), std::memory_order_release);
 	state.dns_port = l_dns_port;
 	state.dns_trust = std::move(l_dns_trust);
 	state.dns_srv = l_dns_srv;
 	state.dns_srv_name = std::move(l_dns_srv_name);
+	state.tunnel_secret = std::move(l_tunnel_secret);
+	state.tunnel_tag = std::move(l_tunnel_tag);
+	state.tunnel_port = l_tunnel_port;
+	state.tunnel_remote_port = l_tunnel_remote_port;
+	state.mdns_enabled = l_mdns_enabled;
+	RefreshLazyDiscoveryFlagLocked(state);
 	state.cluster_token = std::move(l_cluster_token);
 	state.identity_fingerprint = std::move(l_fingerprint);
 	state.identity_keys = std::move(loaded_keys);
@@ -1301,6 +1344,261 @@ bool ResolveAndRegisterDnsPeer(MeshInstanceState &state, const string &node_id, 
 	state.links[node_id] = std::move(link);
 	RecomputeRoutingTableLocked(state);
 	return true;
+}
+
+void StartMdnsService(MeshInstanceState &state) {
+	StopMdnsService(state);
+
+	quack_mesh::MdnsConfig cfg;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || !state.mdns_enabled) {
+			return;
+		}
+		if (!quack_mesh::IsValidDnsLabel(state.node_id)) {
+			return;
+		}
+		cfg.node_id = state.node_id;
+		cfg.pubkey_b64url = state.identity_pubkey_b64;
+		cfg.tls = !state.disable_ssl;
+		uint16_t parsed_port = 9494;
+		string parsed_host;
+		string perr;
+		auto try_set_ipv4 = [&](const string &host) {
+			if (!host.empty() && host != "0.0.0.0" && host != "127.0.0.1" && host != "localhost") {
+				in_addr addr4{};
+				if (::inet_pton(AF_INET, host.c_str(), &addr4) == 1) {
+					cfg.ip_address = host;
+					cfg.bind_interface = host;
+				}
+			}
+		};
+		if (!state.advertise.empty() && quack_mesh::ParseQuackHostPort(state.advertise, parsed_host, parsed_port, perr)) {
+			cfg.service_port = parsed_port;
+			try_set_ipv4(parsed_host);
+		} else if (!state.listen.empty() &&
+		           quack_mesh::ParseQuackHostPort(state.listen, parsed_host, parsed_port, perr)) {
+			cfg.service_port = parsed_port;
+			try_set_ipv4(parsed_host);
+		}
+		if (cfg.ip_address.empty()) {
+			cfg.ip_address = quack_mesh::MdnsService::DetectLocalIpv4();
+		}
+	}
+
+	auto svc = std::make_shared<quack_mesh::MdnsService>(std::move(cfg));
+	string err;
+	if (!svc->Start(err)) {
+		// Keep node usable; mesh_doctor() reports mdns_sd status.
+		return;
+	}
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.mdns_service = std::move(svc);
+}
+
+void StopMdnsService(MeshInstanceState &state) {
+	std::shared_ptr<quack_mesh::MdnsService> svc;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		svc = std::move(state.mdns_service);
+	}
+	if (svc) {
+		svc->Stop(); // emits RFC 6762 TTL=0 goodbye packet
+	}
+}
+
+bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state, const string &node_id,
+                                  string &target_out, string &err_out) {
+	target_out.clear();
+	err_out.clear();
+
+	string tunnel_secret;
+	string tunnel_backend;
+	string tunnel_tag;
+	string self_id;
+	string self_ip;
+	uint16_t tunnel_port = 9494;
+	string cluster_token;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || state.tunnel_secret.empty()) {
+			err_out = "tunnel_secret is not configured";
+			return false;
+		}
+		if (state.tunnel_backend != "tailscale" && state.tunnel_backend != "netbird") {
+			err_out = "tunnel backend '" + state.tunnel_backend + "' does not support peer discovery";
+			return false;
+		}
+		if (node_id == state.node_id) {
+			err_out = "cannot resolve self as remote tunnel peer";
+			return false;
+		}
+		if (state.revocations.find(node_id) != state.revocations.end()) {
+			err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+			return false;
+		}
+		tunnel_secret = state.tunnel_secret;
+		tunnel_backend = state.tunnel_backend;
+		tunnel_tag = state.tunnel_tag;
+		self_id = state.node_id;
+		self_ip = state.tunnel_self_ip;
+		tunnel_port = state.tunnel_port;
+		cluster_token = state.cluster_token;
+	}
+
+	vector<TunnelRawPeer> raw_peers;
+	try {
+		raw_peers = QueryRawTunnelPeers(db, tunnel_secret);
+	} catch (const std::exception &ex) {
+		err_out = ex.what();
+		return false;
+	}
+
+	string matched_target;
+	const string want_lower = StringUtil::Lower(node_id);
+	for (const auto &rp : raw_peers) {
+		quack_mesh::TunnelPeerCandidate cand{rp.backend, rp.host_name, rp.dns_name, rp.mesh_ip, rp.tags, rp.online};
+		string dial_target;
+		if (!quack_mesh::MatchesTunnelPeerFilter(cand, tunnel_tag, self_id, self_ip, dial_target)) {
+			continue;
+		}
+		if (StringUtil::Lower(rp.host_name) == want_lower) {
+			matched_target = std::move(dial_target);
+			break;
+		}
+	}
+	if (matched_target.empty()) {
+		err_out = "peer '" + node_id + "' not found in tunnel_peers('" + tunnel_secret + "') matching tag '" +
+		          tunnel_tag + "'";
+		return false;
+	}
+
+	TunnelImportResult imp;
+	try {
+		imp = EnsureImportTunnel(db, state, node_id, tunnel_secret, matched_target, tunnel_port);
+	} catch (const std::exception &ex) {
+		err_out = ex.what();
+		return false;
+	}
+
+	const string host_fmt =
+	    (matched_target.find(':') != string::npos && matched_target.front() != '[') ? ("[" + matched_target + "]")
+	                                                                                : matched_target;
+	const string remote_uri = StringUtil::Format("quack:%s:%u", host_fmt, static_cast<unsigned>(tunnel_port));
+	target_out = remote_uri;
+
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (state.revocations.find(node_id) != state.revocations.end()) {
+		err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+		return false;
+	}
+	auto existing = state.links.find(node_id);
+	if (existing != state.links.end()) {
+		if (existing->second.source == "paired" && existing->second.via_tunnel.empty()) {
+			return true;
+		}
+		existing->second.via_tunnel = tunnel_secret;
+		existing->second.remote_uri = remote_uri;
+		existing->second.uri = imp.local_uri;
+		existing->second.tunnel_id = imp.tunnel_id;
+		existing->second.disable_ssl = true;
+		existing->second.has_disable_ssl_override = true;
+		if (existing->second.outbound_token.empty()) {
+			existing->second.outbound_token = cluster_token;
+		}
+		existing->second.state = "UP";
+		existing->second.last_ok_ms = NowEpochMs();
+		RecomputeRoutingTableLocked(state);
+		return true;
+	}
+
+	MeshPeerLink link;
+	link.peer_id = node_id;
+	link.uri = imp.local_uri;
+	link.remote_uri = remote_uri;
+	link.via_tunnel = tunnel_secret;
+	link.tunnel_id = imp.tunnel_id;
+	link.disable_ssl = true;
+	link.has_disable_ssl_override = true;
+	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(node_id);
+	link.state = "UP";
+	link.source = "tunnel";
+	link.outbound_token = cluster_token;
+	link.last_ok_ms = NowEpochMs();
+	state.links[node_id] = std::move(link);
+	RecomputeRoutingTableLocked(state);
+	return true;
+}
+
+bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id, string &addr_out, string &err_out) {
+	addr_out.clear();
+	err_out.clear();
+
+	std::shared_ptr<quack_mesh::MdnsService> svc;
+	string cluster_token;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || !state.mdns_enabled || !state.mdns_service) {
+			err_out = "mDNS service is not running";
+			return false;
+		}
+		if (node_id == state.node_id) {
+			err_out = "cannot resolve self via mDNS";
+			return false;
+		}
+		if (state.revocations.find(node_id) != state.revocations.end()) {
+			err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+			return false;
+		}
+		svc = state.mdns_service;
+		cluster_token = state.cluster_token;
+	}
+
+	if (!quack_mesh::IsValidDnsLabel(node_id)) {
+		err_out = "node_id '" + node_id + "' is not a valid RFC 1123 DNS label";
+		return false;
+	}
+
+	quack_mesh::MdnsPeerRecord rec;
+	if (!svc->ResolvePeer(node_id, rec, 600)) {
+		err_out = "mDNS peer '" + node_id + "' not found on _quack-mesh._tcp.local";
+		return false;
+	}
+
+	const string dial_addr = !rec.ip.empty() ? rec.ip : rec.host;
+	if (dial_addr.empty() || rec.port == 0) {
+		err_out = "mDNS peer '" + node_id + "' missing address or port";
+		return false;
+	}
+	addr_out = quack_mesh::BuildDnsPeerUri(dial_addr, rec.port);
+
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (state.revocations.find(node_id) != state.revocations.end()) {
+		err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+		return false;
+	}
+	auto existing = state.links.find(node_id);
+	if (existing != state.links.end()) {
+		return true;
+	}
+	MeshPeerLink link;
+	link.peer_id = node_id;
+	link.uri = addr_out;
+	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(node_id);
+	link.state = "UP";
+	link.source = "mdns";
+	link.disable_ssl = !rec.tls;
+	link.has_disable_ssl_override = true;
+	link.outbound_token = cluster_token;
+	link.last_ok_ms = NowEpochMs();
+	state.links[node_id] = std::move(link);
+	RecomputeRoutingTableLocked(state);
+	return true;
+}
+
+bool HasAnyLazyDiscovery(const MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	return !state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled;
 }
 
 } // namespace duckdb

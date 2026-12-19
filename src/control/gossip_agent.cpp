@@ -29,6 +29,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		string peer_id;
 		string uri;
 		string outbound_token;
+		bool disable_ssl = true;
 		uint64_t rx_cursor = 0;
 		string prev_state;
 	};
@@ -36,7 +37,6 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 	vector<LinkSnapshot> links_snap;
 	string self_id;
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> keys_copy;
-	bool disable_ssl = true;
 	int64_t last_originated = 0;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -45,14 +45,14 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		}
 		self_id = state.node_id;
 		keys_copy = state.identity_keys;
-		disable_ssl = state.disable_ssl;
 		last_originated = state.last_lsa_originated_ms;
 		for (const auto &kv : state.links) {
 			if (kv.second.uri.empty() || state.revocations.find(kv.first) != state.revocations.end()) {
 				continue;
 			}
-			links_snap.push_back(
-			    {kv.first, kv.second.uri, kv.second.outbound_token, kv.second.peer_rx_cursor, kv.second.state});
+			links_snap.push_back({kv.first, kv.second.uri, kv.second.outbound_token,
+			                      EffectiveLinkDisableSsl(state, kv.second), kv.second.peer_rx_cursor,
+			                      kv.second.state});
 		}
 	}
 
@@ -78,7 +78,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
 		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-		const string q = BuildQuackQueryCall(ls.uri, inner, disable_ssl, ls.outbound_token);
+		const string q = BuildQuackQueryCall(ls.uri, inner, ls.disable_ssl, ls.outbound_token);
 
 		const auto t0 = std::chrono::steady_clock::now();
 		bool ok = false;
