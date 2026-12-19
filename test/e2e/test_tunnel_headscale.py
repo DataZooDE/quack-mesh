@@ -214,12 +214,21 @@ con.sql(\"\"\"
     );
     CALL mesh_up(
         node_id       := 'hub-lazy',
-        listen        := 'quack:127.0.0.1:9495',
+        listen        := '',
         tunnel_secret := 'ts',
         tunnel_port   := 9494,
         cluster_token := '{CLUSTER_TOKEN}'
     );
 \"\"\")
+import time
+deadline = time.monotonic() + 30.0
+while time.monotonic() < deadline:
+    found = con.sql("SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'plant-17' AND online").fetchall()[0][0]
+    if found >= 1:
+        break
+    time.sleep(0.5)
+else:
+    raise RuntimeError("plant-17 did not appear online in hub-lazy tunnel_peers() within 30s")
 try:
     rows = con.sql(\"\"\"
         SELECT m.matnr, count(*)::BIGINT AS cnt

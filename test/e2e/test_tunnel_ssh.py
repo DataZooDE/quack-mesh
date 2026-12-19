@@ -175,6 +175,7 @@ def test_01_ssh_tunnel_export_and_via_tunnel_link(ssh_cluster: tuple[Chain3Clust
             node_id       := 'hub',
             listen        := 'quack:127.0.0.1:9494',
             advertise     := 'quack:127.0.0.1:9494',
+            pull_interval := INTERVAL 0 SECOND,
             cluster_token := 'ssh-e2e-token-01'
         );
         """,
