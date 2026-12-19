@@ -63,6 +63,9 @@ struct Envelope {
 	std::string sql;
 	std::string schema_hash;
 	int64_t batch = 0;
+	/// Optional base64url-encoded 32-byte Ed25519 pubkey for first-contact TOFU/OAuth flat-DNS pinning.
+	/// Omitted from canonical JSON & wire JSON when empty for full backward compatibility.
+	std::string origin_pubkey;
 	std::string sig;
 };
 

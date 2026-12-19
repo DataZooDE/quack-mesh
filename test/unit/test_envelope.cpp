@@ -269,3 +269,59 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		REQUIRE_FALSE(DecodeEnvelopeWire(huge_wire, decoded, err));
 	}
 }
+
+TEST_CASE("Envelope optional origin_pubkey preserves backward compatibility and is covered by signature",
+          "[envelope][dns][crypto]") {
+	Ed25519KeyPair kp;
+	Ed25519KeyPair other_kp;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(kp, err));
+	REQUIRE(GenerateEd25519KeyPair(other_kp, err));
+
+	const std::string pk_b64 = Base64UrlEncode(kp.public_key.data(), kp.public_key.size());
+	const std::string other_pk_b64 = Base64UrlEncode(other_kp.public_key.data(), other_kp.public_key.size());
+
+	// Empty origin_pubkey is omitted from JSON and canonical bytes (backward-compatible)
+	Envelope legacy = MakeSampleEnvelope();
+	REQUIRE(legacy.origin_pubkey.empty());
+	REQUIRE(SignEnvelope(legacy, kp.private_key, err));
+	const std::string legacy_json = EncodeEnvelopeJson(legacy);
+	REQUIRE(legacy_json.find("origin_pubkey") == std::string::npos);
+	REQUIRE(EnvelopeCanonicalBytes(legacy).find("origin_pubkey") == std::string::npos);
+
+	Envelope legacy_decoded;
+	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
+	REQUIRE(legacy_decoded.origin_pubkey.empty());
+	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+
+	// Non-empty origin_pubkey roundtrips and is covered by canonical signature
+	Envelope dns_env = MakeSampleEnvelope();
+	dns_env.origin_pubkey = pk_b64;
+	REQUIRE(SignEnvelope(dns_env, kp.private_key, err));
+	const std::string dns_json = EncodeEnvelopeJson(dns_env);
+	REQUIRE(dns_json.find("\"origin_pubkey\":\"" + pk_b64 + "\"") != std::string::npos);
+
+	Envelope dns_decoded;
+	REQUIRE(DecodeEnvelopeJson(dns_json, dns_decoded, err));
+	REQUIRE(dns_decoded.origin_pubkey == pk_b64);
+	REQUIRE(VerifyEnvelopeSignature(dns_decoded, kp.public_key));
+
+	// Tampering, stripping, or injecting origin_pubkey invalidates signature
+	Envelope tampered = dns_decoded;
+	tampered.origin_pubkey = other_pk_b64;
+	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+
+	Envelope stripped = dns_decoded;
+	stripped.origin_pubkey.clear();
+	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+
+	Envelope injected = legacy_decoded;
+	injected.origin_pubkey = pk_b64;
+	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+
+	// Non-string origin_pubkey rejected on decode
+	Envelope bad;
+	REQUIRE_FALSE(DecodeEnvelopeJson(
+	    R"({"v":1,"qid":"q1","kind":"QUERY","origin":"hub","origin_pubkey":123,"route":["hub"],"hop":0,"deadline_ms":100,"principal":"","sql":"SELECT 1","schema_hash":"","batch":0,"sig":""})",
+	    bad, err));
+}

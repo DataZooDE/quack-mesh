@@ -29,6 +29,8 @@ set(PURE_SOURCES
     src/core/sql_deparser.cpp
     src/core/fragment_planner.cpp
     src/core/auth_bridge_core.cpp
+    src/core/dns_naming.cpp
+    src/core/dns_resolver.cpp
 )
 
 # DuckDB-integrated extension sources.
@@ -79,6 +81,8 @@ if(Catch2_FOUND)
         test/unit/test_sql_deparser.cpp
         test/unit/test_fragment_planner.cpp
         test/unit/test_auth_bridge_core.cpp
+        test/unit/test_dns_naming.cpp
+        test/unit/test_dns_resolver.cpp
     )
     target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
     target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
