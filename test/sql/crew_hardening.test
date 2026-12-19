@@ -1,0 +1,95 @@
+# name: test/sql/crew_hardening.test
+# description: Crew-review hardening regression tests (CRIT-01..05, HIGH-03, HIGH-14)
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+statement ok
+CREATE TABLE main.items (id INTEGER PRIMARY KEY, qty DOUBLE);
+
+statement ok
+INSERT INTO main.items VALUES (1, 10.0), (2, 20.0), (3, 30.0);
+
+statement ok
+CREATE TABLE main.keys (id INTEGER, max_qty DOUBLE);
+
+statement ok
+INSERT INTO main.keys VALUES (2, 100.0);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_remote (TYPE mesh);
+
+# CRIT-01: Inequality condition before equality condition must collect keys from k.id (2), NOT k.max_qty (100.0)
+query IR
+SELECT o.id, o.qty
+FROM hub_remote.main.items o
+JOIN main.keys k ON o.qty < k.max_qty AND o.id = k.id;
+----
+2	20.0
+
+# CRIT-02: Single-owner explicit multi-statement transaction must NOT partially commit on error
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_remote.main.items VALUES (10, 50.0);
+
+statement error
+INSERT INTO hub_remote.main.items VALUES (1, 99.0);
+----
+Constraint Error
+
+statement error
+COMMIT;
+----
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*)::BIGINT FROM main.items WHERE id = 10;
+----
+0
+
+# HIGH-03: mesh_max_inflight = 1 must not deadlock on multi-scan queries
+statement ok
+SET mesh_max_inflight = 1;
+
+query I
+SELECT count(*)::BIGINT
+FROM hub_remote.main.items a
+JOIN hub_remote.main.items b USING (id);
+----
+3
+
+statement ok
+SET mesh_max_inflight = 16;
+
+# HIGH-14: mesh_doctor() must NOT report OK for peer_links when 0 links or DOWN links exist
+query T
+SELECT status <> 'OK' FROM mesh_doctor() WHERE check_name = 'peer_links';
+----
+true
+
+# CRIT-05: _quack_mesh.config persists disable_ssl and pull_interval_ms across zero-arg restart
+query II
+SELECT disable_ssl, pull_interval_ms FROM _quack_mesh.config;
+----
+true	3000
+
+statement ok
+CALL mesh_down();
+
+statement ok
+CALL mesh_up();
+
+query II
+SELECT disable_ssl, pull_interval_ms FROM _quack_mesh.config;
+----
+true	3000
+
+statement ok
+CALL mesh_down();
