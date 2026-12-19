@@ -1,0 +1,57 @@
+{
+  "writeback": {
+    "path": "/var/lib/anofox/quack-mesh-writeback.jsonl",
+    "dashboards": [
+      "quack-mesh-console",
+      "quack-mesh-console-plugin"
+    ],
+    "writers": {
+      "groups": ["mesh-operators", "mesh-admins"],
+      "users": ["operator@example.com"]
+    },
+    "approvers": {
+      "groups": ["mesh-admins"],
+      "users": ["secops@example.com"]
+    },
+    "tables": {
+      "mesh_desired_decisions": {
+        "key": ["id", "who"],
+        "columns": {
+          "id": "VARCHAR",
+          "who": "VARCHAR",
+          "ts": "VARCHAR",
+          "action": "VARCHAR",
+          "reason": "VARCHAR"
+        },
+        "stamp": {
+          "who": "user",
+          "when": "ts"
+        },
+        "approver_only": ["action"]
+      },
+      "mesh_desired_nodes": {
+        "key": ["id"],
+        "columns": {
+          "id": "VARCHAR",
+          "type": "VARCHAR",
+          "label": "VARCHAR",
+          "stage": "INTEGER"
+        }
+      },
+      "mesh_desired_links": {
+        "key": ["from", "to"],
+        "columns": {
+          "from": "VARCHAR",
+          "to": "VARCHAR"
+        }
+      }
+    },
+    "max_rows": 2000,
+    "text_max_chars": 1000,
+    "rate": {
+      "per_minute": 12,
+      "burst": 5
+    },
+    "max_mb": 256
+  }
+}

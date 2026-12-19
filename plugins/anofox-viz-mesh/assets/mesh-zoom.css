@@ -1,0 +1,13 @@
+/* quack-mesh topology pan/zoom controls, minimap, and hover polish. */
+svg.qm-zoomable { cursor: grab; touch-action: none; }
+svg.qm-zoomable.qm-panning { cursor: grabbing; }
+g[data-qm-far] .qm-s { display: none; }
+.qm-mini-bg { fill: var(--ax-card, #FFFDF5); stroke: var(--ax-line, #1A1A1A); stroke-width: 1; opacity: 0.96; }
+.qm-mini { cursor: pointer; }
+.qm-mini-view { fill: var(--ax-accent, #E65100); fill-opacity: 0.14; stroke: var(--ax-accent, #E65100); stroke-width: 1.2; }
+.qm-btn { cursor: pointer; }
+.qm-btn rect { fill: var(--ax-card, #FFFDF5); stroke: var(--ax-line, #1A1A1A); stroke-width: 1; }
+.qm-btn text { font: 600 13px system-ui, -apple-system, sans-serif; fill: var(--ax-ink, #1A1A1A); pointer-events: none; }
+.qm-btn:hover rect, .qm-btn:focus rect { stroke: var(--ax-accent, #E65100); }
+g[data-node] { cursor: pointer; }
+g[data-node]:hover rect.qm-card { stroke-width: 2.8; }
