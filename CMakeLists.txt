@@ -22,6 +22,13 @@ set(PURE_SOURCES
     src/core/crypto_ed25519.cpp
     src/core/envelope.cpp
     src/core/invite_token.cpp
+    src/core/lsdb.cpp
+    src/core/router.cpp
+    src/core/bloom.cpp
+    src/core/cost_model.cpp
+    src/core/sql_deparser.cpp
+    src/core/fragment_planner.cpp
+    src/core/auth_bridge_core.cpp
 )
 
 # DuckDB-integrated extension sources.
@@ -58,6 +65,13 @@ if(Catch2_FOUND)
         test/unit/test_crypto.cpp
         test/unit/test_envelope.cpp
         test/unit/test_invite_token.cpp
+        test/unit/test_lsdb.cpp
+        test/unit/test_router.cpp
+        test/unit/test_bloom.cpp
+        test/unit/test_cost_model.cpp
+        test/unit/test_sql_deparser.cpp
+        test/unit/test_fragment_planner.cpp
+        test/unit/test_auth_bridge_core.cpp
     )
     target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
     target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
