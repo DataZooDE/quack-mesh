@@ -717,13 +717,31 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 	};
 
+	bool require_oauth_for_control = needs_oauth_pin;
+	if (!require_oauth_for_control) {
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto lit = state.links.find(env.origin);
+		const bool is_paired_origin = (lit != state.links.end() && lit->second.source == "paired");
+		require_oauth_for_control =
+		    (state.auth_mode == "quack_oauth" && !state.dns_domain.empty() && state.dns_trust == "oauth" &&
+		     !is_paired_origin);
+	}
+
 	if (env.kind == quack_mesh::EnvelopeKind::PING) {
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
+		}
 		return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT};
 		names = {"responder", "hop", "ts_ms"};
 		return std::move(bind_data);
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
+		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"lsdb_sync_json"};
 		return std::move(bind_data);
@@ -732,6 +750,10 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::TRACE) {
 		if (env.sql.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: TRACE envelope missing qid");
+		}
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
 		}
 		return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,

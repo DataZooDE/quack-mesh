@@ -202,7 +202,7 @@ print(json.dumps({"issuer": cfg["issuer"], "jwks_uri": cfg["jwks_uri"], "jwt": j
     return data["issuer"], data["jwks_uri"], data["jwt"]
 
 
-def _generate_rogue_ed25519_and_sign_envelope(cluster: Chain3Cluster, service: str, origin: str, receiver: str, sql: str) -> tuple[str, str]:
+def _generate_rogue_ed25519_and_sign_envelope(cluster: Chain3Cluster, service: str, origin: str, receiver: str, sql: str, kind: str = "QUERY") -> tuple[str, str]:
     """Generate a rogue Ed25519 keypair via openssl CLI inside container and sign a mesh_exec envelope.
 
     Returns (rogue_pubkey_b64url, envelope_wire_b64url).
@@ -226,7 +226,7 @@ with tempfile.TemporaryDirectory() as d:
     canonical = {{
         "batch": 0,
         "deadline_ms": int(time.time() * 1000) + 30000,
-        "kind": "QUERY",
+        "kind": {kind!r},
         "origin": {origin!r},
         "origin_pubkey": pub_b64,
         "principal": "",
@@ -562,8 +562,10 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
     """RED: Combine flat dns_domain discovery with real Keycloak OIDC JWT + quack_oauth policy_table."""
     cluster, _state = dns_cluster
     issuer, jwks_uri, alice_jwt = _acquire_alice_jwt(cluster)
-    bad_sig_char = "A" if alice_jwt[-1] != "A" else "B"
-    tampered_jwt = alice_jwt[:-1] + bad_sig_char
+    hdr_b64, pay_b64, sig_b64 = alice_jwt.split(".")
+    mid = len(sig_b64) // 2
+    bad_sig_char = "A" if sig_b64[mid] != "A" else "B"
+    tampered_jwt = f"{hdr_b64}.{pay_b64}.{sig_b64[:mid]}{bad_sig_char}{sig_b64[mid + 1:]}"
 
     cluster.node_sql(
         "plant-17",
@@ -599,6 +601,11 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
         """,
     )
 
+    unauth_wires = [
+        (kind, _generate_rogue_ed25519_and_sign_envelope(cluster, "hub", "rogue-oauth", "plant-17", sql_field, kind=kind)[1])
+        for kind, sql_field in (("LSDB_DELTA", "0"), ("TRACE", "q-unauth"), ("PING", ""))
+    ]
+
     try:
         oauth_script = f"""
 import duckdb
@@ -632,6 +639,13 @@ for label, tok in (("missing", ""), ("tampered", "{tampered_jwt}")):
         raise AssertionError(f"{{label}} JWT unexpectedly accepted")
     except Exception as exc:
         assert "MESH_AUTHN_FAILED" in str(exc), f"Expected MESH_AUTHN_FAILED for {{label}} JWT, got: {{exc}}"
+# 4) Unauthenticated self-signed LSDB_DELTA / TRACE / PING rejected with MESH_AUTHN_FAILED on oauth flat-DNS node
+for kind, wire in {unauth_wires!r}:
+    try:
+        con.sql(f"FROM quack_query('quack:plant-17.mesh.local:9501', 'FROM mesh_exec(''{{wire}}'')', disable_ssl=true, token='dns-mesh')").fetchall()
+        raise AssertionError(f"Unauthenticated {{kind}} unexpectedly succeeded on oauth flat-DNS node")
+    except Exception as exc:
+        assert "MESH_AUTHN_FAILED" in str(exc), f"Expected MESH_AUTHN_FAILED for {{kind}}, got: {{exc}}"
 print("OAUTH_DNS_OK")
 """
         res = cluster.exec_python("hub", oauth_script)

@@ -213,9 +213,11 @@ void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector
 		    const string sid = sid_s.GetString();
 		    const string query = query_s.GetString();
 		    MeshAuthSession session;
+		    string self_id;
 		    bool session_valid = false;
 		    {
 			    std::lock_guard<std::mutex> guard(mesh.mu);
+			    self_id = mesh.node_id;
 			    auto it = mesh.auth_sessions.find(sid);
 			    if (it != mesh.auth_sessions.end()) {
 				    session = it->second;
@@ -252,7 +254,7 @@ void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector
 		    // Flat-mesh CLUSTER sessions are strictly limited to direct 1-hop calls from a peer to self.
 		    if (session.kind == MeshAuthSession::Kind::CLUSTER) {
 			    return env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin &&
-			           env.route[1] == mesh.node_id;
+			           env.route[1] == self_id;
 		    }
 
 		    // HLD §8.2 Rule 2: caller link identity must match route[hop - 1].
