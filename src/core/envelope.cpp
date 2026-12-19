@@ -63,6 +63,9 @@ Json CanonicalJsonObject(const Envelope &env) {
 	j["sql"] = env.sql;
 	j["schema_hash"] = env.schema_hash;
 	j["batch"] = env.batch;
+	if (!env.origin_pubkey.empty()) {
+		j["origin_pubkey"] = env.origin_pubkey;
+	}
 	return j;
 }
 
@@ -212,6 +215,15 @@ bool DecodeEnvelopeJson(const std::string &json_str, Envelope &out, std::string 
 		return false;
 	}
 	env.batch = batch;
+
+	auto opk_it = j.find("origin_pubkey");
+	if (opk_it != j.end()) {
+		if (!opk_it->is_string()) {
+			err = "non-string field: origin_pubkey";
+			return false;
+		}
+		env.origin_pubkey = opk_it->get<std::string>();
+	}
 
 	if (!RequireStringField(j, "sig", true, env.sig, err)) {
 		return false;
