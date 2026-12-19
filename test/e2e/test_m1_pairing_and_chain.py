@@ -239,6 +239,7 @@ def test_05_two_hop_ping_qualified_reads_and_schema_drift(mesh_cluster: Chain3Cl
 
 def test_06_two_hop_idempotent_writes_and_replay_dedupe(mesh_cluster: Chain3Cluster) -> None:
     """(e) 2-hop single-owner write, cross-node INSERT...SELECT, MESH_MULTI_NODE_WRITE, and qid replay dedupe."""
+    mesh_cluster.node_sql("node_a", "SET GLOBAL mesh_allow_writes = true")
     mesh_cluster.node_sql("node_a", "DELETE FROM main.work_instructions WHERE wi_id < 0")
 
     # 1) 2-hop routed single-owner INSERT

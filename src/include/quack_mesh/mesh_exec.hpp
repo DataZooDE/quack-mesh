@@ -58,6 +58,12 @@ private:
 /// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
+/// Computes local catalog JSON + `catalog_digest` for `EnvelopeKind::CATALOG`.
+string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Computes local table/column statistics JSON + `stats_digest` for `EnvelopeKind::STATS`.
+string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);
 

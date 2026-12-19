@@ -112,7 +112,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 				auto it = state.links.find(ls.peer_id);
 				if (it != state.links.end()) {
 					quack_mesh::LinkMetrics lm{it->second.rtt_ms, it->second.mbps, it->second.metrics_initialized};
-					quack_mesh::UpdateLinkMetricsEwma(lm, rtt_ms, 100.0);
+					quack_mesh::UpdateLinkMetricsEwma(lm, rtt_ms, it->second.mbps);
 					it->second.rtt_ms = lm.rtt_ms;
 					it->second.mbps = lm.mbps;
 					it->second.metrics_initialized = true;
@@ -123,7 +123,12 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 					}
 					it->second.suspect_until_ms = 0;
 					it->second.last_ok_ms = now_ms;
-					it->second.peer_rx_cursor = std::max(it->second.peer_rx_cursor, remote_head);
+					if (remote_head < it->second.peer_rx_cursor) {
+						// Peer restarted with a lower rx_seq; reset cursor so subsequent pulls don't miss LSAs.
+						it->second.peer_rx_cursor = 0;
+					} else {
+						it->second.peer_rx_cursor = remote_head;
+					}
 					updated_link = it->second;
 					have_link = true;
 				}

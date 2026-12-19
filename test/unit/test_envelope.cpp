@@ -262,4 +262,10 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		Envelope bad_decoded;
 		REQUIRE_FALSE(DecodeEnvelopeJson(bad_json, bad_decoded, err));
 	}
+
+	SECTION("oversized envelope wire payload rejected by DecodeEnvelopeWire (LOW-02)") {
+		const std::string huge_wire(17U * 1024U * 1024U, 'A');
+		Envelope decoded;
+		REQUIRE_FALSE(DecodeEnvelopeWire(huge_wire, decoded, err));
+	}
 }
