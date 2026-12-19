@@ -1,0 +1,130 @@
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:25.0
+    hostname: keycloak
+    command:
+      - start-dev
+      - --import-realm
+      - --http-port=8080
+      - --https-port=8443
+      - --https-certificate-file=/certs/keycloak.crt
+      - --https-certificate-key-file=/certs/keycloak.key
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./realm-export.json:/opt/keycloak/data/import/realm.json:ro
+      - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
+    networks:
+      - net_kc_hub
+      - net_kc_p17
+
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - keycloak
+    environment:
+      NODE_ROLE: hub
+      LOAD_QUACK_OAUTH: "1"
+      TRUST_TEST_CA: "1"
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
+      - hub_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_relay
+      - net_kc_hub
+
+  relay:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: relay
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: region_south
+      LOAD_QUACK_OAUTH: "1"
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/relay.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
+      - relay_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_relay
+      - net_relay_p17
+
+  plant_17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_17
+    cap_add:
+      - NET_ADMIN
+    depends_on:
+      - keycloak
+    environment:
+      NODE_ROLE: plant_17
+      LOAD_QUACK_OAUTH: "1"
+      TRUST_TEST_CA: "1"
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
+      - plant_17_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_relay_p17
+      - net_kc_p17
+
+volumes:
+  hub_data:
+  relay_data:
+  plant_17_data:
+
+networks:
+  net_hub_relay:
+    driver: bridge
+    internal: true
+  net_relay_p17:
+    driver: bridge
+    internal: true
+  net_kc_hub:
+    driver: bridge
+    internal: true
+  net_kc_p17:
+    driver: bridge
+    internal: true

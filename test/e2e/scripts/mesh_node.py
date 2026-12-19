@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import traceback
@@ -113,6 +115,18 @@ def seed_initial_data(con: duckdb.DuckDBPyConnection, role: str) -> None:
             return
         _create_orders_table(con, "mes", 1_000_000, "'P17'")
         con.sql("CREATE VIEW IF NOT EXISTS main.orders AS FROM mes.orders")
+        con.sql("CREATE SCHEMA IF NOT EXISTS hr")
+        con.sql(
+            """
+            CREATE TABLE hr.salaries AS
+            SELECT
+                i::BIGINT AS emp_id,
+                'P17' AS plant,
+                round(42000.0 + (i % 60) * 1250.0, 2) AS salary_eur,
+                'E' || ((i % 5) + 1)::VARCHAR AS band
+            FROM range(5000) t(i)
+            """
+        )
     elif role in ("plant_03", "plant_05"):
         exists = con.sql(
             "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mes' AND table_name = 'orders'"
@@ -218,12 +232,19 @@ def main() -> None:
     if os.path.exists(SOCK_PATH):
         os.remove(SOCK_PATH)
 
+    if os.environ.get("TRUST_TEST_CA", "").strip() == "1" and os.path.isfile("/certs/ca.crt"):
+        ca_dst = "/usr/local/share/ca-certificates/quack-mesh-test-ca.crt"
+        shutil.copyfile("/certs/ca.crt", ca_dst)
+        subprocess.run(["update-ca-certificates"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     init_error: str | None = None
     con = duckdb.connect(db_path, config={"allow_unsigned_extensions": "true"})
     escaped_sec_dir = str(secret_dir).replace("'", "''")
     con.sql(f"SET secret_directory = '{escaped_sec_dir}'")
     con.sql("LOAD httpfs")
     con.sql("LOAD quack")
+    if os.environ.get("LOAD_QUACK_OAUTH", "").strip() == "1":
+        con.sql("LOAD quack_oauth")
     seed_initial_data(con, role)
 
     if ext_file:

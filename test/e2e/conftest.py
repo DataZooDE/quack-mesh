@@ -16,6 +16,7 @@ REPO_ROOT = E2E_DIR.parent.parent
 CHAIN_3_YML = E2E_DIR / "topologies" / "chain-3.yml"
 DIAMOND_4_YML = E2E_DIR / "topologies" / "diamond-4.yml"
 STAR_6_YML = E2E_DIR / "topologies" / "star-6.yml"
+OAUTH_4_YML = E2E_DIR / "topologies" / "oauth-4.yml"
 DEFAULT_EXT_CANDIDATES = [
     REPO_ROOT / "build" / "release" / "extension" / "quack_mesh" / "quack_mesh.duckdb_extension",
 ]
@@ -77,6 +78,7 @@ class Chain3Cluster:
         *,
         mode: str = "quack",
         quack_mesh_ext: str | Path | None = None,
+        extra_env: dict[str, str] | None = None,
         build: bool = True,
     ) -> None:
         self.down()
@@ -89,6 +91,8 @@ class Chain3Cluster:
             "NODE_SCRIPT": "/app/scripts/mesh_node.py" if mode == "mesh" else "/app/scripts/serve_node.py",
             "NODE_C_CMD": "python3 /app/scripts/mesh_node.py" if mode == "mesh" else "sleep infinity",
         }
+        if extra_env:
+            env.update(extra_env)
         self._last_env = env
         args = ["up", "-d", "--wait"]
         if build:
@@ -476,5 +480,24 @@ def star_cluster() -> Chain3Cluster:
     try:
         time.sleep(0.2)
         yield cluster
+    finally:
+        cluster.down()
+
+
+@pytest.fixture(scope="module")
+def oauth_cluster(tmp_path_factory: pytest.TempPathFactory) -> tuple[Chain3Cluster, Path]:
+    from scripts.gen_test_certs import generate_ca_and_node_certs
+
+    cert_dir = tmp_path_factory.mktemp("m4_tls_certs")
+    generate_ca_and_node_certs(cert_dir, ["hub", "relay", "plant_17", "keycloak"])
+    cluster = Chain3Cluster(
+        compose_file=OAUTH_4_YML,
+        project_name="qm_m4_oauth_e2e",
+        services=("hub", "relay", "plant_17"),
+    )
+    cluster.up(mode="mesh", extra_env={"TLS_CERTS_DIR": str(cert_dir)}, build=True)
+    try:
+        time.sleep(0.2)
+        yield cluster, cert_dir
     finally:
         cluster.down()
