@@ -1,149 +1,237 @@
-# quack-mesh
+<a name="top"></a>
 
-A DuckDB extension that connects DuckDB instances into a multi-hop peer-to-peer
-mesh over the [Quack](https://github.com/duckdb/duckdb-quack) protocol, with
-federated joins, Tailscale-style pairing and control, and delegated
-authentication/authorization via
-[`quack-oauth`](https://github.com/DataZooDE/quack-oauth).
+<h1 align="center">quack-mesh</h1>
+<p align="center"><strong>Multi-hop peer-to-peer DuckDB meshes over Quack, in plain SQL</strong></p>
 
-## Highlights
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-BSL%201.1-blue.svg" alt="License: BSL 1.1"></a>
+  <a href="https://duckdb.org"><img src="https://img.shields.io/badge/DuckDB-2.0.1-green.svg" alt="DuckDB 2.0.1"></a>
+  <a href="https://github.com/DataZooDE/quack-mesh/actions/workflows/ci.yml"><img src="https://github.com/DataZooDE/quack-mesh/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="#claude-code-plugin"><img src="https://img.shields.io/badge/Claude_Code-skills_plugin-8A2BE2.svg" alt="Claude Code plugin"></a>
+</p>
 
-- **Tailscale-style onboarding & control:** Start a node with `mesh_up(...)`,
-  mint one-time or reusable pre-auth invite tokens with `mesh_invite(...)`,
-  join in one call with `mesh_join('qmesh-join-...')`, optionally require
-  explicit approval (`mesh_pending` / `mesh_approve` / `mesh_reject` / `mesh_revoke`),
-  and inspect health with `mesh_status()`, `mesh_ping()`, `mesh_doctor()`, and `mesh_trace()`.
-- **Multi-hop routing without a central daemon:** Jittered link-state pull gossip over
-  Quack + coordinator source routing (loop-free, fail-fast with one automatic
-  reroute before the first result chunk).
-- **Federated joins with bounded data movement:** Node-qualified names
-  (`node.schema.table`), single-owner subtree collapsing (`MeshFragmentScan`),
-  `UNION ALL` partial-aggregate pushdown, runtime IN-list and 1%-FPR Bloom
-  semi-join reduction (`mesh_bloom_contains`), and cost-based planning.
-- **Single-owner idempotent writes:** `INSERT`, `UPDATE`, `DELETE`, and `CTAS`
-  routed atomically to the table owner with query-ID deduplication (`> 4 MiB` staged
-  via `mesh_tmp`).
-- **Composable security:** Node identity & envelope signing via Ed25519, link
-  TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`), and user OIDC/JWT
-  authentication & SQL policy authorization delegated to `quack-oauth`.
+<p align="center"><img src="docs/assets/header.svg" alt="quack_mesh connects Cloud Hub, Region Relay, and Plant 17 over Quack: SQL fragments flow right and reduced semi-join chunks stream back" width="860"></p>
 
-## Quick Example
+`quack_mesh` turns DuckDB instances speaking [Quack](https://github.com/duckdb/duckdb-quack) into a routed, self-discovering peer-to-peer mesh with federated query optimization and zero external daemons.
+
+- **Onboard like Tailscale:** Bootstrap a node with `CALL mesh_up(...)`, mint signed one-time or reusable invites with `mesh_invite(...)`, approve or auto-approve peers, and recover state on restart with a single `CALL mesh_up()`.
+- **Query across hops by name:** Address any reachable node's tables as `node.schema.table` (`plant_17.mes.orders`) without manual `ATTACH` chains or direct L3 connectivity between non-adjacent nodes.
+- **Move bytes only when needed:** Collapse co-located filters, joins, and aggregates onto their owner, push partial aggregates below `UNION ALL`, and cut cross-node join traffic with runtime `IN (...)` filters and 1%-FPR Bloom semi-joins.
+- **Route around failures cleanly:** Pull-based link-state gossip (5 s), hop-constrained Dijkstra over measured RTT/Mbps, pre-chunk reroute-once (`QS1`), fail-fast mid-stream abort (`QS2`), and idempotent single-owner writes.
+- **Delegate security cleanly:** Ed25519 signed envelopes and LSAs, link TLS with CA verification, and end-to-end OIDC/JWT AuthN + SQL AuthZ delegated to [`quack-oauth`](https://github.com/DataZooDE/quack-oauth).
+
+Who it is for: manufacturing and edge data teams connecting plant MES/LIMS DuckDB nodes with regional relays and cloud SAP hubs, data engineers running ad-hoc cross-site joins without ETL pipelines, and platform operators who want topology, routes, and byte traces in SQL.
+
+<a name="claude-code-plugin"></a>
+> **Built for AI pair-programming.** `quack-mesh` ships an installable **Claude Code skills plugin** — five source-verified skills covering pairing, federated joins, routed writes, failover ops, and TLS/OAuth security.
+>
+> Install in Claude Code: `/plugin marketplace add DataZooDE/quack-mesh` → `/plugin install quack-mesh@quack-mesh`.
+
+---
+
+## Install & Load
+
+`quack_mesh` targets unmodified DuckDB `v2.0.1` alongside the `quack` and `httpfs` extensions.
+
+### DuckDB CLI
 
 ```sql
--- 1. On hub (use a persistent DuckDB file + secret_directory for restarts)
-LOAD httpfs;
+-- check:synopsis
+-- Start DuckDB with unsigned extensions enabled when loading a local build:
+--   duckdb -unsigned
+LOAD 'quack_mesh';
 LOAD quack;
-LOAD quack_mesh;
-
-CALL mesh_up(
-    node_id := 'hub',
-    listen := 'quack:0.0.0.0:9494',
-    advertise := 'quack:hub.internal:9494'
-);
-
--- Mint an auto-approved invite (or omit auto_approve and use mesh_pending/mesh_approve)
-SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE, auto_approve := true);
-
--- 2. On plant_17 (in another DuckDB instance; can be behind a relay)
 LOAD httpfs;
-LOAD quack;
-LOAD quack_mesh;
 
-CALL mesh_up(
-    node_id := 'plant_17',
-    listen := 'quack:0.0.0.0:9494',
-    advertise := 'quack:plant_17.internal:9494',
-    join := 'qmesh-join-v1-...'
-);
-
--- Interactive approval alternative (if auto_approve := false):
--- FROM mesh_pending();
--- CALL mesh_approve('plant_17');
-
--- 3. Federated query from hub (paired peers auto-attach as TYPE mesh catalogs)
-SELECT m.matnr, m.maktx, sum(o.qty) AS qty
-FROM   plant_17.mes.orders o
-JOIN   hub.sap.mara       m USING (matnr)
-WHERE  m.mtart = 'FERT'
-GROUP  BY ALL;
-
--- 4. Diagnostics & zero-argument restart
-FROM mesh_status();
-FROM mesh_nodes();
-FROM mesh_links();
-FROM mesh_routes();
-FROM mesh_doctor();
-FROM mesh_ping('plant_17');
+SELECT quack_mesh_version();
 ```
 
-Restarting a persistent node later only requires:
+### Python (`duckdb >= 2.0`)
+
+```python
+import duckdb
+
+con = duckdb.connect("hub.duckdb", config={"allow_unsigned_extensions": "true"})
+con.execute("LOAD '/path/to/quack_mesh.duckdb_extension'")
+con.execute("LOAD quack; LOAD httpfs;")
+print(con.execute("SELECT quack_mesh_version()").fetchall())
+```
+
+> **Persistence & Backups:** Control-plane state lives in `_quack_mesh.*` tables inside `state_catalog` (default: active catalog; pass `state_catalog := '<attached_db>'` when running `:memory:`). Private Ed25519 keys and peer link tokens are stored via DuckDB's `SecretManager` inside `secret_directory` (redacted in `duckdb_secrets()`). Back up **both** the database file and `secret_directory` together.
+
+---
+
+## Your First 2-Hop Mesh in 2 Minutes
+
+Consider a 3-node chain where `hub` can reach `region`, `region` can reach `plant_17`, and `hub` has **no direct network route** to `plant_17`:
 
 ```sql
+-- check:multi-node
+-- 1) On hub (duckdb hub.duckdb -unsigned):
+LOAD quack_mesh;
+CALL mesh_up(
+    node_id   := 'hub',
+    listen    := 'quack:127.0.0.1:19501',
+    advertise := 'quack:hub.internal:19501'
+);
+
+-- Mint a pre-authorized reusable invite for region (or omit auto_approve for manual approval):
+SELECT token, expires_at
+FROM   mesh_invite(ttl := INTERVAL 15 MINUTE, reusable := true, auto_approve := true);
+```
+
+```text
+┌─────────┬─────────┬──────────────────────────┬────────────────────────┬─────────────────────────┬──────────────────────────┐
+│ node_id │ status  │          pubkey          │      fingerprint       │         listen          │        advertise         │
+│ varchar │ varchar │         varchar          │        varchar         │         varchar         │         varchar          │
+├─────────┼─────────┼──────────────────────────┼────────────────────────┼─────────────────────────┼──────────────────────────┤
+│ hub     │ UP      │ N5YsUAJCjl3iiCcyGYKeiBR… │ bb00f682577ee50e5f5db… │ quack:127.0.0.1:19501   │ quack:hub.internal:19501 │
+└─────────┴─────────┴──────────────────────────┴────────────────────────┴─────────────────────────┴──────────────────────────┘
+```
+
+```sql
+-- check:multi-node
+-- 2) On region (duckdb region.duckdb -unsigned):
+LOAD quack_mesh;
+CALL mesh_up(
+    node_id   := 'region',
+    listen    := 'quack:127.0.0.1:19502',
+    advertise := 'quack:region.internal:19502',
+    join      := 'qmesh-join-v1-...'
+);
+
+-- Mint an interactive invite for plant_17:
+SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE);
+
+-- 3) On plant_17 (duckdb plant_17.duckdb -unsigned):
+LOAD quack_mesh;
+CALL mesh_up(
+    node_id   := 'plant_17',
+    listen    := 'quack:127.0.0.1:19503',
+    advertise := 'quack:plant17.internal:19503',
+    join      := 'qmesh-join-v1-...'
+);
+
+-- On region (approve interactive join):
+FROM mesh_pending();
+CALL mesh_approve('plant_17');
+```
+
+Within one 5-second gossip cycle, `hub` discovers `plant_17`, computes the 2-hop Dijkstra route, and auto-attaches `plant_17` as a `TYPE mesh` catalog. Now run a federated join from `hub`:
+
+```sql
+-- check:multi-node
+SELECT dest, path, round(cost, 1) AS cost, hops, reachable
+FROM   mesh_routes()
+ORDER  BY hops, dest;
+
+SELECT m.matnr, m.maktx, sum(o.qty)::BIGINT AS qty
+FROM   plant_17.mes.orders o
+JOIN   hub.sap.mara m USING (matnr)
+WHERE  m.mtart = 'FERT'
+GROUP  BY ALL
+ORDER  BY m.matnr
+LIMIT  5;
+
+SELECT attempt, hop, node, role, peer_in, peer_out, rows, bytes
+FROM   mesh_trace();
+```
+
+```text
+┌──────────┬─────────────────────────┬────────┬───────┬───────────┐
+│   dest   │          path           │  cost  │ hops  │ reachable │
+│ varchar  │        varchar[]        │ double │ int32 │  boolean  │
+├──────────┼─────────────────────────┼────────┼───────┼───────────┤
+│ hub      │ [hub]                   │    0.0 │     0 │ true      │
+│ region   │ [hub, region]           │   11.0 │     1 │ true      │
+│ plant_17 │ [hub, region, plant_17] │   22.0 │     2 │ true      │
+└──────────┴─────────────────────────┴────────┴───────┴───────────┘
+
+┌──────────┬────────────┬───────┐
+│  matnr   │   maktx    │  qty  │
+│ varchar  │  varchar   │ int64 │
+├──────────┼────────────┼───────┤
+│ MAT-0001 │ Assembly 1 │   200 │
+│ MAT-0002 │ Assembly 2 │   400 │
+│ MAT-0003 │ Assembly 3 │   600 │
+│ MAT-0004 │ Assembly 4 │   800 │
+│ MAT-0005 │ Assembly 5 │  1000 │
+└──────────┴────────────┴───────┘
+
+┌─────────┬───────┬──────────┬─────────────┬─────────┬──────────┬───────┬───────┐
+│ attempt │  hop  │   node   │    role     │ peer_in │ peer_out │ rows  │ bytes │
+│  int32  │ int32 │ varchar  │   varchar   │ varchar │ varchar  │ int64 │ int64 │
+├─────────┼───────┼──────────┼─────────────┼─────────┼──────────┼───────┼───────┤
+│       1 │     0 │ hub      │ coordinator │         │ region   │  4000 │ 80000 │
+│       1 │     1 │ region   │ relay       │ hub     │ plant_17 │  4000 │ 80000 │
+│       1 │     2 │ plant_17 │ owner       │ region  │          │  4000 │ 80000 │
+└─────────┴───────┴──────────┴─────────────┴─────────┴──────────┴───────┴───────┘
+```
+
+Only the **4,000 matching rows (80 KB)** cross the wire out of 100,000 rows in `plant_17.mes.orders`, and the relay streams chunks incrementally without buffering the full result.
+
+To restart any persisted node later, open its database and run:
+
+```sql
+-- check:multi-node
 CALL mesh_up();
 ```
 
-> **Persistence & Backups:** Node state lives in `_quack_mesh.*` tables inside
-> `state_catalog` (default: active catalog; pass `state_catalog := '...'` if
-> using `:memory:` with an attached persistent database), while Ed25519 private
-> keys and link tokens are stored in DuckDB's `SecretManager` (`secret_directory`).
-> Back up both the database file and `secret_directory` together.
+---
 
-## SQL Reference
+## Documentation & Examples
 
-### Control & Diagnostics Functions
+### Step-by-Step Guides
 
-| Function | Description |
+| Guide | Covers |
 |---|---|
-| `mesh_up(node_id, listen, advertise, join, state_catalog, auth_mode, disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval)` | Bootstrap or zero-arg restart (`CALL mesh_up()`). |
-| `mesh_down()` | Stop background gossip and Quack listener. |
-| `mesh_invite(ttl, reusable, ephemeral, auto_approve, tags, max_uses)` | Mint signed `qmesh-join-v1-...` invite token. |
-| `mesh_join(token)` | Pair with an inviter using an invite token. |
-| `mesh_pending()` | List peers awaiting approval. |
-| `mesh_approve(node_id)` / `mesh_reject(node_id)` | Approve or reject a pending peer. |
-| `mesh_revoke(node_id, reason, force)` | Publish signed revocation for a peer (`force := true` for unknown nodes). |
-| `mesh_rotate_key()` | Rotate local Ed25519 identity keypair (24h grace window for `prev_pubkey`). |
-| `mesh_link_add(peer_id, uri, pubkey, token)` / `mesh_link_drop(peer_id)` | Manually manage a direct peer link. |
-| `mesh_status()` / `mesh_doctor()` | Inspect node health and run readiness diagnostics. |
-| `mesh_nodes()` / `mesh_links()` / `mesh_routes()` | Inspect discovered mesh nodes, direct links, and Dijkstra routes. |
-| `mesh_ping(node_id, count)` | Measure round-trip latency to a node. |
-| `mesh_last_query_info()` / `mesh_trace([qid])` | Inspect last federated query metrics and per-hop traces. |
-| `mesh_bloom_contains(blob, key)` | Scalar Bloom filter membership predicate (`quack_mesh::BloomFilter`). |
-| `quack_mesh_version()` | Return extension version string. |
+| [01 Getting Started](docs/guides/01-getting-started.md) | `mesh_up` bootstrapping, pre-auth vs interactive `mesh_invite`/`mesh_approve`, `:memory:` + `state_catalog`, zero-arg restart |
+| [02 Federated Joins & Performance](docs/guides/02-federated-joins-and-performance.md) | Node-qualified scans, `EXPLAIN`, runtime `IN (...)` vs 1%-FPR Bloom semi-join, `UNION ALL` partial-agg pushdown, `mesh_trace()`, tuning settings |
+| [03 Writes & Idempotency](docs/guides/03-writes-and-idempotency.md) | Deny-by-default `mesh_allow_writes`, single-owner DML/CTAS, >4 MiB `mesh_tmp` staging, `MESH_MULTI_NODE_WRITE`, `_quack_mesh.write_log` |
+| [04 Operations, Routing & Failover](docs/guides/04-operations-routing-and-failover.md) | `mesh_status`, `mesh_doctor`, `mesh_nodes`, `mesh_links`, `mesh_routes`, `mesh_ping`, gossip & Dijkstra, `QS1` reroute-once vs `QS2`, `mesh_rotate_key`, `mesh_revoke` |
+| [05 Security, TLS & quack-oauth](docs/guides/05-security-tls-and-quack-oauth.md) | Ed25519 envelope & LSA signatures, link-caller binding, remote SQL guard, link TLS + CA verification, `quack-oauth` JWT delegation |
+| [06 Errors & Troubleshooting](docs/guides/06-errors-and-troubleshooting.md) | Full `MESH_*` error catalog, root causes, actionable fixes, and Quack `2.0.1` upstream behavior notes |
+| [SQL Reference](docs/reference.md) | Every SQL function, return column, setting, `_quack_mesh.*` table, `SecretManager` type, and statement rule |
 
-### Configuration Settings
+### Runnable Multi-Process Examples
 
-| Setting | Default | Description |
+See [`examples/README.md`](examples/README.md) or run the entire suite via `make examples`:
+
+| Example | Scenario |
+|---|---|
+| [`01_quickstart_3node_mesh`](examples/01_quickstart_3node_mesh/) | 3-node chain onboarding, `mesh_ping`, and 2-hop join |
+| [`02_federated_join_and_trace`](examples/02_federated_join_and_trace/) | Selective semi-join, `UNION ALL` aggregate pushdown, `EXPLAIN`, `mesh_trace()` |
+| [`03_routed_writes_and_restart`](examples/03_routed_writes_and_restart/) | `MESH_WRITE_DENIED`, opt-in 2-hop DML, `MESH_MULTI_NODE_WRITE`, zero-arg restart |
+| [`04_failover_key_rotation_revoke`](examples/04_failover_key_rotation_revoke/) | 4-node diamond failover, `mesh_rotate_key()`, `mesh_revoke()`, `mesh_doctor()` |
+| [`05_tls_and_quack_oauth`](examples/05_tls_and_quack_oauth/) | Ephemeral test-CA 2-hop TLS, rogue-CA rejection, `quack-oauth` policies |
+| [`06_python_client`](examples/06_python_client/) | Python `duckdb` client querying a multi-hop mesh |
+
+---
+
+## Supported Statements on Remote `TYPE mesh` Catalogs
+
+| Statement / Clause | Status | Notes |
 |---|---|---|
-| `mesh_inline_limit` | `4194304` (4 MiB) | Max bytes for inline `VALUES` / semi-join predicates. |
-| `mesh_in_list_max` | `50000` | Distinct key threshold before switching from `IN (...)` to Bloom semi-join. |
-| `mesh_max_inflight` | `16` | Max concurrent remote fragment scans. |
-| `mesh_auth_mode` | `'mesh_key'` | Default auth mode (`'mesh_key'` or `'quack_oauth'`). |
-| `mesh_principal_token` | `''` | Session-scoped caller OIDC/JWT bearer token forwarded in `quack_oauth` mode. |
-| `mesh_query_timeout` | `60000` | Default remote query deadline in milliseconds. |
-| `mesh_allow_writes` | `false` | Allow remote writes in `mesh_key` mode (deny-by-default; opt in on owner via `SET GLOBAL mesh_allow_writes = true`). |
-
-### Supported Statements on Remote `TYPE mesh` Catalogs
-
-| Statement | Status | Notes |
-|---|---|---|
-| `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `UNION ALL`, `ORDER BY`, `LIMIT`, `EXPLAIN` | Supported | Co-located & cross-node pushdown, IN/Bloom semi-join. |
-| `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`) | Supported (Single-Owner) | Requires owner `SET GLOBAL mesh_allow_writes = true` in `mesh_key` mode (or OAuth write policy). Multi-node writes in one TX are rejected. |
+| `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `UNION ALL`, `ORDER BY`, `LIMIT`, `EXPLAIN` | Supported | Co-located subtree collapsing, partial-agg pushdown, IN-list & Bloom semi-joins. |
+| `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`) | Supported (Single-Owner) | Requires owner `SET GLOBAL mesh_allow_writes = true` in `mesh_key` mode (or OAuth write policy). Multi-node write transactions fail with `MESH_MULTI_NODE_WRITE`. |
 | `RETURNING`, `MERGE INTO` | Unsupported | Rejected with `MESH_UNSUPPORTED_RETURNING` / `MESH_UNSUPPORTED_MERGE`. |
 | Remote DDL (`CREATE TABLE`, `ALTER`, `DROP`, `CREATE/DROP SCHEMA`) | Unsupported | Execute DDL directly on the owner node. |
 
+---
+
 ## Building & Testing
 
-Requires DuckDB 2.0.1 submodules (`git submodule update --init --recursive`),
-CMake, Ninja, vcpkg, and Docker Compose (for network E2E tests).
+Requires DuckDB `v2.0.1` submodules (`git submodule update --init --recursive`), CMake, Ninja, vcpkg, and Docker Compose (for network E2E tests).
 
 ```bash
-make release          # build loadable extension + unit tests
-make unit_test        # run fast Catch2 pure-logic unit tests
-make test             # run DuckDB sqllogictests
-make e2e              # run real multi-container Docker + tc netem E2E suite
+make release      # Build quack_mesh.duckdb_extension + Catch2 unit test binary
+make unit_test    # Run fast pure C++17 Catch2 tests (54,806 assertions)
+make test         # Run DuckDB sqllogictests
+make examples     # Run all 6 multi-process loopback examples
+make check_docs   # Validate doc SQL fences, identifiers, links, and plugin manifests
+make e2e          # Run Docker Compose + TCP/netem network E2E suites
 ```
 
 ## License
 
-Licensed under the [Business Source License 1.1](LICENSE) (Licensor: DataZoo
-GmbH; Change License: MPL 2.0).
+Licensed under the [Business Source License 1.1](LICENSE) (Licensor: DataZoo GmbH; Change License: MPL 2.0).
