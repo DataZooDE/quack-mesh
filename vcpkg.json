@@ -1,7 +1,8 @@
 {
   "dependencies": [
     "openssl",
-    "catch2"
+    "catch2",
+    "nlohmann-json"
   ],
   "vcpkg-configuration": {
     "overlay-ports": [

@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.16)
 set(TARGET_NAME quack_mesh)
 
 find_package(OpenSSL REQUIRED)
+find_package(nlohmann_json CONFIG REQUIRED)
 
 set(EXTENSION_NAME ${TARGET_NAME}_extension)
 set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
@@ -29,8 +30,11 @@ set(EXTENSION_SOURCES
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
 
-target_link_libraries(${EXTENSION_NAME} OpenSSL::Crypto)
-target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::Crypto)
+target_compile_features(${EXTENSION_NAME} PRIVATE cxx_std_17)
+target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_17)
+
+target_link_libraries(${EXTENSION_NAME} OpenSSL::Crypto nlohmann_json::nlohmann_json)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::Crypto nlohmann_json::nlohmann_json)
 
 install(
     TARGETS ${EXTENSION_NAME}
@@ -45,10 +49,13 @@ if(Catch2_FOUND)
     add_executable(quack_mesh_unit_tests
         ${PURE_SOURCES}
         test/unit/test_smoke.cpp
+        test/unit/test_crypto.cpp
+        test/unit/test_envelope.cpp
+        test/unit/test_invite_token.cpp
     )
     target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
     target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
-    target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto)
+    target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
     set_target_properties(quack_mesh_unit_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
     )
