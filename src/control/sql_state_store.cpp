@@ -22,6 +22,7 @@
 #include <chrono>
 #include <cctype>
 #include <ctime>
+#include <filesystem>
 #include <iomanip>
 #include <queue>
 #include <sstream>
@@ -106,6 +107,17 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 MeshInstanceState::~MeshInstanceState() {
 	StopBackgroundGossipAgent(*this);
 	StopMdnsService(*this);
+	std::unordered_map<int32_t, string> dirs;
+	{
+		std::lock_guard<std::mutex> guard(mu);
+		dirs.swap(managed_viz_dirs);
+	}
+	for (const auto &kv : dirs) {
+		if (!kv.second.empty()) {
+			std::error_code ec;
+			std::filesystem::remove_all(kv.second, ec);
+		}
+	}
 }
 
 MeshInstanceState &GetMeshState(DatabaseInstance &db) {

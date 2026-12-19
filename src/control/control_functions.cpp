@@ -2389,13 +2389,16 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 	if (!decisions_src.empty()) {
 		const string rel = QuoteQualifiedRelation(decisions_src);
 		const auto cols = QueryRelationColumns(read_conn, rel);
-		if (!cols.count("node_id") || !cols.count("action")) {
-			throw InvalidInputException("mesh_reconcile: decisions '%s' requires columns 'node_id' and 'action'",
-			                            decisions_src);
+		const char *id_col = cols.count("node_id") ? "node_id" : (cols.count("id") ? "id" : nullptr);
+		if (!id_col || !cols.count("action")) {
+			throw InvalidInputException(
+			    "mesh_reconcile: decisions '%s' requires columns 'node_id' (or 'id') and 'action'", decisions_src);
 		}
+		const string stamped_expr =
+		    cols.count("stamped_by") ? OptionalColExpr(cols, "stamped_by", "''") : OptionalColExpr(cols, "who", "''");
 		const string q = StringUtil::Format(
-		    "SELECT coalesce(CAST(node_id AS VARCHAR), ''), coalesce(CAST(action AS VARCHAR), ''), %s, %s FROM %s",
-		    OptionalColExpr(cols, "reason", "''"), OptionalColExpr(cols, "stamped_by", "''"), rel);
+		    "SELECT coalesce(CAST(%s AS VARCHAR), ''), coalesce(CAST(action AS VARCHAR), ''), %s, %s FROM %s",
+		    QuoteMeshSqlIdentifier(id_col), OptionalColExpr(cols, "reason", "''"), stamped_expr, rel);
 		auto res = read_conn.Query(q);
 		if (res->HasError()) {
 			throw InvalidInputException("mesh_reconcile: failed to query decisions '%s': %s", decisions_src,

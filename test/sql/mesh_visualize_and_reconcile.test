@@ -257,6 +257,19 @@ CONFLICT	conflict_node	CONFLICT
 NOOP	plant_18	NOOP
 NOOP	plant_19	NOOP
 
+# Verify writeback_config.example.json column names (id, who, action, reason) are accepted directly
+statement ok
+CREATE TABLE wb_decisions (id VARCHAR, who VARCHAR, action VARCHAR, reason VARCHAR);
+
+statement ok
+INSERT INTO wb_decisions VALUES ('plant_18', 'secops@example.com', 'approve', 'already approved');
+
+query TTT
+SELECT action, target, status
+FROM mesh_reconcile(decisions := 'wb_decisions', dry_run := true);
+----
+NOOP	plant_18	NOOP
+
 # ---------------------------------------------------------------------------
 # 7. Same-host 25-node mesh clarity & deterministic ordering (127.0.0.1:19501..19525)
 # ---------------------------------------------------------------------------

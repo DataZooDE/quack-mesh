@@ -101,29 +101,55 @@ def main() -> None:
             assert len(nodes) >= 4
             assert any(e[2] == "flow" for e in edges), f"expected flow edge in {edges}"
 
-            # Export live snapshot DB compatible with dashboards/mesh_console*.sql
-            mesh.sql(
-                "hub",
-                f"""
-                ATTACH '{snap_db}' AS snap;
-                CREATE TABLE snap.mesh_topology_nodes AS SELECT * FROM mesh_topology_nodes();
-                CREATE TABLE snap.mesh_topology_edges AS SELECT * FROM mesh_topology_edges(include_trace := true);
-                CREATE TABLE snap.mesh_routes          AS SELECT * FROM mesh_routes();
-                CREATE TABLE snap.mesh_trace           AS SELECT * FROM mesh_trace();
-                CREATE TABLE snap.mesh_last_query_info AS SELECT * FROM mesh_last_query_info();
-                CREATE TABLE snap.mesh_pending         AS SELECT * FROM mesh_pending();
-                CREATE TABLE snap.mesh_doctor          AS SELECT * FROM mesh_doctor();
-                DETACH snap;
-                """,
+            # Export version-agnostic Parquet snapshots (readable by both DuckDB 1.5.6 and 2.0.1)
+            snap_dir = tmp_path / "snap_parquet"
+            snap_dir.mkdir(exist_ok=True)
+            exports = {
+                "mesh_topology_nodes": "SELECT * FROM mesh_topology_nodes()",
+                "mesh_topology_edges": "SELECT * FROM mesh_topology_edges(include_trace := true)",
+                "mesh_routes": "SELECT * FROM mesh_routes()",
+                "mesh_trace": "SELECT * FROM mesh_trace()",
+                "mesh_last_query_info": "SELECT * FROM mesh_last_query_info()",
+                "mesh_pending": "SELECT * FROM mesh_pending()",
+                "mesh_doctor": "SELECT * FROM mesh_doctor()",
+            }
+            copy_sql = "\n".join(
+                f"COPY ({q}) TO '{snap_dir / (t + '.parquet')}' (FORMAT PARQUET);" for t, q in exports.items()
+            )
+            mesh.sql("hub", copy_sql)
+            snap_views = tmp_path / "snapshot_views.sql"
+            snap_views.write_text(
+                "\n".join(
+                    f"CREATE OR REPLACE VIEW {t} AS SELECT * FROM read_parquet('{snap_dir / (t + '.parquet')}');"
+                    for t in exports
+                )
+                + "\n"
             )
 
-        # Build a 25-node same-host snapshot (127.0.0.1:19501..19525)
+        # Build a 25-node same-host snapshot (127.0.0.1:19501..19525) with isolated secret_directory
         duckdb_bin = REPO_ROOT / "build" / "release" / "duckdb"
         ext_path = os.environ.get(
             "QUACK_MESH_EXT_PATH",
             str(REPO_ROOT / "build" / "release" / "extension" / "quack_mesh" / "quack_mesh.duckdb_extension"),
         )
+        secrets_25 = tmp_path / "secrets_25"
+        secrets_25.mkdir(exist_ok=True)
+        snap25_dir = tmp_path / "snap25_parquet"
+        snap25_dir.mkdir(exist_ok=True)
+        exports_25 = {
+            "mesh_topology_nodes": "SELECT * FROM mesh_topology_nodes()",
+            "mesh_topology_edges": "SELECT * FROM mesh_topology_edges(include_trace := false)",
+            "mesh_routes": "SELECT * FROM mesh_routes()",
+            "mesh_trace": "SELECT * FROM mesh_trace()",
+            "mesh_last_query_info": "SELECT * FROM mesh_last_query_info()",
+            "mesh_pending": "SELECT * FROM mesh_pending()",
+            "mesh_doctor": "SELECT * FROM mesh_doctor()",
+        }
+        copy_25_sql = "\n".join(
+            f"COPY ({q}) TO '{snap25_dir / (t + '.parquet')}' (FORMAT PARQUET);" for t, q in exports_25.items()
+        )
         seed_25_sql = f"""
+        SET secret_directory = '{secrets_25}';
         LOAD '{ext_path}';
         CALL mesh_up(node_id := 'hub00', listen := '', advertise := 'quack:127.0.0.1:19500');
         INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, source, via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override)
@@ -131,38 +157,62 @@ def main() -> None:
                printf('quack_mesh_link_node_%02d', i), 'UP', 1.0 + i * 0.5, 100.0, 0, 'paired', '', '', false, false
         FROM range(1, 26) t(i);
         CALL mesh_up();
-        ATTACH '{snap_25_db}' AS snap25;
-        CREATE TABLE snap25.mesh_topology_nodes AS SELECT * FROM mesh_topology_nodes();
-        CREATE TABLE snap25.mesh_topology_edges AS SELECT * FROM mesh_topology_edges(include_trace := false);
-        CREATE TABLE snap25.mesh_routes          AS SELECT * FROM mesh_routes();
-        CREATE TABLE snap25.mesh_trace           AS SELECT * FROM mesh_trace();
-        CREATE TABLE snap25.mesh_last_query_info AS SELECT * FROM mesh_last_query_info();
-        CREATE TABLE snap25.mesh_pending         AS SELECT * FROM mesh_pending();
-        CREATE TABLE snap25.mesh_doctor          AS SELECT * FROM mesh_doctor();
-        DETACH snap25;
+        {copy_25_sql}
         """
         live_25 = tmp_path / "live_25.duckdb"
         subprocess.run([str(duckdb_bin), "-unsigned", str(live_25)], input=seed_25_sql, text=True, check=True)
+        snap25_views = tmp_path / "snapshot25_views.sql"
+        snap25_views.write_text(
+            "\n".join(
+                f"CREATE OR REPLACE VIEW {t} AS SELECT * FROM read_parquet('{snap25_dir / (t + '.parquet')}');"
+                for t in exports_25
+            )
+            + "\n"
+        )
 
         dash_bin = find_dashboard_bin()
         if dash_bin is not None:
             print(f"Checking dashboards via {dash_bin} ...")
             plain_dash = REPO_ROOT / "dashboards" / "mesh_console.sql"
-            subprocess.run([str(dash_bin), "--check", str(plain_dash), "--db", str(snap_db)], check=True)
-            subprocess.run(
-                [str(dash_bin), str(plain_dash), str(tmp_path / "mesh_console.html"), "--db", str(snap_db)],
+            combined_plain = tmp_path / "combined_mesh_console.sql"
+            combined_plain.write_text(snap_views.read_text() + "\n" + plain_dash.read_text())
+
+            chk = subprocess.run(
+                [str(dash_bin), "--check", str(combined_plain)],
+                capture_output=True,
+                text=True,
                 check=True,
             )
+            combined_chk = (chk.stdout or "") + (chk.stderr or "")
+            assert "Catalog Error" not in combined_chk and "duckdb error" not in combined_chk, combined_chk
+
+            out_html = tmp_path / "mesh_console.html"
+            rnd = subprocess.run(
+                [str(dash_bin), str(combined_plain), str(out_html)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            combined_rnd = (rnd.stdout or "") + (rnd.stderr or "")
+            assert "Catalog Error" not in combined_rnd and "duckdb error" not in combined_rnd, combined_rnd
+            assert out_html.is_file() and out_html.stat().st_size > 10_000, f"unexpected HTML output: {out_html}"
+
             plugin_wasm = (
                 REPO_ROOT / "plugins" / "anofox-viz-mesh" / "target" / "wasm32-unknown-unknown" / "release" / "quack_mesh_plugin.wasm"
             )
             if plugin_wasm.is_file():
                 plugin_dash = REPO_ROOT / "dashboards" / "mesh_console_plugin.sql"
-                subprocess.run(
-                    [str(dash_bin), "--check", str(plugin_dash), "--plugin", str(plugin_wasm), "--db", str(snap_25_db)],
+                combined_plugin = tmp_path / "combined_mesh_console_plugin.sql"
+                combined_plugin.write_text(snap25_views.read_text() + "\n" + plugin_dash.read_text())
+                pchk = subprocess.run(
+                    [str(dash_bin), "--check", "--plugin", str(plugin_wasm), str(combined_plugin)],
+                    capture_output=True,
+                    text=True,
                     check=True,
                 )
-            print("Dashboard lint & HTML export passed cleanly.")
+                combined_pchk = (pchk.stdout or "") + (pchk.stderr or "")
+                assert "Catalog Error" not in combined_pchk and "duckdb error" not in combined_pchk, combined_pchk
+            print(f"Dashboard lint & HTML export passed cleanly ({out_html.stat().st_size} bytes).")
         else:
             print("dashboard CLI not installed; skipped CLI lint (snapshot + reconcile checks passed).")
 

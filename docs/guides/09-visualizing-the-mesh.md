@@ -89,17 +89,20 @@ With the plugin loaded, `anofox_plot_mesh(...)` automatically:
 
 ## 4. Static Snapshot & Offline Linting (`dashboard --check`)
 
-The dashboards in `dashboards/` query snapshot table names (`mesh_topology_nodes`, `mesh_topology_edges`, `mesh_routes`, `mesh_trace`, `mesh_last_query_info`, `mesh_pending`, `mesh_doctor`) so they work identically against offline DuckDB snapshots *or* via `CALL mesh_visualize()` (which embeds live `FROM mesh_*()` copies).
+The dashboards in `dashboards/` query snapshot table/view names (`mesh_topology_nodes`, `mesh_topology_edges`, `mesh_routes`, `mesh_trace`, `mesh_last_query_info`, `mesh_pending`, `mesh_doctor`) so they work identically against offline snapshots *or* via `CALL mesh_visualize()` (which embeds live `FROM mesh_*()` copies).
+
+Because DuckDB's binary `.duckdb` format is one-way across major versions (`2.0.1` vs `1.5.6`), export the 7 views as **Parquet**, write a tiny `snapshot_views.sql` (`CREATE OR REPLACE VIEW ... AS SELECT * FROM read_parquet('...');`), and prepend it to the dashboard SQL when running the standalone `dashboard` CLI:
 
 ```bash
 # Built-in 4-tab console (zero plugins)
-dashboard --check dashboards/mesh_console.sql --db snapshot.duckdb
-dashboard dashboards/mesh_console.sql --db snapshot.duckdb -o mesh_console.html
+cat snapshot_views.sql dashboards/mesh_console.sql > /tmp/mesh_console_snap.sql
+dashboard --check /tmp/mesh_console_snap.sql
+dashboard /tmp/mesh_console_snap.sql mesh_console.html
 
 # Plugin-powered console (with custom icons, :port cards & dense grid layout)
-dashboard --check dashboards/mesh_console_plugin.sql \
-  --plugin plugins/anofox-viz-mesh/target/wasm32-unknown-unknown/release/quack_mesh_plugin.wasm \
-  --db snapshot.duckdb
+cat snapshot_views.sql dashboards/mesh_console_plugin.sql > /tmp/mesh_console_plugin_snap.sql
+dashboard --check --plugin plugins/anofox-viz-mesh/target/wasm32-unknown-unknown/release/quack_mesh_plugin.wasm \
+  /tmp/mesh_console_plugin_snap.sql
 ```
 
 ---
