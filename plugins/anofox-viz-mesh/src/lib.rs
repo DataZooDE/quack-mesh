@@ -454,10 +454,14 @@ struct Pos {
 /// Extract a `host:port` token (e.g. `127.0.0.1:19501` or `node.local:19494`) from free text.
 fn extract_endpoint_from_text(text: &str) -> Option<String> {
     for raw in text.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '(' | ')' | '[' | ']' | '<' | '>')) {
-        let tok = raw
-            .trim_matches(|c: char| matches!(c, '\'' | '"' | '.'))
-            .trim_start_matches("quack://")
-            .trim_start_matches("tcp://");
+        let tok = raw.trim_matches(|c: char| matches!(c, '\'' | '"' | '.'));
+        let tok = tok
+            .strip_prefix("quacks://")
+            .or_else(|| tok.strip_prefix("quack://"))
+            .or_else(|| tok.strip_prefix("quacks:"))
+            .or_else(|| tok.strip_prefix("quack:"))
+            .or_else(|| tok.strip_prefix("tcp://"))
+            .unwrap_or(tok);
         if let Some((host, port_s)) = tok.rsplit_once(':') {
             if !host.is_empty()
                 && !port_s.is_empty()
@@ -980,7 +984,9 @@ pub fn render_mesh_svg(
         }
     }
 
-    // Draw edges behind nodes
+    // Draw edges behind nodes; collect edge label pills for a second pass so no
+    // later edge stroke crosses over an earlier pill.
+    let mut edge_pills = String::with_capacity(1024);
     for e in &view_edges {
         let (Some(&sp), Some(&tp)) = (positions.get(e.source.as_str()), positions.get(e.target.as_str())) else {
             continue;
@@ -1074,17 +1080,20 @@ pub fn render_mesh_svg(
         inner.push_str(&format!(
             "<path d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity}\"{dash} stroke-linecap=\"round\" marker-end=\"url(#{marker})\"/>"
         ));
+        inner.push_str("</g>");
         let show_edge_label = !e.label.is_empty() && (!declutter_edge_labels || is_flow || is_bad);
         if show_edge_label {
             let lbl = truncate(&e.label, 18);
             let pw = (lbl.chars().count() as f64 * 6.0 + 12.0).max(36.0);
             let lstroke = if is_flow { p.flow } else if is_bad { p.bad } else if is_dashed { p.pending } else { &p.lane_border };
             let lfg = if is_flow { p.flow } else if is_bad { p.bad } else { p.ink.as_str() };
-            inner.push_str(&format!(
-                "<g class=\"qm-s\">\
+            edge_pills.push_str(&format!(
+                "<g class=\"qm-s\" data-edge-label=\"{}->{}\"><title>{tip}</title>\
 <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{pw:.1}\" height=\"17\" rx=\"8.5\" fill=\"{}\" stroke=\"{lstroke}\" stroke-width=\"1.1\"/>\
 <text x=\"{lx:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"9.5\" font-weight=\"600\" fill=\"{lfg}\">{}</text>\
 </g>",
+                escape(&e.source),
+                escape(&e.target),
                 lx - pw / 2.0,
                 ly - 8.5,
                 p.edge_label_bg,
@@ -1092,8 +1101,8 @@ pub fn render_mesh_svg(
                 escape(&lbl),
             ));
         }
-        inner.push_str("</g>");
     }
+    inner.push_str(&edge_pills);
 
     // Draw nodes on top
     for n in &view_nodes {
@@ -1691,6 +1700,63 @@ mod tests {
         .unwrap();
         assert_svg_safe(&r_out);
         assert!(r_out.contains("data-node=\"edge-1\""));
+    }
+
+    #[test]
+    fn extract_endpoint_handles_quack_uri_schemes_and_pill_z_order() {
+        assert_eq!(
+            extract_endpoint_from_text("peer quack:127.0.0.1:19501 ready"),
+            Some("127.0.0.1:19501".into())
+        );
+        assert_eq!(
+            extract_endpoint_from_text("tls quacks:node.local:19494"),
+            Some("node.local:19494".into())
+        );
+        assert_eq!(
+            extract_endpoint_from_text("quack://10.0.0.2:19495"),
+            Some("10.0.0.2:19495".into())
+        );
+        let nodes = vec![
+            MeshNode {
+                id: "plant-05".into(),
+                title: "Plant 05".into(),
+                story: "quack:127.0.0.1:19505".into(),
+                lane: "Leaf".into(),
+                status: "ok".into(),
+                source: "paired".into(),
+                group: "paired".into(),
+                ..Default::default()
+            },
+            MeshNode {
+                id: "hub".into(),
+                title: "Hub".into(),
+                story: "quacks:127.0.0.1:19501".into(),
+                lane: "Coordinator".into(),
+                status: "ok".into(),
+                source: "self".into(),
+                group: "self".into(),
+                ..Default::default()
+            },
+        ];
+        let edges = vec![MeshEdge {
+            source: "hub".into(),
+            target: "plant-05".into(),
+            value: 100.0,
+            label: "4.2 ms".into(),
+            style: "solid".into(),
+            status: "ok".into(),
+            tip: "link".into(),
+        }];
+        let svg = render_mesh_svg(&nodes, &edges, None, 2, 1000, 480, &light_theme()).unwrap();
+        assert!(svg.contains("plant-05 :19505"), "expected :19505 disambiguator on card");
+        assert!(svg.contains("hub :19501"), "expected :19501 disambiguator on card");
+        let last_edge_path = svg.rfind("marker-end=\"url(#").unwrap();
+        let pill_pos = svg.find("data-edge-label=\"hub->plant-05\"").unwrap();
+        let first_node = svg.find("data-node=\"").unwrap();
+        assert!(
+            last_edge_path < pill_pos && pill_pos < first_node,
+            "edge label pills must render after all edge paths and before node cards"
+        );
     }
 
     #[test]

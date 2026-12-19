@@ -58,7 +58,7 @@ FROM mesh_pending;
 SELECT count(*) AS value ::METRIC,
        'Doctor Issues' AS label ::LABEL
 FROM mesh_doctor
-WHERE status IN ('warn', 'bad', 'error');
+WHERE upper(status) IN ('WARN', 'FAIL', 'BAD', 'ERROR');
 
 SELECT 1::ENDGROUP;
 
@@ -125,16 +125,16 @@ FROM mesh_topology_nodes
 WHERE getvariable('selected') IS NULL OR id = getvariable('selected')
 ORDER BY hops NULLS LAST, id;
 
-SELECT target, next_hop, hops, via, rtt_ms, status,
+SELECT dest, path, cost, hops, alt_path, reachable,
        'Active Routing Table'::TITLE
 FROM mesh_routes
-WHERE getvariable('selected') IS NULL OR target = getvariable('selected')
-ORDER BY hops, target;
+WHERE getvariable('selected') IS NULL OR dest = getvariable('selected')
+ORDER BY hops, dest;
 
-SELECT check_name, status, detail, remediation,
+SELECT check_name, status, detail,
        'mesh_doctor() Diagnostics'::TITLE
 FROM mesh_doctor
-ORDER BY CASE status WHEN 'bad' THEN 0 WHEN 'error' THEN 0 WHEN 'warn' THEN 1 ELSE 2 END, check_name;
+ORDER BY CASE upper(status) WHEN 'FAIL' THEN 0 WHEN 'BAD' THEN 0 WHEN 'ERROR' THEN 0 WHEN 'WARN' THEN 1 ELSE 2 END, check_name;
 
 -- =============================================================================
 -- Tab 2: Query Flow & Byte Trace
@@ -143,17 +143,17 @@ SELECT 'Query Flow & Byte Trace'::TAB;
 
 SELECT 'Latest Query Metrics'::GROUP, 'compact'::KPI_SIZE;
 
-SELECT COALESCE(total_ms, 0) AS value ::METRIC,
+SELECT COALESCE(elapsed_ms, 0) AS value ::METRIC,
        'Last Query Time (ms)' AS label ::LABEL
 FROM mesh_last_query_info
 LIMIT 1;
 
-SELECT COALESCE(round(total_bytes / 1024.0, 2), 0) AS value ::METRIC,
+SELECT COALESCE(round(bytes / 1024.0, 2), 0) AS value ::METRIC,
        'Total Transferred (KB)' AS label ::LABEL
 FROM mesh_last_query_info
 LIMIT 1;
 
-SELECT COALESCE(hops_traversed, 0) AS value ::METRIC,
+SELECT COALESCE(GREATEST(len(route) - 1, 0), 0) AS value ::METRIC,
        'Hops Traversed' AS label ::LABEL
 FROM mesh_last_query_info
 LIMIT 1;
@@ -163,14 +163,14 @@ SELECT 1::ENDGROUP;
 SELECT anofox_plot_mesh(
     n,
     edges  := (SELECT list({
-        'source': from_node,
-        'target': to_node,
-        'value': GREATEST(bytes_sent, 1),
-        'label': printf('%.1f KB (%d rows)', bytes_sent / 1024.0, rows_sent),
+        'source': node,
+        'target': peer_out,
+        'value': GREATEST(bytes, 1),
+        'label': printf('%.1f KB (%d rows)', bytes / 1024.0, rows),
         'style': 'flow',
-        'status': 'ok',
-        'tip': op || ': ' || printf('%.1f ms', duration_ms)
-    }) FROM mesh_trace),
+        'status': CASE WHEN COALESCE(error, '') <> '' THEN 'bad' ELSE 'ok' END,
+        'tip': role || ': ' || CAST(t_end - t0 AS VARCHAR) || ' ms'
+    }) FROM mesh_trace WHERE COALESCE(peer_out, '') <> ''),
     hops   := 4,
     width  := 1200,
     height := 460
@@ -178,18 +178,19 @@ SELECT anofox_plot_mesh(
 FROM mesh_topology_nodes n
 WHERE n.lane <> 'Pending';
 
-SELECT bytes_sent ::SANKEY,
-       from_node ::ORIGIN,
-       to_node ::DEST,
+SELECT bytes ::SANKEY,
+       node ::ORIGIN,
+       peer_out ::DEST,
        'Byte Volume Flow (Sankey)'::TITLE,
        'Bytes transferred per hop in the latest distributed query'::SUBTITLE
 FROM mesh_trace
-WHERE bytes_sent > 0;
+WHERE bytes > 0 AND COALESCE(peer_out, '') <> '';
 
-SELECT step, from_node, to_node, op, rows_sent, bytes_sent, duration_ms,
+SELECT qid, attempt, hop, node, role, peer_in, peer_out, rows, bytes,
+       (t_end - t0) AS duration_ms, error,
        'Execution Trace Details'::TITLE
 FROM mesh_trace
-ORDER BY step;
+ORDER BY attempt, hop;
 
 -- =============================================================================
 -- Tab 3: Discovery & Approval Inbox
@@ -198,11 +199,11 @@ SELECT 'Discovery & Approval Inbox'::TAB;
 
 SELECT 'single'::ROWSELECT;
 
-SELECT node_id, source, endpoint, fingerprint, discovered_at, status,
+SELECT node_id, pubkey, advertise_uri, requested_at, status,
        'Pending & Discovered Peers'::TITLE,
        'Click a row to load it into the decision form below'::SUBTITLE
 FROM mesh_pending
-ORDER BY discovered_at DESC, node_id;
+ORDER BY requested_at DESC, node_id;
 
 SELECT field AS decision ::FORM,
        type, value, options, labels, label, help,
@@ -229,13 +230,12 @@ SELECT '### Copy-Paste Trust SQL' || chr(10) ||
        '```sql' || chr(10) ||
        CASE COALESCE(getvariable('decision')->>'action', 'approve')
            WHEN 'reject' THEN
-               'SELECT mesh_reject_peer(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''', ''' ||
-               replace(COALESCE(getvariable('decision')->>'reason', 'rejected via console'), '''', '''''') || ''');'
+               'CALL mesh_reject(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''');'
            WHEN 'revoke' THEN
-               'SELECT mesh_revoke_peer(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''', ''' ||
+               'CALL mesh_revoke(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''', reason := ''' ||
                replace(COALESCE(getvariable('decision')->>'reason', 'revoked via console'), '''', '''''') || ''');'
            ELSE
-               'SELECT mesh_approve_peer(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''');'
+               'CALL mesh_approve(''' || COALESCE(getvariable('pending_node'), '<node_id>') || ''');'
        END || chr(10) ||
        '```' AS md ::MARKDOWN;
 
@@ -303,9 +303,10 @@ SELECT '### Generated Bootstrap SQL' || chr(10) ||
        '```sql' || chr(10) ||
        COALESCE(
            (SELECT string_agg(
-               'SELECT mesh_link_add(''' ||
-               replace(e->>'from', '''', '''''') || ''', ''' ||
-               replace(e->>'to', '''', '''''') || ''');',
+               'CALL mesh_link_add(''' ||
+               replace(e->>'to', '''', '''''') || ''', ''quack:<host>:9494'', ''<ed25519-pubkey>''); -- ' ||
+               replace(e->>'from', '''', '''''') || ' -> ' ||
+               replace(e->>'to', '''', ''''''),
                chr(10)
            )
            FROM (SELECT unnest((getvariable('plan_graph')->'edges')::JSON[]) AS e)),
