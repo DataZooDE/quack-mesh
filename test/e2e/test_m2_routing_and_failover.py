@@ -239,7 +239,7 @@ def test_04_qs2_mid_stream_relay_kill_fails_fast(diamond_cluster: Chain3Cluster)
 
     t = threading.Thread(target=_stream_1m, daemon=True)
     t.start()
-    time.sleep(0.8)
+    time.sleep(2.5)
     diamond_cluster.kill("region_west")
     t.join(timeout=20.0)
 
