@@ -52,6 +52,8 @@ SELECT quack_mesh_version();
 
 Consider a 3-node chain where `hub` can reach `region`, `region` can reach `plant_17`, and `hub` has **no direct network route** to `plant_17`:
 
+<p align="center"><img src="docs/assets/two-hop-setting.svg" alt="3-node chain setting: hub on port 19501 pairs with region on port 19502, region pairs with plant_17 on port 19503, and there is no direct network route between hub and plant_17" width="880"></p>
+
 ```sql
 -- check:multi-node
 -- 1) On hub (duckdb hub.duckdb -unsigned):
