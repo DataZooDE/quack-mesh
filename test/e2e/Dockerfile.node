@@ -1,0 +1,43 @@
+# Lightweight E2E node image for quack-mesh Docker network tests
+FROM python:3.12-slim-bookworm
+
+ARG TARGETARCH=amd64
+ARG DUCKDB_VERSION=2.0.1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    iproute2 \
+    iputils-ping \
+    libstdc++6 \
+    procps \
+    unzip \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install uv
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
+
+# Install DuckDB 2.0.1 CLI
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64|arm64) DUCK_ARCH="${TARGETARCH}" ;; \
+        *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/duckdb-cli-linux-${DUCK_ARCH}.tar.gz" -o /tmp/duckdb.tar.gz; \
+    tar -xzf /tmp/duckdb.tar.gz -C /usr/local/bin; \
+    chmod +x /usr/local/bin/duckdb; \
+    rm -f /tmp/duckdb.tar.gz; \
+    duckdb --version
+
+# Install Python duckdb==2.0.1 via uv into /opt/venv
+RUN uv venv /opt/venv && \
+    uv pip install --python /opt/venv/bin/python "duckdb==${DUCKDB_VERSION}"
+
+ENV PATH="/opt/venv/bin:${PATH}"
+
+# Pre-install signed httpfs + quack extensions for both CLI and Python offline usage
+RUN duckdb -c "INSTALL httpfs; INSTALL quack; LOAD httpfs; LOAD quack; SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve';" && \
+    python3 -c "import duckdb; c = duckdb.connect(); c.sql('INSTALL httpfs; INSTALL quack; LOAD httpfs; LOAD quack;'); assert c.sql(\"SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve'\").fetchall()[0][0] > 0"
+
+WORKDIR /app
+CMD ["sleep", "infinity"]
