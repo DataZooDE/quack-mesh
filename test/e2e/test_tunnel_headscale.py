@@ -85,15 +85,21 @@ def headscale_cluster() -> tuple[Chain3Cluster, dict]:
         users = json.loads(ulist.stdout)
         uid = str(users[0]["id"]) if users else "1"
 
-        # Mint reusable preauth key (tag:erpl-tunnel owned by duckdb@ in acl.hujson)
-        kres = _headscale_cmd(cluster, "preauthkeys", "create", "--user", uid, "--reusable", "--expiration", "1h")
-        assert kres.returncode == 0 and len(kres.stdout.strip()) >= 20, f"preauthkey failed: {kres.stdout} {kres.stderr}"
+        # Mint TWO reusable preauth keys: untagged for decoy, tagged for hub/plant-17/hub-lazy
+        dres = _headscale_cmd(cluster, "preauthkeys", "create", "--user", uid, "--reusable", "--expiration", "1h")
+        assert dres.returncode == 0 and len(dres.stdout.strip()) >= 20, f"decoy preauthkey failed: {dres.stdout} {dres.stderr}"
+        decoy_key = dres.stdout.strip()
+
+        kres = _headscale_cmd(
+            cluster, "preauthkeys", "create", "--user", uid, "--reusable", "--tags", "tag:erpl-tunnel", "--expiration", "1h"
+        )
+        assert kres.returncode == 0 and len(kres.stdout.strip()) >= 20, f"tagged preauthkey failed: {kres.stdout} {kres.stderr}"
         tagged_key = kres.stdout.strip()
 
         # Start untagged decoy tailscale node
         decoy_res = cluster._compose_cmd(
             "--profile", "decoy", "up", "-d", "decoy",
-            env={"DECOY_AUTHKEY": tagged_key},
+            env={"DECOY_AUTHKEY": decoy_key},
         )
         assert decoy_res.returncode == 0, f"decoy start failed: {decoy_res.stdout}\n{decoy_res.stderr}"
 
@@ -180,27 +186,70 @@ def test_01_tailscale_tag_discovery_ignores_decoy(headscale_cluster: tuple[Chain
 
 
 def test_02_tailscale_lazy_federated_join(headscale_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: Federated join on quoted hyphenated "plant-17".mes.orders across WireGuard tsnet."""
-    cluster, _state = headscale_cluster
+    """RED: Fresh hub-lazy resolves quoted hyphenated "plant-17".mes.orders lazily (no mesh_discover())."""
+    cluster, state = headscale_cluster
+    auth_key = state["auth_key"]
 
-    rows = cluster.node_sql(
-        "hub",
-        """
+    script = f"""
+import duckdb
+con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
+con.sql("LOAD httpfs; LOAD quack")
+con.sql("LOAD '/opt/erpl_tunnel/erpl_tunnel.duckdb_extension'")
+con.sql("LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
+con.sql(\"\"\"
+    CREATE SCHEMA sap;
+    CREATE TABLE sap.mara AS
+    SELECT
+        'MAT-' || lpad((i + 1)::VARCHAR, 6, '0') AS matnr,
+        CASE i % 4 WHEN 2 THEN 'FERT' ELSE 'ROH' END AS mtart
+    FROM range(50000) t(i);
+    CREATE OR REPLACE SECRET ts (
+        TYPE tunnel,
+        backend 'tailscale',
+        auth_key '{auth_key}',
+        control_url 'http://10.239.54.5:8080',
+        hostname 'hub-lazy',
+        state_dir '/data/ts_state_lazy',
+        ephemeral true
+    );
+    CALL mesh_up(
+        node_id       := 'hub-lazy',
+        listen        := 'quack:127.0.0.1:9495',
+        tunnel_secret := 'ts',
+        tunnel_port   := 9494,
+        cluster_token := '{CLUSTER_TOKEN}'
+    );
+\"\"\")
+try:
+    rows = con.sql(\"\"\"
         SELECT m.matnr, count(*)::BIGINT AS cnt
         FROM "plant-17".mes.orders o
         JOIN sap.mara m USING (matnr)
         WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
         GROUP BY m.matnr
         ORDER BY m.matnr
-        """,
-    )["rows"]
-    assert len(rows) == 200, f"Expected 200 materials, got {len(rows)}"
-    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders, got {sum(r[1] for r in rows)}"
+    \"\"\").fetchall()
+    assert len(rows) == 200, f"Expected 200 materials, got {{len(rows)}}"
+    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders, got {{sum(r[1] for r in rows)}}"
+    print("TS_LAZY_JOIN_OK")
+finally:
+    try:
+        con.sql("CALL mesh_down()")
+    except Exception:
+        pass
+"""
+    res = cluster.exec_python("hub", script, timeout=120)
+    assert "TS_LAZY_JOIN_OK" in res.stdout, res.stdout + res.stderr
 
 
 def test_03_tailscale_mesh_down_cleanup(headscale_cluster: tuple[Chain3Cluster, dict]) -> None:
     """RED: CALL mesh_down() closes managed erpl_tunnel export/import tunnels cleanly."""
     cluster, _state = headscale_cluster
+
+    hub_before = cluster.node_sql("hub", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+    p17_before = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+    assert hub_before >= 1, f"Expected >=1 active managed hub tunnel before mesh_down(), got {hub_before}"
+    assert p17_before >= 1, f"Expected >=1 active managed plant-17 tunnel before mesh_down(), got {p17_before}"
 
     cluster.node_sql("hub", "CALL mesh_down()")
     cluster.node_sql("plant-17", "CALL mesh_down()")

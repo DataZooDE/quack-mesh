@@ -121,7 +121,7 @@ except OSError:
         )["rows"][0][0]
         assert fns >= 3, f"Expected erpl_tunnel functions loaded on {svc}, got {fns}"
 
-    # Verify both nodes can create ssh_tunnel secrets pointing at their bastion interface
+    # Verify both ADR-005 secret forms: TYPE ssh_tunnel on plant-17, TYPE tunnel (default ssh) on hub
     cluster.node_sql(
         "plant-17",
         """
@@ -138,7 +138,7 @@ except OSError:
         "hub",
         """
         CREATE OR REPLACE SECRET bastion (
-            TYPE ssh_tunnel,
+            TYPE tunnel,
             host '10.239.52.2',
             port 22,
             user 'root',
@@ -226,14 +226,33 @@ def test_02_ssh_tunnel_federated_join_and_doctor(ssh_cluster: tuple[Chain3Cluste
 
 
 def test_03_mesh_down_closes_managed_tunnels(ssh_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: CALL mesh_down() closes quack_mesh-managed import/export tunnels cleanly."""
+    """RED: CALL mesh_down() closes managed tunnels while preserving unrelated user tunnels."""
     cluster, _state = ssh_cluster
 
-    cluster.node_sql("hub", "CALL mesh_down()")
-    cluster.node_sql("plant-17", "CALL mesh_down()")
+    hub_before = cluster.node_sql("hub", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+    p17_before = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+    assert hub_before >= 1, f"Expected >=1 active managed hub tunnel before mesh_down(), got {hub_before}"
+    assert p17_before >= 1, f"Expected >=1 active managed plant-17 tunnel before mesh_down(), got {p17_before}"
 
-    time.sleep(0.5)
-    hub_tuns = cluster.node_sql("hub", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
-    p17_tuns = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
-    assert hub_tuns == 0, f"Expected 0 hub tunnels after mesh_down(), got {hub_tuns}"
-    assert p17_tuns == 0, f"Expected 0 plant-17 tunnels after mesh_down(), got {p17_tuns}"
+    # Open an unrelated user-managed SSH tunnel on hub
+    cluster.node_sql(
+        "hub",
+        "PRAGMA tunnel_import(secret = 'bastion', remote_host = '127.0.0.1', remote_port = 22, local_port = 18999);",
+    )
+    user_rows = cluster.node_sql("hub", "SELECT tunnel_id FROM tunnels() WHERE local_port = 18999")["rows"]
+    assert user_rows, "Expected user-managed tunnel on local_port 18999"
+    user_tid = int(user_rows[0][0])
+
+    try:
+        cluster.node_sql("hub", "CALL mesh_down()")
+        cluster.node_sql("plant-17", "CALL mesh_down()")
+        time.sleep(0.5)
+
+        hub_after = cluster.node_sql("hub", "SELECT tunnel_id, local_port FROM tunnels()")["rows"]
+        p17_after = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+        assert [int(r[0]) for r in hub_after] == [user_tid], (
+            f"Expected ONLY user tunnel {user_tid} remaining on hub after mesh_down(), got: {hub_after}"
+        )
+        assert p17_after == 0, f"Expected 0 plant-17 tunnels after mesh_down(), got {p17_after}"
+    finally:
+        cluster.node_sql("hub", f"PRAGMA tunnel_close({user_tid});", check=False)
