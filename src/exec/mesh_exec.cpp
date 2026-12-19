@@ -533,8 +533,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
 		                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
 		                LogicalType::VARCHAR};
-		names = {"qid", "attempt", "hop",   "node_id", "role",  "peer_in", "peer_out",
-		         "t0",  "t_first", "t_end", "rows",    "bytes", "error"};
+		names = {"qid", "attempt", "hop",   "node", "role",  "peer_in", "peer_out",
+		         "t0",  "t_first", "t_end", "rows", "bytes", "error"};
 		return std::move(bind_data);
 	}
 

@@ -55,6 +55,11 @@ SELECT count(*) >= 1 FROM mesh_trace(getvariable('last_qid'));
 ----
 true
 
+query T
+SELECT count(*) >= 1 FROM (SELECT node, role, rows, bytes FROM mesh_trace(getvariable('last_qid')) WHERE node = 'hub');
+----
+true
+
 # mesh_rotate_key() rotates keypair while preserving prev_pubkey in _quack_mesh.config
 statement ok
 CREATE TEMP TABLE _before_key AS SELECT pubkey FROM _quack_mesh.config;

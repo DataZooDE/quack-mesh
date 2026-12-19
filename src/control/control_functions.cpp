@@ -1109,8 +1109,8 @@ unique_ptr<FunctionData> MeshTraceBind(ClientContext &, TableFunctionBindInput &
 	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
 	                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
 	                LogicalType::VARCHAR};
-	names = {"qid", "attempt", "hop",   "node_id", "role",  "peer_in", "peer_out",
-	         "t0",  "t_first", "t_end", "rows",    "bytes", "error"};
+	names = {"qid", "attempt", "hop",   "node", "role",  "peer_in", "peer_out",
+	         "t0",  "t_first", "t_end", "rows", "bytes", "error"};
 	return CallArgsBindData::Capture(input);
 }
 
@@ -1141,6 +1141,55 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 			}
 		}
 	}
+
+	if (!state.listen.empty()) {
+		vector<string> remote_peers;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			std::unordered_set<string> seen;
+			for (const auto &rt : state.routing_table.AllRoutes()) {
+				if (rt.reachable && rt.dest != state.node_id && seen.insert(rt.dest).second) {
+					remote_peers.push_back(rt.dest);
+				}
+			}
+			for (const auto &kv : state.links) {
+				if (kv.second.state != "DOWN" && kv.first != state.node_id && seen.insert(kv.first).second) {
+					remote_peers.push_back(kv.first);
+				}
+			}
+		}
+		for (const auto &peer : remote_peers) {
+			try {
+				auto rres = ExecuteMeshEnvelope(*context.db, state, peer, quack_mesh::EnvelopeKind::TRACE, qid, "", "", 0,
+				                                5000);
+				while (auto chunk = rres->Fetch()) {
+					for (idx_t r = 0; r < chunk->size(); ++r) {
+						vector<Value> row;
+						for (idx_t c = 0; c < chunk->ColumnCount(); ++c) {
+							row.push_back(chunk->GetValue(c, r));
+						}
+						gs->rows.push_back(std::move(row));
+					}
+				}
+			} catch (...) {
+				// Downed or unreachable peers must not fail mesh_trace().
+			}
+		}
+	}
+
+	std::sort(gs->rows.begin(), gs->rows.end(), [](const vector<Value> &a, const vector<Value> &b) {
+		const auto a_att = a[1].GetValue<int32_t>();
+		const auto b_att = b[1].GetValue<int32_t>();
+		if (a_att != b_att) {
+			return a_att < b_att;
+		}
+		const auto a_hop = a[2].GetValue<int32_t>();
+		const auto b_hop = b[2].GetValue<int32_t>();
+		if (a_hop != b_hop) {
+			return a_hop < b_hop;
+		}
+		return a[7].GetValue<int64_t>() < b[7].GetValue<int64_t>();
+	});
 	return std::move(gs);
 }
 
