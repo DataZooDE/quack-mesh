@@ -1330,10 +1330,13 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
 		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+		const string effective_token =
+		    !first_hop.outbound_token.empty() ? first_hop.outbound_token
+		                                      : (!state.dns_domain.empty() ? "dns-mesh" : "");
 		string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(first_hop.uri),
 		                              SqlQuote(inner), state.disable_ssl ? "true" : "false");
-		if (!first_hop.outbound_token.empty()) {
-			q += ", token=" + SqlQuote(first_hop.outbound_token);
+		if (!effective_token.empty()) {
+			q += ", token=" + SqlQuote(effective_token);
 		}
 		q += ")";
 
@@ -1516,10 +1519,14 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+	// quack_query requires a non-empty token parameter; in dns_domain modes without a shared cluster_token
+	// ('oauth', 'dns_txt', 'network'), send a sentinel token and let envelope-level auth verify the caller.
+	const string effective_token =
+	    !next_token.empty() ? next_token : (!state.dns_domain.empty() ? "dns-mesh" : "");
 	string exec_sql = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(next_uri), SqlQuote(inner),
 	                                     disable_ssl ? "true" : "false");
-	if (!next_token.empty()) {
-		exec_sql += ", token=" + SqlQuote(next_token);
+	if (!effective_token.empty()) {
+		exec_sql += ", token=" + SqlQuote(effective_token);
 	}
 	exec_sql += ")";
 	return exec_sql;

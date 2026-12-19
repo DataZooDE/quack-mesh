@@ -551,6 +551,7 @@ def test_04_dns_txt_trust_and_mismatch_rejected(dns_cluster: tuple[Chain3Cluster
                 advertise     := 'quack:plant-17:9501',
                 dns_domain    := 'mesh.local',
                 dns_port      := 9501,
+                auth_mode     := 'mesh_key',
                 cluster_token := '{CLUSTER_TOKEN}'
             )
             """,
@@ -605,7 +606,7 @@ con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
 con.sql("LOAD httpfs; LOAD quack; LOAD quack_oauth; LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
 con.sql(\"\"\"
     CALL mesh_up(
-        node_id    := 'hub',
+        node_id    := 'analyst-oauth',
         listen     := '',
         advertise  := '',
         dns_domain := 'mesh.local',
@@ -647,6 +648,7 @@ print("OAUTH_DNS_OK")
                 advertise     := 'quack:plant-17:9501',
                 dns_domain    := 'mesh.local',
                 dns_port      := 9501,
+                auth_mode     := 'mesh_key',
                 cluster_token := '{CLUSTER_TOKEN}'
             )
             """,

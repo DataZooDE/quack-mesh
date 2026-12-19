@@ -758,9 +758,22 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	string eff_auth_mode =
 	    (!req_node_id.empty() && (!loaded || has_auth_mode_param)) ? canonical_auth_mode
 	                                                               : (loaded ? state.auth_mode : canonical_auth_mode);
+	if (!has_dns_trust_param) {
+		// When explicitly switching auth_mode or cluster_token on an existing node without pinning dns_trust,
+		// re-derive the default trust mode cleanly instead of keeping a stale mode from an earlier mesh_up.
+		if (has_auth_mode_param && eff_auth_mode == "quack_oauth") {
+			eff_dns_trust = "auto";
+			if (!has_cluster_token_param) {
+				eff_cluster_token.clear();
+			}
+		} else if (has_cluster_token_param && !eff_cluster_token.empty() && eff_auth_mode != "quack_oauth") {
+			eff_dns_trust = "auto";
+		}
+	}
 	if (has_dns_trust_param && !has_cluster_token_param &&
-	    (StringUtil::Lower(req_dns_trust) == "dns_txt" || StringUtil::Lower(req_dns_trust) == "network")) {
-		// Explicit dns_txt/network reconfig without cluster_token should not keep requiring an old cluster_token.
+	    (StringUtil::Lower(req_dns_trust) == "dns_txt" || StringUtil::Lower(req_dns_trust) == "network" ||
+	     StringUtil::Lower(req_dns_trust) == "oauth")) {
+		// Explicit envelope-trust reconfig without cluster_token should not keep requiring an old cluster_token.
 		eff_cluster_token.clear();
 	}
 	ValidateFlatDnsTrust(eff_dns_domain, eff_auth_mode, eff_cluster_token, eff_dns_trust);
