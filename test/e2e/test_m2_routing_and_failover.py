@@ -232,7 +232,7 @@ def test_04_qs2_mid_stream_relay_kill_fails_fast(diamond_cluster: Chain3Cluster)
     def _stream_1m() -> None:
         r = diamond_cluster.node_sql(
             "hub",
-            "SELECT count(*)::BIGINT FROM (SELECT order_id, matnr, qty, amount_eur FROM plant_17.mes.orders) t",
+            "SELECT sum(length(o.matnr) + o.order_id::BIGINT + v.x)::BIGINT FROM plant_17.mes.orders o CROSS JOIN (VALUES (1)) v(x)",
             check=False,
         )
         res_box.append(r)
