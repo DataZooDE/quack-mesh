@@ -346,7 +346,7 @@ struct PairingResponse {
 
 PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceState &state,
                                     const quack_mesh::InviteToken &inv_tok, quack_mesh::EnvelopeKind kind,
-                                    const Json &payload_json) {
+                                    const Json &payload_json, bool disable_ssl) {
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = GenerateQid();
@@ -364,7 +364,7 @@ PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceStat
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-	const string query = BuildQuackQueryCall(inv_tok.inviter_uri, inner, state.disable_ssl, inv_tok.secret_nonce);
+	const string query = BuildQuackQueryCall(inv_tok.inviter_uri, inner, disable_ssl, inv_tok.secret_nonce);
 
 	Connection conn(db);
 	auto res = conn.Query(query);
@@ -449,12 +449,19 @@ void PerformJoin(ClientContext &context, MeshInstanceState &state, const string 
 	hello_payload["secret_nonce"] = inv_tok.secret_nonce;
 	hello_payload["reverse_link_token"] = reverse_token;
 
+	const bool pairing_disable_ssl = !via_tunnel.empty() ? true : state.disable_ssl;
 	PairingResponse resp;
 	try {
-		resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_HELLO, hello_payload);
+		resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_HELLO, hello_payload,
+		                           pairing_disable_ssl);
 	} catch (...) {
-		std::lock_guard<std::mutex> guard(state.mu);
-		state.links.erase(inv_tok.inviter_id);
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.links.erase(inv_tok.inviter_id);
+		}
+		if (join_tunnel_id >= 0) {
+			CloseManagedTunnel(*context.db, state, join_tunnel_id);
+		}
 		throw;
 	}
 
@@ -462,8 +469,13 @@ void PerformJoin(ClientContext &context, MeshInstanceState &state, const string 
 	int64_t backoff_ms = 100;
 	while (resp.status == "PENDING") {
 		if (NowEpochMs() >= deadline_ms) {
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.links.erase(inv_tok.inviter_id);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.links.erase(inv_tok.inviter_id);
+			}
+			if (join_tunnel_id >= 0) {
+				CloseManagedTunnel(*context.db, state, join_tunnel_id);
+			}
 			throw InvalidInputException("mesh_join: timed out waiting for approval from '%s'", inv_tok.inviter_id);
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
@@ -473,12 +485,29 @@ void PerformJoin(ClientContext &context, MeshInstanceState &state, const string 
 		status_payload["node_id"] = state.node_id;
 		status_payload["token_id"] = inv_tok.token_id;
 		status_payload["secret_nonce"] = inv_tok.secret_nonce;
-		resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_STATUS, status_payload);
+		try {
+			resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_STATUS,
+			                           status_payload, pairing_disable_ssl);
+		} catch (...) {
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.links.erase(inv_tok.inviter_id);
+			}
+			if (join_tunnel_id >= 0) {
+				CloseManagedTunnel(*context.db, state, join_tunnel_id);
+			}
+			throw;
+		}
 	}
 
 	if (resp.status != "APPROVED") {
-		std::lock_guard<std::mutex> guard(state.mu);
-		state.links.erase(inv_tok.inviter_id);
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.links.erase(inv_tok.inviter_id);
+		}
+		if (join_tunnel_id >= 0) {
+			CloseManagedTunnel(*context.db, state, join_tunnel_id);
+		}
 		throw InvalidInputException("mesh_join: pairing rejected by '%s': %s", inv_tok.inviter_id, resp.message);
 	}
 
@@ -728,74 +757,82 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 		}
 	}
 
-	// 2) erpl_tunnel discovery (Tailscale peer map filtered by tunnel_tag)
+	// 2) erpl_tunnel discovery (mesh backends only: tailscale / netbird; SSH has no peer directory)
 	if (!tunnel_secret.empty()) {
-		const auto raw_peers = QueryRawTunnelPeers(db, tunnel_secret);
-		for (const auto &rp : raw_peers) {
-			quack_mesh::TunnelPeerCandidate cand{rp.backend, rp.host_name, rp.dns_name, rp.mesh_ip, rp.tags,
-			                                     rp.online};
-			string dial_target;
-			if (!quack_mesh::MatchesTunnelPeerFilter(cand, tunnel_tag, self_id, tunnel_self_ip, dial_target)) {
-				continue;
-			}
-			const string peer_id = rp.host_name;
-			const string host_fmt =
-			    (dial_target.find(':') != string::npos && dial_target.front() != '[') ? ("[" + dial_target + "]")
-			                                                                          : dial_target;
-			const string remote_uri = StringUtil::Format("quack:%s:%u", host_fmt, static_cast<unsigned>(tunnel_port));
-			string status = "DISCOVERED";
-			bool is_revoked = false;
-			bool is_paired_direct = false;
-			bool already_known = false;
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				if (state.revocations.find(peer_id) != state.revocations.end()) {
-					status = "REVOKED";
-					is_revoked = true;
-				} else {
-					auto it = state.links.find(peer_id);
-					if (it != state.links.end()) {
-						if (it->second.source == "paired" && it->second.via_tunnel.empty()) {
-							status = "PAIRED";
-							is_paired_direct = true;
-						} else if (it->second.tunnel_id >= 0) {
-							status = "KNOWN";
-							already_known = true;
+		string tbackend;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			tbackend = state.tunnel_backend;
+		}
+		if (tbackend == "tailscale" || tbackend == "netbird") {
+			const auto raw_peers = QueryRawTunnelPeers(db, tunnel_secret);
+			for (const auto &rp : raw_peers) {
+				quack_mesh::TunnelPeerCandidate cand{rp.backend, rp.host_name, rp.dns_name, rp.mesh_ip, rp.tags,
+				                                     rp.online};
+				string dial_target;
+				if (!quack_mesh::MatchesTunnelPeerFilter(cand, tunnel_tag, self_id, tunnel_self_ip, dial_target)) {
+					continue;
+				}
+				const string peer_id = rp.host_name;
+				const string host_fmt =
+				    (dial_target.find(':') != string::npos && dial_target.front() != '[') ? ("[" + dial_target + "]")
+				                                                                          : dial_target;
+				const string remote_uri =
+				    StringUtil::Format("quack:%s:%u", host_fmt, static_cast<unsigned>(tunnel_port));
+				string status = "DISCOVERED";
+				bool is_revoked = false;
+				bool is_paired_direct = false;
+				bool already_known = false;
+				{
+					std::lock_guard<std::mutex> guard(state.mu);
+					if (state.revocations.find(peer_id) != state.revocations.end()) {
+						status = "REVOKED";
+						is_revoked = true;
+					} else {
+						auto it = state.links.find(peer_id);
+						if (it != state.links.end()) {
+							if (it->second.source == "paired" && it->second.via_tunnel.empty()) {
+								status = "PAIRED";
+								is_paired_direct = true;
+							} else if (it->second.tunnel_id >= 0) {
+								status = "KNOWN";
+								already_known = true;
+							}
 						}
 					}
 				}
-			}
-			if (!is_revoked && !is_paired_direct) {
-				try {
-					auto imp = EnsureImportTunnel(db, state, peer_id, tunnel_secret, dial_target, tunnel_port);
-					std::lock_guard<std::mutex> guard(state.mu);
-					auto &link = state.links[peer_id];
-					if (link.peer_id.empty()) {
-						link.peer_id = peer_id;
-						link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(peer_id);
-						link.source = "tunnel";
+				if (!is_revoked && !is_paired_direct) {
+					try {
+						auto imp = EnsureImportTunnel(db, state, peer_id, tunnel_secret, dial_target, tunnel_port);
+						std::lock_guard<std::mutex> guard(state.mu);
+						auto &link = state.links[peer_id];
+						if (link.peer_id.empty()) {
+							link.peer_id = peer_id;
+							link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(peer_id);
+							link.source = "tunnel";
+						}
+						link.uri = imp.local_uri;
+						link.remote_uri = remote_uri;
+						link.via_tunnel = tunnel_secret;
+						link.tunnel_id = imp.tunnel_id;
+						link.disable_ssl = true;
+						link.has_disable_ssl_override = true;
+						if (link.outbound_token.empty()) {
+							link.outbound_token = cluster_token;
+						}
+						link.state = "UP";
+						link.last_ok_ms = NowEpochMs();
+						RecomputeRoutingTableLocked(state);
+						if (already_known) {
+							status = "KNOWN";
+						}
+					} catch (const std::exception &ex) {
+						status = string("ERROR: ") + SanitizeMeshError(ex.what());
 					}
-					link.uri = imp.local_uri;
-					link.remote_uri = remote_uri;
-					link.via_tunnel = tunnel_secret;
-					link.tunnel_id = imp.tunnel_id;
-					link.disable_ssl = true;
-					link.has_disable_ssl_override = true;
-					if (link.outbound_token.empty()) {
-						link.outbound_token = cluster_token;
-					}
-					link.state = "UP";
-					link.last_ok_ms = NowEpochMs();
-					RecomputeRoutingTableLocked(state);
-					if (already_known) {
-						status = "KNOWN";
-					}
-				} catch (const std::exception &ex) {
-					status = string("ERROR: ") + SanitizeMeshError(ex.what());
 				}
+				rows.push_back({Value(peer_id), Value(dial_target), Value::INTEGER(static_cast<int32_t>(tunnel_port)),
+				                Value("tunnel"), Value(status)});
 			}
-			rows.push_back({Value(peer_id), Value(dial_target), Value::INTEGER(static_cast<int32_t>(tunnel_port)),
-			                Value("tunnel"), Value(status)});
 		}
 	}
 
@@ -1147,9 +1184,14 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			if (req_advertise.empty() && !exp.advertise_uri.empty()) {
 				state.advertise = exp.advertise_uri;
 				PersistConfigRow(*context.db, state, NowEpochMs());
+				// Re-publish self LSA with the tunnel mesh advertise URI instead of 127.0.0.1.
+				PublishSelfLsa(*context.db, state);
 			}
 		}
-		// Ensure TYPE quack outbound secrets exist once quack is loaded.
+	}
+
+	// Re-open persisted via_tunnel links transparently on restart (including client-only listen := '' hubs).
+	{
 		vector<MeshPeerLink> snapshot;
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
@@ -1158,7 +1200,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			}
 		}
 		for (const auto &link : snapshot) {
-			// Re-open persisted via_tunnel links transparently on restart.
+			MeshPeerLink updated = link;
 			if (!link.via_tunnel.empty() && !link.remote_uri.empty()) {
 				try {
 					string rhost;
@@ -1173,13 +1215,16 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 							it->second.tunnel_id = imp.tunnel_id;
 							it->second.disable_ssl = true;
 							it->second.has_disable_ssl_override = true;
+							updated = it->second;
 						}
 					}
 				} catch (...) {
 					// Best-effort on startup; mesh_doctor() reports tunnel health.
 				}
 			}
-			PersistPeerSecrets(context, state, link);
+			if (!state.listen.empty()) {
+				PersistPeerSecrets(context, state, updated);
+			}
 		}
 	}
 
@@ -1494,6 +1539,14 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	link.pubkey = input.inputs[2].ToString();
 	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(link.peer_id);
 	link.state = "UP";
+	{
+		// Check revocations BEFORE opening any managed erpl_tunnel import.
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(link.peer_id) != state.revocations.end() ||
+		    state.revoked_pubkeys.find(link.pubkey) != state.revoked_pubkeys.end()) {
+			throw InvalidInputException("MESH_REVOKED: peer '%s' is revoked", link.peer_id);
+		}
+	}
 	const string via_tunnel = GetStringParam(input, "via_tunnel");
 	if (!via_tunnel.empty()) {
 		EnsureErplTunnelLoaded(*context.db);
@@ -1621,6 +1674,7 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 		throw InternalException("mesh_revoke: failed to sign revocation: %s", err);
 	}
 
+	int64_t revoke_tunnel_id = -1;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state.revocations[target_id] = revoked_pubkey;
@@ -1628,11 +1682,18 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 			state.revoked_pubkeys.insert(revoked_pubkey);
 		}
 		state.revocation_records.push_back(rev);
-		state.links.erase(target_id);
+		auto lit = state.links.find(target_id);
+		if (lit != state.links.end()) {
+			revoke_tunnel_id = lit->second.tunnel_id;
+			state.links.erase(lit);
+		}
 		state.lsdb.erase(target_id);
 		state.pending_peers.erase(target_id);
 		EvictAuthSessionsLocked(state, target_id);
 		RecomputeRoutingTableLocked(state);
+	}
+	if (revoke_tunnel_id >= 0) {
+		CloseManagedTunnel(*context.db, state, revoke_tunnel_id);
 	}
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);

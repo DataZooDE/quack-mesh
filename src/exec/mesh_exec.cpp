@@ -750,7 +750,12 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	auto maybe_pin_after_oauth = [&]() {
 		if (needs_oauth_pin && !env.origin_pubkey.empty()) {
 			string effective_pub;
-			PinFlatDnsOriginLink(*context.db, state, env.origin, env.origin_pubkey, "dns", oauth_pin_fqdn,
+			string src;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				src = !state.dns_domain.empty() ? "dns" : (!state.tunnel_secret.empty() ? "tunnel" : "mdns");
+			}
+			PinFlatDnsOriginLink(*context.db, state, env.origin, env.origin_pubkey, src, oauth_pin_fqdn,
 			                     effective_pub);
 		}
 	};

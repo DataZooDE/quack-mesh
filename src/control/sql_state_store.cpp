@@ -17,6 +17,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <arpa/inet.h>
 #include <algorithm>
 #include <chrono>
 #include <cctype>
@@ -1367,15 +1368,8 @@ void StartMdnsService(MeshInstanceState &state) {
 			cfg.service_port = parsed_port;
 			if (!parsed_host.empty() && parsed_host != "0.0.0.0" && parsed_host != "127.0.0.1" &&
 			    parsed_host != "localhost") {
-				// Only trust literal IPv4 strings as ip_address; otherwise auto-detect local IPv4.
-				bool is_ipv4 = true;
-				for (char c : parsed_host) {
-					if (!((c >= '0' && c <= '9') || c == '.')) {
-						is_ipv4 = false;
-						break;
-					}
-				}
-				if (is_ipv4) {
+				in_addr addr4{};
+				if (::inet_pton(AF_INET, parsed_host.c_str(), &addr4) == 1) {
 					cfg.ip_address = parsed_host;
 				}
 			}
@@ -1415,6 +1409,7 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 	err_out.clear();
 
 	string tunnel_secret;
+	string tunnel_backend;
 	string tunnel_tag;
 	string self_id;
 	string self_ip;
@@ -1426,6 +1421,10 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 			err_out = "tunnel_secret is not configured";
 			return false;
 		}
+		if (state.tunnel_backend != "tailscale" && state.tunnel_backend != "netbird") {
+			err_out = "tunnel backend '" + state.tunnel_backend + "' does not support peer discovery";
+			return false;
+		}
 		if (node_id == state.node_id) {
 			err_out = "cannot resolve self as remote tunnel peer";
 			return false;
@@ -1435,6 +1434,7 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 			return false;
 		}
 		tunnel_secret = state.tunnel_secret;
+		tunnel_backend = state.tunnel_backend;
 		tunnel_tag = state.tunnel_tag;
 		self_id = state.node_id;
 		self_ip = state.tunnel_self_ip;
