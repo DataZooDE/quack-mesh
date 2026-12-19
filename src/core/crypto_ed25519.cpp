@@ -36,6 +36,7 @@ using EvpMdCtxPtr = std::unique_ptr<EVP_MD_CTX, EvpMdCtxDeleter>;
 
 std::string LastOpenSslError(const char *context) {
 	unsigned long code = ERR_get_error();
+	ERR_clear_error();
 	if (code == 0) {
 		return std::string(context) + ": OpenSSL error";
 	}
@@ -211,6 +212,7 @@ bool Base64UrlDecode(const std::string &encoded, std::vector<uint8_t> &out) {
 
 bool RandomBytes(uint8_t *out, size_t len, std::string &err) {
 	err.clear();
+	ERR_clear_error();
 	if (len == 0) {
 		return true;
 	}
@@ -227,6 +229,7 @@ bool RandomBytes(uint8_t *out, size_t len, std::string &err) {
 
 bool GenerateEd25519KeyPair(Ed25519KeyPair &out, std::string &err) {
 	err.clear();
+	ERR_clear_error();
 	out.Scrub();
 	out.public_key.fill(0);
 
@@ -267,6 +270,7 @@ bool GenerateEd25519KeyPair(Ed25519KeyPair &out, std::string &err) {
 bool DeriveEd25519PublicKey(const std::array<uint8_t, kEd25519PrivateKeyBytes> &private_key,
                             std::array<uint8_t, kEd25519PublicKeyBytes> &public_key_out, std::string &err) {
 	err.clear();
+	ERR_clear_error();
 	public_key_out.fill(0);
 
 	EvpPkeyPtr pkey(
@@ -287,6 +291,7 @@ bool DeriveEd25519PublicKey(const std::array<uint8_t, kEd25519PrivateKeyBytes> &
 bool SignEd25519(const std::array<uint8_t, kEd25519PrivateKeyBytes> &private_key, const uint8_t *msg, size_t msg_len,
                  std::array<uint8_t, kEd25519SignatureBytes> &sig_out, std::string &err) {
 	err.clear();
+	ERR_clear_error();
 	sig_out.fill(0);
 	if (msg == nullptr && msg_len > 0) {
 		err = "null message pointer with non-zero length";
@@ -338,23 +343,32 @@ bool VerifyEd25519(const std::array<uint8_t, kEd25519PublicKeyBytes> &public_key
 	if (msg == nullptr && msg_len > 0) {
 		return false;
 	}
+	ERR_clear_error();
 
 	EvpPkeyPtr pkey(EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr, public_key.data(), public_key.size()));
 	if (!pkey) {
+		ERR_clear_error();
 		return false;
 	}
 
 	EvpMdCtxPtr md_ctx(EVP_MD_CTX_new());
 	if (!md_ctx) {
+		ERR_clear_error();
 		return false;
 	}
 	if (EVP_DigestVerifyInit(md_ctx.get(), nullptr, nullptr, nullptr, pkey.get()) != 1) {
+		ERR_clear_error();
 		return false;
 	}
 
 	static constexpr uint8_t kEmptyByte = 0;
 	const uint8_t *msg_ptr = (msg_len == 0 && msg == nullptr) ? &kEmptyByte : msg;
-	return EVP_DigestVerify(md_ctx.get(), sig.data(), sig.size(), msg_ptr, msg_len) == 1;
+	const int rc = EVP_DigestVerify(md_ctx.get(), sig.data(), sig.size(), msg_ptr, msg_len);
+	if (rc != 1) {
+		ERR_clear_error();
+		return false;
+	}
+	return true;
 }
 
 bool VerifyEd25519(const std::string &pubkey_b64url, const std::string &msg, const std::string &sig_b64url) {
@@ -379,20 +393,25 @@ bool Sha256(const uint8_t *data, size_t len, std::array<uint8_t, kSha256DigestBy
 	if (data == nullptr && len > 0) {
 		return false;
 	}
+	ERR_clear_error();
 
 	EvpMdCtxPtr md_ctx(EVP_MD_CTX_new());
 	if (!md_ctx) {
+		ERR_clear_error();
 		return false;
 	}
 	if (EVP_DigestInit_ex(md_ctx.get(), EVP_sha256(), nullptr) != 1) {
+		ERR_clear_error();
 		return false;
 	}
 	if (len > 0 && EVP_DigestUpdate(md_ctx.get(), data, len) != 1) {
+		ERR_clear_error();
 		return false;
 	}
 	unsigned int out_len = 0;
 	if (EVP_DigestFinal_ex(md_ctx.get(), digest_out.data(), &out_len) != 1 || out_len != kSha256DigestBytes) {
 		digest_out.fill(0);
+		ERR_clear_error();
 		return false;
 	}
 	return true;

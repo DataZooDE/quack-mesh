@@ -187,6 +187,7 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 
 	SECTION("route longer than max_hops + 1 yields MESH_TTL_EXCEEDED") {
 		Envelope long_route = env;
+		long_route.origin = "n0";
 		long_route.route = {"n0", "n1", "n2", "n3", "n4", "n5", "n6", "n7", "n8", "n9"}; // 10 nodes = 9 hops > 8
 		long_route.hop = 1;
 		auto res = ValidateEnvelopeForHop(long_route, "n1", now_ms, 8);
@@ -197,6 +198,23 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		long_route.route.pop_back();
 		auto res_ok = ValidateEnvelopeForHop(long_route, "n1", now_ms, 8);
 		REQUIRE(res_ok.ok());
+	}
+
+	SECTION("route[0] != origin or empty route element yields MESH_MALFORMED") {
+		Envelope spoofed_origin = env;
+		spoofed_origin.origin = "hub";
+		spoofed_origin.route = {"attacker", "region_south", "plant_17"};
+		spoofed_origin.hop = 1;
+		auto res_origin = ValidateEnvelopeForHop(spoofed_origin, "region_south", now_ms);
+		REQUIRE_FALSE(res_origin.ok());
+		REQUIRE(res_origin.code == EnvelopeErrorCode::MESH_MALFORMED);
+
+		Envelope empty_hop = env;
+		empty_hop.route = {"hub", "", "plant_17"};
+		empty_hop.hop = 2;
+		auto res_empty = ValidateEnvelopeForHop(empty_hop, "plant_17", now_ms);
+		REQUIRE_FALSE(res_empty.ok());
+		REQUIRE(res_empty.code == EnvelopeErrorCode::MESH_MALFORMED);
 	}
 
 	SECTION("expired deadline (now_ms >= deadline_ms) yields MESH_DEADLINE") {

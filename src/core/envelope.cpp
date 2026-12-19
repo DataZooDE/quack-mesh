@@ -269,6 +269,16 @@ EnvelopeValidationResult ValidateEnvelopeForHop(const Envelope &env, const std::
 		return {EnvelopeErrorCode::MESH_MALFORMED, "MESH_MALFORMED: missing required envelope fields"};
 	}
 
+	for (const auto &node : env.route) {
+		if (node.empty()) {
+			return {EnvelopeErrorCode::MESH_MALFORMED, "MESH_MALFORMED: empty node ID in route"};
+		}
+	}
+
+	if (env.route.front() != env.origin) {
+		return {EnvelopeErrorCode::MESH_MALFORMED, "MESH_MALFORMED: route[0] must match origin"};
+	}
+
 	if (env.route.size() > max_hops + 1) {
 		return {EnvelopeErrorCode::MESH_TTL_EXCEEDED, "MESH_TTL_EXCEEDED: route exceeds max_hops"};
 	}

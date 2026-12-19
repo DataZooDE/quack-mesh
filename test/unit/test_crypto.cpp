@@ -2,6 +2,8 @@
 
 #include "quack_mesh/crypto_ed25519.hpp"
 
+#include <openssl/err.h>
+
 #include <algorithm>
 #include <array>
 #include <string>
@@ -135,4 +137,32 @@ TEST_CASE("ConstantTimeEquals behaves accurately", "[crypto][consttime]") {
 	REQUIRE(ConstantTimeEquals("secret_token_123", "secret_token_123"));
 	REQUIRE_FALSE(ConstantTimeEquals("secret_token_123", "secret_token_124"));
 	REQUIRE_FALSE(ConstantTimeEquals("short", "longer_string"));
+}
+
+TEST_CASE("OpenSSL thread error queue stays clean across failed verify and subsequent ops", "[crypto][openssl]") {
+	Ed25519KeyPair kp;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(kp, err));
+
+	const std::string msg = "hello mesh";
+	std::array<uint8_t, kEd25519SignatureBytes> bad_sig{};
+	bad_sig.fill(0x42);
+
+	// Failed EVP_DigestVerify must leave zero stale entries on OpenSSL's thread error queue.
+	REQUIRE_FALSE(
+	    VerifyEd25519(kp.public_key, reinterpret_cast<const uint8_t *>(msg.data()), msg.size(), bad_sig));
+	REQUIRE(ERR_peek_error() == 0);
+
+	// Failed SHA-256 on null pointer must also leave the error queue empty.
+	std::array<uint8_t, kSha256DigestBytes> digest{};
+	REQUIRE_FALSE(Sha256(nullptr, 10, digest));
+	REQUIRE(ERR_peek_error() == 0);
+
+	// Even if a prior OpenSSL caller left a stale error, subsequent operations clear and succeed cleanly.
+	ERR_put_error(ERR_LIB_EVP, 0, ERR_R_INTERNAL_ERROR, __FILE__, __LINE__);
+	REQUIRE(ERR_peek_error() != 0);
+	std::string sig_b64;
+	REQUIRE(SignEd25519(kp.private_key, msg, sig_b64, err));
+	REQUIRE(err.empty());
+	REQUIRE(ERR_peek_error() == 0);
 }
