@@ -354,7 +354,8 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 	}
 
 	string pubkey_b64;
-	if (!LookupNodePubkey(state, env.origin, pubkey_b64) && env.hop > 0) {
+	string prev_pubkey_b64;
+	if (!LookupNodePubkeys(state, env.origin, pubkey_b64, prev_pubkey_b64) && env.hop > 0) {
 		// Pull LSDB delta from authenticated previous hop to discover new peers.
 		PullLsdbDeltaFromPeer(db, state, env.route[env.hop - 1]);
 		{
@@ -363,7 +364,7 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 				throw InvalidInputException("MESH_REVOKED: origin '%s' has been revoked", env.origin);
 			}
 		}
-		LookupNodePubkey(state, env.origin, pubkey_b64);
+		LookupNodePubkeys(state, env.origin, pubkey_b64, prev_pubkey_b64);
 	}
 
 	if (pubkey_b64.empty()) {
@@ -375,7 +376,9 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 			throw InvalidInputException("MESH_REVOKED: origin public key is revoked");
 		}
 	}
-	if (!quack_mesh::VerifyEnvelopeSignature(env, pubkey_b64)) {
+	const bool sig_ok = quack_mesh::VerifyEnvelopeSignature(env, pubkey_b64) ||
+	                    (!prev_pubkey_b64.empty() && quack_mesh::VerifyEnvelopeSignature(env, prev_pubkey_b64));
+	if (!sig_ok) {
 		throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s'", env.origin);
 	}
 	return true;
@@ -519,6 +522,19 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
 		return_types = {LogicalType::VARCHAR};
 		names = {"lsdb_sync_json"};
+		return std::move(bind_data);
+	}
+
+	if (env.kind == quack_mesh::EnvelopeKind::TRACE) {
+		if (env.sql.empty()) {
+			throw InvalidInputException("MESH_MALFORMED: TRACE envelope missing qid");
+		}
+		return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
+		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
+		                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
+		                LogicalType::VARCHAR};
+		names = {"qid", "attempt", "hop",   "node", "role",  "peer_in", "peer_out",
+		         "t0",  "t_first", "t_end", "rows", "bytes", "error"};
 		return std::move(bind_data);
 	}
 
@@ -725,7 +741,36 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
-			gs->static_rows.push_back({Value(BuildLsdbSyncJson(state))});
+			uint64_t since_rx = 0;
+			if (!bind.env.sql.empty()) {
+				try {
+					since_rx = std::stoull(bind.env.sql);
+				} catch (...) {
+					since_rx = 0;
+				}
+			}
+			gs->static_rows.push_back({Value(BuildLsdbSyncJson(state, since_rx))});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::TRACE) {
+			const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
+			Connection tconn(*context.db);
+			auto tres = tconn.Query(StringUtil::Format(
+			    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
+			    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
+			    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
+			    tbl, SqlQuote(bind.env.sql)));
+			if (!tres->HasError()) {
+				while (auto chunk = tres->Fetch()) {
+					for (idx_t r = 0; r < chunk->size(); ++r) {
+						vector<Value> row;
+						for (idx_t c = 0; c < chunk->ColumnCount(); ++c) {
+							row.push_back(chunk->GetValue(c, r));
+						}
+						gs->static_rows.push_back(std::move(row));
+					}
+				}
+			}
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
@@ -861,7 +906,8 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		gs.stream->Close();
 		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE");
+		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE", 1,
+		                 static_cast<int32_t>(bind.env.hop));
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded during stream");
 	}
 
@@ -871,7 +917,8 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		const string msg = ex.what();
 		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, msg);
+		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, msg, 1,
+		                 static_cast<int32_t>(bind.env.hop));
 		if (bind.is_relay) {
 			if (gs.total_rows > 0) {
 				throw InvalidInputException("MESH_STREAM_ABORTED(%s, hop=%llu): %s", bind.next_hop_id,
@@ -888,7 +935,8 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "");
+			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "", 1,
+			                 static_cast<int32_t>(bind.env.hop));
 		}
 		return;
 	}
@@ -1290,43 +1338,14 @@ void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t tt
 
 namespace {
 
-string BuildRouteDispatchSql(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
-                             quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
-                             const string &qid, int64_t batch, int64_t timeout_ms) {
-	if (!state.initialized) {
-		throw InvalidInputException("MESH_NOT_READY: local node is not initialized (run CALL mesh_up)");
-	}
-
+string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<string> &route,
+                                    quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
+                                    const string &qid, int64_t batch, int64_t timeout_ms) {
 	bool disable_ssl = true;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
-		if (state.revocations.find(dest_node) != state.revocations.end()) {
-			throw InvalidInputException("MESH_REVOKED: destination '%s' has been revoked", dest_node);
-		}
 		disable_ssl = state.disable_ssl;
 	}
-
-	vector<string> route = FindRouteToNode(state, dest_node);
-	if (route.empty()) {
-		// Try refreshing LSDB deltas from active direct links in case new nodes joined.
-		vector<string> peer_ids;
-		{
-			std::lock_guard<std::mutex> guard(state.mu);
-			for (const auto &kv : state.links) {
-				if (kv.second.state != "DOWN") {
-					peer_ids.push_back(kv.first);
-				}
-			}
-		}
-		for (const auto &pid : peer_ids) {
-			PullLsdbDeltaFromPeer(db, state, pid);
-		}
-		route = FindRouteToNode(state, dest_node);
-	}
-	if (route.empty()) {
-		throw InvalidInputException("MESH_OWNER_UNREACHABLE: no route to node '%s'", dest_node);
-	}
-
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = qid.empty() ? GenerateQid() : qid;
@@ -1375,12 +1394,87 @@ string BuildRouteDispatchSql(DatabaseInstance &db, MeshInstanceState &state, con
 	return exec_sql;
 }
 
+vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node) {
+	if (!state.initialized) {
+		throw InvalidInputException("MESH_NOT_READY: local node is not initialized (run CALL mesh_up)");
+	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(dest_node) != state.revocations.end()) {
+			throw InvalidInputException("MESH_REVOKED: destination '%s' has been revoked", dest_node);
+		}
+	}
+
+	vector<string> route = FindRouteToNode(state, dest_node);
+	if (route.empty()) {
+		vector<string> peer_ids;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			for (const auto &kv : state.links) {
+				if (kv.second.state != "DOWN") {
+					peer_ids.push_back(kv.first);
+				}
+			}
+		}
+		for (const auto &pid : peer_ids) {
+			PullLsdbDeltaFromPeer(db, state, pid);
+		}
+		route = FindRouteToNode(state, dest_node);
+	}
+	if (route.empty()) {
+		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", dest_node, dest_node);
+	}
+	return route;
+}
+
 } // namespace
 
+void MarkLinkSuspect(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id) {
+	MeshPeerLink updated;
+	bool found = false;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto it = state.links.find(peer_id);
+		if (it != state.links.end()) {
+			it->second.suspect_until_ms = NowEpochMs() + 15000;
+			++it->second.failures;
+			updated = it->second;
+			found = true;
+		}
+		RecomputeRoutingTableLocked(state);
+	}
+	if (found) {
+		try {
+			PersistLinkRow(db, state, updated);
+		} catch (...) {
+		}
+	}
+}
+
+vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest_node,
+                                    const vector<string> &failed_route) {
+	if (failed_route.size() < 2) {
+		return {};
+	}
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (failed_route.size() > 2) {
+		auto alt = state.routing_table.ComputeAlternativePathAvoidingNode(dest_node, failed_route[1]);
+		if (alt && alt->reachable) {
+			return vector<string>(alt->path.begin(), alt->path.end());
+		}
+	}
+	auto alt = state.routing_table.ComputeAlternativePath(dest_node, failed_route[0], failed_route[1]);
+	if (alt && alt->reachable) {
+		return vector<string>(alt->path.begin(), alt->path.end());
+	}
+	return {};
+}
+
 std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
-SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node, quack_mesh::EnvelopeKind kind,
-                   const string &sql, const string &schema_hash, const string &qid, int64_t batch, int64_t timeout_ms) {
-	const string exec_sql = BuildRouteDispatchSql(db, state, dest_node, kind, sql, schema_hash, qid, batch, timeout_ms);
+SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const vector<string> &route,
+                           quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
+                           const string &qid, int64_t batch, int64_t timeout_ms) {
+	const string exec_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
 	auto conn = make_uniq<Connection>(db);
 	auto res = conn->Submit(exec_sql);
 	if (res->HasError()) {
@@ -1389,17 +1483,48 @@ SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string 
 	return {std::move(conn), std::move(res)};
 }
 
+std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
+SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node, quack_mesh::EnvelopeKind kind,
+                   const string &sql, const string &schema_hash, const string &qid, int64_t batch, int64_t timeout_ms) {
+	const vector<string> route = ResolveRouteWithPull(db, state, dest_node);
+	return SubmitMeshEnvelopeForRoute(db, state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
+}
+
 unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
                                             quack_mesh::EnvelopeKind kind, const string &sql,
                                             const string &schema_hash, const string &qid, int64_t batch,
                                             int64_t timeout_ms) {
-	const string exec_sql = BuildRouteDispatchSql(db, state, dest_node, kind, sql, schema_hash, qid, batch, timeout_ms);
-	Connection conn(db);
-	auto res = conn.Query(exec_sql);
-	if (res->HasError()) {
-		throw InvalidInputException("%s", res->GetError());
+	const string effective_qid = qid.empty() ? GenerateQid() : qid;
+	const vector<string> route = ResolveRouteWithPull(db, state, dest_node);
+	try {
+		const string exec_sql =
+		    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
+		Connection conn(db);
+		auto res = conn.Query(exec_sql);
+		if (res->HasError()) {
+			throw InvalidInputException("%s", res->GetError());
+		}
+		return res;
+	} catch (std::exception &ex) {
+		const string msg = ex.what();
+		if (msg.find("MESH_SCHEMA_CHANGED") != string::npos || msg.find("MESH_REVOKED") != string::npos ||
+		    msg.find("MESH_AUTHZ_DENIED") != string::npos || route.size() < 2) {
+			throw;
+		}
+		MarkLinkSuspect(db, state, route[1]);
+		const vector<string> alt = FindAlternativeRoute(state, dest_node, route);
+		if (alt.empty()) {
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, msg);
+		}
+		const string alt_sql =
+		    BuildRouteDispatchSqlForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
+		Connection conn(db);
+		auto res = conn.Query(alt_sql);
+		if (res->HasError()) {
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, res->GetError());
+		}
+		return res;
 	}
-	return res;
 }
 
 void RegisterMeshExecFunctions(ExtensionLoader &loader) {

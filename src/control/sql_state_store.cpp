@@ -98,6 +98,10 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 
 } // namespace
 
+MeshInstanceState::~MeshInstanceState() {
+	StopBackgroundGossipAgent(*this);
+}
+
 MeshInstanceState &GetMeshState(DatabaseInstance &db) {
 	return *db.GetObjectCache().GetOrCreate<MeshInstanceState>(MeshInstanceState::ObjectType());
 }
@@ -231,9 +235,19 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "trace_local") +
-	                 " (qid VARCHAR NOT NULL, role VARCHAR NOT NULL, peer_in VARCHAR, peer_out VARCHAR, "
+	                 " (qid VARCHAR NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, hop INTEGER NOT NULL DEFAULT 0, "
+	                 "node_id VARCHAR NOT NULL DEFAULT '', role VARCHAR NOT NULL, peer_in VARCHAR, peer_out VARCHAR, "
 	                 "t0 BIGINT NOT NULL, t_first BIGINT, t_end BIGINT, rows BIGINT NOT NULL DEFAULT 0, "
 	                 "bytes BIGINT NOT NULL DEFAULT 0, snapshot VARCHAR, error VARCHAR)");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
+	                 " ADD COLUMN IF NOT EXISTS attempt INTEGER DEFAULT 1");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
+	                 " ADD COLUMN IF NOT EXISTS hop INTEGER DEFAULT 0");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
+	                 " ADD COLUMN IF NOT EXISTS node_id VARCHAR DEFAULT ''");
 }
 
 void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
@@ -336,12 +350,13 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms) {
 	const string tbl = QualifiedMeshTable(state, "config");
 	ExecWriteSql(db, state, "DELETE FROM " + tbl);
+	const string prev_sql = state.prev_identity_pubkey_b64.empty() ? "NULL" : SqlQuote(state.prev_identity_pubkey_b64);
 	const string sql = StringUtil::Format(
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at) "
-	    "VALUES (%s, %s, %s, %lld, %s, NULL, %s, TIMESTAMP %s)",
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s)",
 	    tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
-	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), SqlQuote(state.auth_mode),
-	    SqlQuote(FormatEpochMsUtc(created_at_ms)));
+	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
+	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -429,18 +444,21 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 
 void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
-                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error) {
+                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt,
+                      int32_t hop, const string &node_id_override) {
 	const string tbl = QualifiedMeshTable(state, "trace_local");
+	const string nid = node_id_override.empty() ? state.node_id : node_id_override;
 	const string peer_in_sql = peer_in.empty() ? "NULL" : SqlQuote(peer_in);
 	const string peer_out_sql = peer_out.empty() ? "NULL" : SqlQuote(peer_out);
 	const string t_first_sql = t_first_ms > 0 ? std::to_string(t_first_ms) : "NULL";
 	const string t_end_sql = t_end_ms > 0 ? std::to_string(t_end_ms) : "NULL";
 	const string err_sql = error.empty() ? "NULL" : SqlQuote(error);
 	const string sql = StringUtil::Format(
-	    "INSERT INTO %s (qid, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, snapshot, error) "
-	    "VALUES (%s, %s, %s, %s, %lld, %s, %s, %lld, %lld, NULL, %s)",
-	    tbl, SqlQuote(qid), SqlQuote(role), peer_in_sql, peer_out_sql, static_cast<long long>(t0_ms), t_first_sql,
-	    t_end_sql, static_cast<long long>(rows), static_cast<long long>(bytes), err_sql);
+	    "INSERT INTO %s (qid, attempt, hop, node_id, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, snapshot, error) "
+	    "VALUES (%s, %d, %d, %s, %s, %s, %s, %lld, %s, %s, %lld, %lld, NULL, %s)",
+	    tbl, SqlQuote(qid), attempt, hop, SqlQuote(nid), SqlQuote(role), peer_in_sql, peer_out_sql,
+	    static_cast<long long>(t0_ms), t_first_sql, t_end_sql, static_cast<long long>(rows),
+	    static_cast<long long>(bytes), err_sql);
 	try {
 		ExecWriteSql(db, state, sql);
 	} catch (...) {
@@ -460,7 +478,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	auto cfg_res = ExecReadSql(
-	    db, "SELECT node_id, listen, advertise, epoch, pubkey, auth_mode FROM " + QualifiedMeshTable(state, "config"));
+	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode FROM " +
+	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
 		return false;
@@ -471,7 +490,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.advertise = cfg_chunk->GetValue(2, 0).ToString();
 	state.epoch = cfg_chunk->GetValue(3, 0).GetValue<int64_t>();
 	state.identity_pubkey_b64 = cfg_chunk->GetValue(4, 0).ToString();
-	state.auth_mode = cfg_chunk->GetValue(5, 0).ToString();
+	state.prev_identity_pubkey_b64 = cfg_chunk->GetValue(5, 0).IsNull() ? "" : cfg_chunk->GetValue(5, 0).ToString();
+	state.auth_mode = cfg_chunk->GetValue(6, 0).ToString();
 
 	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, state.identity_keys)) {
 		throw InvalidInputException(
@@ -621,13 +641,92 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	state.initialized = true;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		RecomputeRoutingTableLocked(state);
+	}
 	return true;
+}
+
+void RecomputeRoutingTableLocked(MeshInstanceState &state) {
+	const int64_t now_ms = NowEpochMs();
+	quack_mesh::Lsdb rebuilt;
+	for (const auto &rev : state.revocation_records) {
+		string err;
+		string issuer_pub;
+		if (rev.issuer_id == state.node_id) {
+			issuer_pub = state.identity_pubkey_b64;
+		} else {
+			auto lit = state.links.find(rev.issuer_id);
+			if (lit != state.links.end()) {
+				issuer_pub = lit->second.pubkey;
+			} else {
+				auto lsit = state.lsdb.find(rev.issuer_id);
+				if (lsit != state.lsdb.end()) {
+					issuer_pub = lsit->second.pubkey;
+				}
+			}
+		}
+		if (!issuer_pub.empty() && !rev.issuer_sig.empty()) {
+			rebuilt.RecordRevocation(rev, issuer_pub, err);
+		}
+	}
+
+	for (const auto &kv : state.lsdb) {
+		const auto &rec = kv.second;
+		if (state.revocations.find(rec.node_id) != state.revocations.end() ||
+		    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
+			continue;
+		}
+		quack_mesh::Lsa lsa;
+		lsa.node_id = rec.node_id;
+		lsa.epoch = static_cast<uint64_t>(std::max<int64_t>(0, rec.epoch));
+		lsa.seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.seq));
+		lsa.catalog_digest = rec.catalog_digest;
+		lsa.stats_digest = rec.stats_digest;
+		lsa.pubkey = rec.pubkey;
+		lsa.prev_pubkey = rec.prev_pubkey;
+		lsa.received_at_ms = rec.received_at_ms;
+		lsa.rx_seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.rx_seq));
+
+		Json arr = Json::parse(rec.links_json, nullptr, false);
+		if (arr.is_array()) {
+			for (const auto &el : arr) {
+				if (!el.is_object() || !el.contains("peer_id") || !el["peer_id"].is_string()) {
+					continue;
+				}
+				quack_mesh::LsaLink ll;
+				ll.peer_id = el["peer_id"].get<string>();
+				ll.uri = el.value("uri", string());
+				ll.rtt_ms = el.value("rtt_ms", 0.0);
+				ll.mbps = el.value("mbps", 0.0);
+				const string st_str = el.value("state", string("UP"));
+				quack_mesh::ParseLinkState(st_str, ll.state);
+				if (rec.node_id == state.node_id) {
+					auto lit = state.links.find(ll.peer_id);
+					if (lit != state.links.end()) {
+						if (lit->second.state == "DOWN") {
+							ll.state = quack_mesh::LinkState::DEAD;
+						} else if (lit->second.suspect_until_ms > now_ms) {
+							ll.state = quack_mesh::LinkState::SUSPECT;
+						}
+					}
+				}
+				lsa.links.push_back(std::move(ll));
+			}
+		}
+		rebuilt.MergeLsa(lsa, rec.received_at_ms > 0 ? rec.received_at_ms : now_ms);
+	}
+
+	state.pure_lsdb = std::move(rebuilt);
+	state.routing_table = quack_mesh::ComputeRoutes(state.pure_lsdb, state.node_id, quack_mesh::kDefaultMaxHops);
 }
 
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 	MeshLsaRecord self_lsa;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		const int64_t now_ms = NowEpochMs();
 		Json links_arr = Json::array();
 		for (const auto &kv : state.links) {
 			if (kv.second.state == "DOWN") {
@@ -639,6 +738,7 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 			l["pubkey"] = kv.second.pubkey;
 			l["rtt_ms"] = kv.second.rtt_ms;
 			l["mbps"] = kv.second.mbps;
+			l["state"] = (kv.second.suspect_until_ms > now_ms) ? "SUSPECT" : kv.second.state;
 			links_arr.push_back(std::move(l));
 		}
 		self_lsa.node_id = state.node_id;
@@ -646,19 +746,28 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		self_lsa.seq = ++state.lsa_seq;
 		self_lsa.links_json = links_arr.dump();
 		self_lsa.pubkey = state.identity_pubkey_b64;
-		self_lsa.received_at_ms = NowEpochMs();
+		self_lsa.prev_pubkey = state.prev_identity_pubkey_b64;
+		self_lsa.received_at_ms = now_ms;
 		self_lsa.rx_seq = state.next_rx_seq++;
 		state.lsdb[self_lsa.node_id] = self_lsa;
+		state.last_lsa_originated_ms = now_ms;
+		RecomputeRoutingTableLocked(state);
 	}
 	PersistLsaRow(db, state, self_lsa);
 }
 
-string BuildLsdbSyncJson(MeshInstanceState &state) {
+string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 	std::lock_guard<std::mutex> guard(state.mu);
 	Json root = Json::object();
+	root["node_id"] = state.node_id;
+	root["epoch"] = state.epoch;
+	root["head_rx_seq"] = state.next_rx_seq > 0 ? state.next_rx_seq - 1 : 0;
 	Json lsas = Json::array();
 	for (const auto &kv : state.lsdb) {
 		const auto &r = kv.second;
+		if (since_rx_seq > 0 && static_cast<uint64_t>(r.rx_seq) <= since_rx_seq) {
+			continue;
+		}
 		Json item = Json::object();
 		item["node_id"] = r.node_id;
 		item["epoch"] = r.epoch;
@@ -667,14 +776,35 @@ string BuildLsdbSyncJson(MeshInstanceState &state) {
 		item["catalog_digest"] = r.catalog_digest;
 		item["stats_digest"] = r.stats_digest;
 		item["pubkey"] = r.pubkey;
+		item["prev_pubkey"] = r.prev_pubkey;
+		item["rx_seq"] = r.rx_seq;
 		lsas.push_back(std::move(item));
 	}
 	Json revs = Json::array();
-	for (const auto &kv : state.revocations) {
+	for (const auto &rev : state.revocation_records) {
 		Json r = Json::object();
-		r["revoked_node_id"] = kv.first;
-		r["revoked_pubkey"] = kv.second;
+		r["revoked_node_id"] = rev.revoked_node_id;
+		r["revoked_pubkey"] = rev.revoked_pubkey;
+		r["revoked_at_ms"] = rev.revoked_at_ms;
+		r["reason"] = rev.reason;
+		r["issuer_id"] = rev.issuer_id;
+		r["issuer_sig"] = rev.issuer_sig;
 		revs.push_back(std::move(r));
+	}
+	for (const auto &kv : state.revocations) {
+		bool already = false;
+		for (const auto &rev : state.revocation_records) {
+			if (rev.revoked_node_id == kv.first) {
+				already = true;
+				break;
+			}
+		}
+		if (!already) {
+			Json r = Json::object();
+			r["revoked_node_id"] = kv.first;
+			r["revoked_pubkey"] = kv.second;
+			revs.push_back(std::move(r));
+		}
 	}
 	root["lsas"] = std::move(lsas);
 	root["revocations"] = std::move(revs);
@@ -691,7 +821,7 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 	}
 
 	vector<MeshLsaRecord> to_persist;
-	vector<pair<string, string>> revs_to_persist;
+	vector<quack_mesh::RevocationRecord> revs_to_persist;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		auto revs_it = root.find("revocations");
@@ -700,22 +830,45 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				if (!r.is_object() || !r.contains("revoked_node_id") || !r.contains("revoked_pubkey")) {
 					continue;
 				}
-				const string nid = r["revoked_node_id"].get<string>();
-				const string pk = r["revoked_pubkey"].get<string>();
-				if (!nid.empty() && state.revocations.find(nid) == state.revocations.end()) {
-					state.revocations[nid] = pk;
-					if (!pk.empty()) {
-						state.revoked_pubkeys.insert(pk);
+				quack_mesh::RevocationRecord rev;
+				rev.revoked_node_id = r["revoked_node_id"].get<string>();
+				rev.revoked_pubkey = r["revoked_pubkey"].get<string>();
+				rev.revoked_at_ms = r.value("revoked_at_ms", NowEpochMs());
+				rev.reason = r.value("reason", string("lsdb_sync"));
+				rev.issuer_id = r.value("issuer_id", string());
+				rev.issuer_sig = r.value("issuer_sig", string());
+
+				if (!rev.revoked_node_id.empty() &&
+				    state.revocations.find(rev.revoked_node_id) == state.revocations.end()) {
+					// If signed, verify against known issuer pubkey; if unsigned legacy format, still honour direct peer sync.
+					if (!rev.issuer_id.empty() && !rev.issuer_sig.empty()) {
+						string issuer_pub;
+						if (rev.issuer_id == state.node_id) {
+							issuer_pub = state.identity_pubkey_b64;
+						} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
+							issuer_pub = lit->second.pubkey;
+						} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
+							issuer_pub = lsit->second.pubkey;
+						}
+						if (!issuer_pub.empty() && !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
+							continue;
+						}
 					}
-					state.links.erase(nid);
+					state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+					if (!rev.revoked_pubkey.empty()) {
+						state.revoked_pubkeys.insert(rev.revoked_pubkey);
+					}
+					state.revocation_records.push_back(rev);
+					state.links.erase(rev.revoked_node_id);
+					state.lsdb.erase(rev.revoked_node_id);
 					for (auto sit = state.auth_sessions.begin(); sit != state.auth_sessions.end();) {
-						if (sit->second.id == nid) {
+						if (sit->second.id == rev.revoked_node_id) {
 							sit = state.auth_sessions.erase(sit);
 						} else {
 							++sit;
 						}
 					}
-					revs_to_persist.emplace_back(nid, pk);
+					revs_to_persist.push_back(std::move(rev));
 				}
 			}
 		}
@@ -736,6 +889,7 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				rec.catalog_digest = item.value("catalog_digest", string());
 				rec.stats_digest = item.value("stats_digest", string());
 				rec.pubkey = item["pubkey"].get<string>();
+				rec.prev_pubkey = item.value("prev_pubkey", string());
 				if (rec.node_id.empty() || state.revocations.find(rec.node_id) != state.revocations.end() ||
 				    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
 					continue;
@@ -753,12 +907,13 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				to_persist.push_back(rec);
 			}
 		}
+		RecomputeRoutingTableLocked(state);
 	}
 
-	const int64_t now_ms = NowEpochMs();
 	for (const auto &rev : revs_to_persist) {
-		DeleteLinkRow(db, state, rev.first);
-		PersistRevocationRow(db, state, rev.first, rev.second, now_ms, "lsdb_sync", state.node_id, "");
+		DeleteLinkRow(db, state, rev.revoked_node_id);
+		PersistRevocationRow(db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms, rev.reason,
+		                     rev.issuer_id.empty() ? state.node_id : rev.issuer_id, rev.issuer_sig);
 	}
 	for (const auto &rec : to_persist) {
 		PersistLsaRow(db, state, rec);
@@ -775,6 +930,9 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 	}
 	if (dest_node == state.node_id) {
 		return {state.node_id};
+	}
+	if (auto rt_entry = state.routing_table.GetRoute(dest_node); rt_entry && rt_entry->reachable) {
+		return vector<string>(rt_entry->path.begin(), rt_entry->path.end());
 	}
 	auto direct_it = state.links.find(dest_node);
 	if (direct_it != state.links.end() && direct_it->second.state != "DOWN") {
@@ -841,19 +999,28 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 }
 
 bool LookupNodePubkey(MeshInstanceState &state, const string &node_id, string &pubkey_out) {
+	string unused_prev;
+	return LookupNodePubkeys(state, node_id, pubkey_out, unused_prev);
+}
+
+bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &pubkey_out, string &prev_pubkey_out) {
+	pubkey_out.clear();
+	prev_pubkey_out.clear();
 	std::lock_guard<std::mutex> guard(state.mu);
 	if (node_id == state.node_id) {
 		pubkey_out = state.identity_pubkey_b64;
+		prev_pubkey_out = state.prev_identity_pubkey_b64;
 		return !pubkey_out.empty();
-	}
-	auto lit = state.links.find(node_id);
-	if (lit != state.links.end() && !lit->second.pubkey.empty()) {
-		pubkey_out = lit->second.pubkey;
-		return true;
 	}
 	auto lsit = state.lsdb.find(node_id);
 	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
 		pubkey_out = lsit->second.pubkey;
+		prev_pubkey_out = lsit->second.prev_pubkey;
+		return true;
+	}
+	auto lit = state.links.find(node_id);
+	if (lit != state.links.end() && !lit->second.pubkey.empty()) {
+		pubkey_out = lit->second.pubkey;
 		return true;
 	}
 	// Also check links_json inside LSAs (for newly joined peers whose peer LSA hasn't arrived yet)

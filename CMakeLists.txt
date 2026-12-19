@@ -35,6 +35,7 @@ set(PURE_SOURCES
 set(EXTENSION_SOURCES
     ${PURE_SOURCES}
     src/control/sql_state_store.cpp
+    src/control/gossip_agent.cpp
     src/control/control_functions.cpp
     src/exec/mesh_exec.cpp
     src/storage/mesh_storage.cpp
