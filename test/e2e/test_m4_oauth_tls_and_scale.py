@@ -202,6 +202,50 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
 def test_03_tls_links_and_untrusted_cert_rejected(oauth_cluster: tuple[Chain3Cluster, Path]) -> None:
     """RED: Quack HTTPS links with test-CA certs succeed over 2 hops; untrusted rogue cert is rejected."""
     cluster, _cert_dir = oauth_cluster
+
+    # 1) Start rogue HTTPS server on relay:9523 serving untrusted.crt (SAN DNS:relay,plant_17, rogue CA)
+    rogue_code = """
+import duckdb, os, signal, threading
+con = duckdb.connect(":memory:")
+con.sql("LOAD httpfs; LOAD quack")
+con.sql("CALL quack_serve('quack:0.0.0.0:9523', disable_ssl=false, ssl_cert_file='/certs/untrusted.crt', ssl_key_file='/certs/untrusted.key', allow_other_hostname=true, token='tok_rogue_1')")
+print("ROGUE_READY", flush=True)
+ev = threading.Event()
+signal.signal(signal.SIGTERM, lambda *_: ev.set())
+ev.wait()
+os._exit(0)
+"""
+    import subprocess
+
+    cid_relay = cluster.container_id("relay")
+    rogue_proc = subprocess.Popen(
+        ["docker", "exec", "-i", cid_relay, "python3", "-u", "-c", rogue_code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        ready = rogue_proc.stdout.readline().strip()
+        assert ready == "ROGUE_READY", f"Rogue HTTPS server failed: {ready} / {rogue_proc.stderr.read()}"
+
+        # Hub (trusting /certs/ca.crt only) MUST reject rogue CA cert with SSL/certificate error (not Connection refused)
+        bad_tls = cluster.node_sql(
+            "hub",
+            "FROM quack_query('quack:relay:9523', 'SELECT 1', disable_ssl=false, token='tok_rogue_1')",
+            check=False,
+        )
+        assert not bad_tls["ok"], f"Untrusted rogue cert unexpectedly succeeded: {bad_tls}"
+        err_l = bad_tls["error"].lower()
+        assert "connection refused" not in err_l, f"Got Connection refused instead of TLS failure: {bad_tls}"
+        assert any(tok in err_l for tok in ("ssl", "tls", "cert", "verify", "handshake")), (
+            f"Expected TLS/cert verification error, got: {bad_tls}"
+        )
+    finally:
+        if rogue_proc.poll() is None:
+            rogue_proc.kill()
+            rogue_proc.wait(timeout=5)
+
+    # 2) Full 2-hop TLS mesh: hub (9520) <-> relay (9522) <-> plant_17 (9521) with test-CA certs
     cluster.node_sql(
         "hub",
         """
@@ -211,6 +255,19 @@ def test_03_tls_links_and_untrusted_cert_rejected(oauth_cluster: tuple[Chain3Clu
             advertise := 'quack:hub:9520',
             ssl_cert_file := '/certs/hub.crt',
             ssl_key_file := '/certs/hub.key',
+            ssl_ca_file := '/certs/ca.crt'
+        )
+        """,
+    )
+    cluster.node_sql(
+        "relay",
+        """
+        CALL mesh_up(
+            node_id := 'relay',
+            listen := 'quack:0.0.0.0:9522',
+            advertise := 'quack:relay:9522',
+            ssl_cert_file := '/certs/relay.crt',
+            ssl_key_file := '/certs/relay.key',
             ssl_ca_file := '/certs/ca.crt'
         )
         """,
@@ -228,13 +285,29 @@ def test_03_tls_links_and_untrusted_cert_rejected(oauth_cluster: tuple[Chain3Clu
         )
         """,
     )
-    # Untrusted cert check
-    bad_tls = cluster.node_sql(
-        "hub",
-        "FROM quack_query('quack:relay:9522', 'SELECT 1', ssl_ca_file := '/certs/ca.crt')",
-        check=False,
-    )
-    assert not bad_tls["ok"], bad_tls
+
+    inv_hub = cluster.node_sql(
+        "hub", "SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE, reusable := false, auto_approve := true)"
+    )["rows"][0][0]
+    cluster.node_sql("relay", f"CALL mesh_join('{inv_hub}')")
+    inv_rel = cluster.node_sql(
+        "relay", "SELECT token FROM mesh_invite(ttl := INTERVAL 15 MINUTE, reusable := false, auto_approve := true)"
+    )["rows"][0][0]
+    cluster.node_sql("plant_17", f"CALL mesh_join('{inv_rel}')")
+
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        nodes = {r[0] for r in cluster.node_sql("hub", "SELECT node FROM mesh_nodes() WHERE reachable")["rows"]}
+        if "plant_17" in nodes:
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError("hub did not discover plant_17 over TLS links")
+
+    cnt = cluster.node_sql(
+        "hub", "SELECT count(*)::BIGINT FROM plant_17.mes.orders WHERE matnr = 'MAT-000007'"
+    )["rows"][0][0]
+    assert cnt == 20, f"Unexpected 2-hop TLS query result: {cnt}"
 
 
 def test_04_scale_20node_convergence_and_control_budget(tmp_path: Path) -> None:

@@ -64,13 +64,15 @@ def generate_ca_and_node_certs(out_dir: Path, nodes: list[str] | None = None) ->
 
     paths: dict[str, Path] = {"ca_crt": ca_crt, "ca_key": ca_key}
 
-    def _issue(name: str, dns_name: str, signer_crt: Path, signer_key: Path) -> None:
+    def _issue(name: str, dns_name: str, signer_crt: Path, signer_key: Path, extra_dns: list[str] | None = None) -> None:
         key = out_dir / f"{name}.key"
         csr = out_dir / f"{name}.csr"
         crt = out_dir / f"{name}.crt"
         ext = out_dir / f"{name}.ext"
+        dns_entries = [dns_name, *(extra_dns or []), "localhost"]
+        san = ",".join([f"DNS:{d}" for d in dict.fromkeys(dns_entries)] + ["IP:127.0.0.1"])
         ext.write_text(
-            f"subjectAltName=DNS:{dns_name},DNS:localhost,IP:127.0.0.1\n"
+            f"subjectAltName={san}\n"
             "extendedKeyUsage=serverAuth,clientAuth\n",
             encoding="utf-8",
         )
@@ -103,7 +105,7 @@ def generate_ca_and_node_certs(out_dir: Path, nodes: list[str] | None = None) ->
 
     for node in node_names:
         _issue(node, node, ca_crt, ca_key)
-    _issue("untrusted", "plant_17", rogue_crt, rogue_key)
+    _issue("untrusted", "relay", rogue_crt, rogue_key, extra_dns=["plant_17"])
     return paths
 
 
