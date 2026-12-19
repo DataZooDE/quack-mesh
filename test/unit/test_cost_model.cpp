@@ -87,11 +87,11 @@ TEST_CASE("JoinCostModel chooses SHIP_SMALL_TO_LARGE (b) when tiny side fits inl
           "[cost_model][b]") {
 	auto rt = BuildStarRoutes();
 
-	JoinInput left{"hub", TableStats{50, 4096, 50, true, 16.0}};
-	JoinInput right{"plant_17", TableStats{5000000, 500ULL * 1024 * 1024, 500, true, 16.0}};
+	JoinInput left{"hub", TableStats{500, 8192, 500, true, 16.0}};
+	JoinInput right{"plant_17", TableStats{5000000, 500ULL * 1024 * 1024, 500000, true, 16.0}};
 
 	JoinCostConfig cfg;
-	cfg.post_join_reduction_factor = 0.0001; // aggregate pushed down at plant_17 reduces output dramatically
+	cfg.post_join_reduction_factor = 0.001; // aggregate pushed down at plant_17 reduces output dramatically
 
 	auto plan = ChooseJoinStrategy(left, right, "hub", rt, cfg);
 	REQUIRE(plan.ok);
@@ -154,11 +154,17 @@ TEST_CASE("JoinCostModel reports unreachable nodes and incorporates route cost c
 	REQUIRE_FALSE(fail_plan.ok);
 	REQUIRE_FALSE(fail_plan.error.empty());
 
-	// Asymmetric link costs: slow WAN node should be probe side while fast/local node is build side
-	JoinInput fast_node{"hub", TableStats{10000, 1000000, 10000, true, 16.0}};
-	JoinInput slow_node{"plant_17", TableStats{10000, 1000000, 1000000, true, 16.0}};
+	// Asymmetric link costs: same 1 MB table size, slow WAN node should be probe side while fast/local node is build side
+	JoinInput fast_node{"hub", TableStats{10000, 1000000, 1000, true, 16.0}};
+	JoinInput slow_node{"plant_17", TableStats{100000, 1000000, 100000, true, 16.0}};
 	auto asym_plan = ChooseJoinStrategyWithCosts(fast_node, slow_node, 0.0, 0.0, 50.0, 50.0);
 	REQUIRE(asym_plan.ok);
 	REQUIRE(asym_plan.build_side == JoinSideRole::LEFT);
 	REQUIRE(asym_plan.strategy == JoinStrategy::RUNTIME_IN_FILTER);
+
+	// Flip sides & costs: slow WAN node on left, fast/local node on right -> build side flips to RIGHT
+	auto flipped_plan = ChooseJoinStrategyWithCosts(slow_node, fast_node, 50.0, 50.0, 0.0, 0.0);
+	REQUIRE(flipped_plan.ok);
+	REQUIRE(flipped_plan.build_side == JoinSideRole::RIGHT);
+	REQUIRE(flipped_plan.strategy == JoinStrategy::RUNTIME_IN_FILTER);
 }
