@@ -7,6 +7,8 @@
 
 Both modes run with **0 bytes/sec idle control traffic** (`pull_interval` defaults to `0` when no paired multi-hop links exist) and enforce the same **fail-closed** security model (`MESH_DNS_AUTH_REQUIRED`).
 
+> **Deep dive:** For SQL-level tunnel bridging, `IP_MULTICAST_IF`, and mDNS boundaries, see [Background 01: Mesh Modes & Discovery Principles](../background/01-mesh-modes-and-discovery.md). For why per-link `disable_ssl` is safe on `127.0.0.1` forwards and how mDNS TXT verification relates to TOFU, see [Background 02: Security & Trust Principles](../background/02-security-and-trust-principles.md).
+
 ---
 
 ## 1. Which Mode Should I Use?

@@ -4,6 +4,10 @@ quack_mesh	Extension name, SecretManager identity secret name, and ATTACH catalo
 quack_mesh_identity	DuckDB SecretManager secret type storing the node Ed25519 private key
 quack_mesh_peer	DuckDB SecretManager secret type storing inbound peer/invite link tokens
 quack_mesh_cluster_token	DuckDB SecretManager secret name storing shared flat-DNS cluster_token
+quack_mesh_in_	DuckDB SecretManager secret name prefix for per-peer inbound/outbound tokens
+quack_mesh_invite_	DuckDB SecretManager secret name prefix for invite secret_nonce records
+quack_mesh_pending_	DuckDB SecretManager secret name prefix for pending peer handshake tokens
+quack_mesh_link_	DuckDB SecretManager TYPE quack secret name prefix for outbound peer links
 mesh_tmp	Owner-side staging schema for multi-batch cross-node WRITE_STAGE uploads
 mesh_write_log	Legacy/design-doc alias for _quack_mesh.write_log
 mesh_trace_local	Legacy/design-doc alias for _quack_mesh.trace_local

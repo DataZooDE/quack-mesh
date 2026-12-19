@@ -2,6 +2,8 @@
 
 Complete reference for `quack_mesh` typed error codes (`MESH_*`), diagnostic workflows, and known upstream Quack `2.0.1` behaviors.
 
+> **Deep dive:** For the underlying guarantees behind `MESH_BAD_SIGNATURE`, `MESH_DNS_AUTH_REQUIRED`, `MESH_STREAM_ABORTED`, and `MESH_MULTI_NODE_WRITE`, see [Background 02: Security & Trust Principles](../background/02-security-and-trust-principles.md) and [Background 03: Routing, Federated Execution & Failure Semantics](../background/03-routing-federation-and-failure-semantics.md).
+
 ---
 
 ## 1. Error Code Catalog

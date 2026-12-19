@@ -2,6 +2,8 @@
 
 `quack_mesh` routes DML and `CTAS` on `node.schema.table` to the table owner, enforces **deny-by-default** write protection, rejects cross-node distributed transactions, stages large cross-node uploads in `<= 4 MiB` batches, and guarantees **exactly-once** execution via `_quack_mesh.write_log`.
 
+> **Deep dive:** For why `quack_mesh` avoids distributed 2PC in favor of single-owner idempotent writes, see [Background 03: Routing, Federated Execution & Failure Semantics](../background/03-routing-federation-and-failure-semantics.md); for deny-by-default write containment, see [Background 02: Security & Trust Principles](../background/02-security-and-trust-principles.md).
+
 ---
 
 ## 1. Deny-by-Default Write Protection (`mesh_allow_writes`)

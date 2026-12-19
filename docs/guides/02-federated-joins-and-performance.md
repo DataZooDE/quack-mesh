@@ -2,6 +2,8 @@
 
 This guide explains how `quack_mesh` plans queries across remote `TYPE mesh` catalogs, minimizes network bytes via co-located collapsing, runtime `IN (...)` filters, Bloom semi-joins, and `UNION ALL` partial-aggregate pushdown, and exposes plans and byte counters via `EXPLAIN` and `mesh_trace()`.
 
+> **Deep dive:** For the WAN-byte cost model and optimizer invariants behind subtree collapsing and semi-joins, see [Background 03: Routing, Federated Execution & Failure Semantics](../background/03-routing-federation-and-failure-semantics.md).
+
 ---
 
 ## 1. Automatic `TYPE mesh` Catalogs
