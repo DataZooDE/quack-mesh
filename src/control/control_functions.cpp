@@ -109,10 +109,13 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 			    }
 		    }
 
-		    // 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS.
+		    // 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS
+		    // (allow exhausted single-use nonces only while a peer is PENDING or APPROVED awaiting token pickup).
 		    const bool has_pending = std::any_of(
-		        mesh.pending_peers.begin(), mesh.pending_peers.end(),
-		        [](const auto &kv) { return kv.second.status == "PENDING"; });
+		        mesh.pending_peers.begin(), mesh.pending_peers.end(), [](const auto &kv) {
+			        return kv.second.status == "PENDING" ||
+			               (kv.second.status == "APPROVED" && !kv.second.peer_link_token.empty());
+		        });
 		    for (const auto &kv : mesh.invites) {
 			    const auto &inv = kv.second;
 			    if (inv.secret_nonce.empty() || now_ms >= inv.expires_ms) {
