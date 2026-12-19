@@ -322,6 +322,8 @@ for mb in (1, 4, 8, 16):
         t0 = time.monotonic()
         try:
             res = c.sql(q).fetchall()
+            expected = [n_rows, n_rows * 1000]
+            assert list(res[0]) == expected, f"{mb}MB {hop} result mismatch: {res[0]} != {expected}"
             entry[hop] = {
                 "ok": True,
                 "sql_bytes": len(inner_sql),
