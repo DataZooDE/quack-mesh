@@ -461,21 +461,21 @@ def test_02_srv_discovery_and_union_all_pushdown(dns_cluster: tuple[Chain3Cluste
 
 
 def test_03_tofu_key_pinning_rejects_spoofed_key(dns_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: After TOFU pins plant-17's Ed25519 key, a spoofed envelope signed by a rogue key fails MESH_BAD_SIGNATURE."""
+    """RED: After plant-17 TOFU-pins hub's Ed25519 key, a spoofed hub envelope fails MESH_BAD_SIGNATURE."""
     cluster, _state = dns_cluster
 
     pinned = cluster.node_sql(
-        "hub",
-        "SELECT pubkey FROM _quack_mesh.links WHERE peer_id = 'plant-17'",
+        "plant-17",
+        "SELECT pubkey FROM _quack_mesh.links WHERE peer_id = 'hub'",
     )["rows"]
-    assert pinned and pinned[0][0], f"Expected TOFU-pinned pubkey for plant-17 in hub links: {pinned}"
+    assert pinned and pinned[0][0], f"Expected TOFU-pinned pubkey for hub in plant-17 links: {pinned}"
 
     _rogue_pub, forged_wire = _generate_rogue_ed25519_and_sign_envelope(
-        cluster, "plant-17", "plant-17", "hub", "SELECT 1"
+        cluster, "hub", "hub", "plant-17", "SELECT 1"
     )
     spoof_res = cluster.node_sql(
         "hub",
-        f"FROM quack_query('quack:hub.mesh.local:9501', 'FROM mesh_exec(''{forged_wire}'')', disable_ssl=true, token='{CLUSTER_TOKEN}')",
+        f"FROM quack_query('quack:plant-17.mesh.local:9501', 'FROM mesh_exec(''{forged_wire}'')', disable_ssl=true, token='{CLUSTER_TOKEN}')",
         check=False,
     )
     assert not spoof_res["ok"] and "MESH_BAD_SIGNATURE" in spoof_res["error"], (
@@ -484,79 +484,85 @@ def test_03_tofu_key_pinning_rejects_spoofed_key(dns_cluster: tuple[Chain3Cluste
 
 
 def test_04_dns_txt_trust_and_mismatch_rejected(dns_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: dns_trust := 'dns_txt' verifies plant-17 against CoreDNS TXT pubkey and rejects mismatched TXT."""
+    """RED: Receiver plant-17 with dns_trust := 'dns_txt' verifies callers against CoreDNS TXT pubkeys."""
     cluster, state = dns_cluster
     zone_path: Path = state["zone_path"]
 
-    p17_pub = cluster.node_sql("plant-17", "SELECT pubkey FROM _quack_mesh.config")["rows"][0][0]
+    hub_pub = cluster.node_sql("hub", "SELECT pubkey FROM _quack_mesh.config")["rows"][0][0]
     rogue_pub = _generate_rogue_pubkey_b64(cluster, "hub")
 
     try:
-        # 1) Publish plant-17's real pubkey in CoreDNS TXT record
+        # Publish hub's real pubkey and a mismatched rogue pubkey for plant-03 in CoreDNS TXT records
         state["serial"] += 1
-        _write_zone(zone_path, state["serial"], [f'_quack-mesh.plant-17 IN TXT "v=1;pk={p17_pub}"'])
-        _wait_for_txt(cluster, "hub", "_quack-mesh.plant-17.mesh.local", p17_pub)
+        _write_zone(
+            zone_path,
+            state["serial"],
+            [
+                f'_quack-mesh.hub IN TXT "v=1;pk={hub_pub}"',
+                f'_quack-mesh.plant-03 IN TXT "v=1;pk={rogue_pub}"',
+            ],
+        )
+        _wait_for_txt(cluster, "plant-17", "_quack-mesh.hub.mesh.local", hub_pub)
+        _wait_for_txt(cluster, "plant-17", "_quack-mesh.plant-03.mesh.local", rogue_pub)
 
-        ok_script = f"""
-import duckdb
-con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
-con.sql("LOAD httpfs; LOAD quack; LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
-con.sql(\"\"\"
-    CALL mesh_up(
-        node_id       := 'hub',
-        listen        := '',
-        advertise     := '',
-        dns_domain    := 'mesh.local',
-        dns_port      := 9501,
-        dns_trust     := 'dns_txt',
-        cluster_token := '{CLUSTER_TOKEN}'
-    )
-\"\"\")
-cnt = con.sql("SELECT count(*)::BIGINT FROM \\"plant-17\\".mes.orders WHERE matnr = 'MAT-000007'").fetchall()[0][0]
-assert cnt == 20, f"Expected 20 rows under dns_txt, got {{cnt}}"
-print("DNS_TXT_OK")
-"""
-        ok_res = cluster.exec_python("hub", ok_script)
-        assert "DNS_TXT_OK" in ok_res.stdout
+        # Configure receiver plant-17 to verify inbound request envelopes via CoreDNS TXT records
+        cluster.node_sql("plant-17", "CALL mesh_down()", check=False)
+        cluster.node_sql(
+            "plant-17",
+            f"""
+            CALL mesh_up(
+                node_id       := 'plant-17',
+                listen        := 'quack:0.0.0.0:9501',
+                advertise     := 'quack:plant-17:9501',
+                dns_domain    := 'mesh.local',
+                dns_port      := 9501,
+                dns_trust     := 'dns_txt',
+                cluster_token := '{CLUSTER_TOKEN}'
+            )
+            """,
+        )
 
-        # 2) Swap TXT record to mismatched rogue pubkey -> fresh hub MUST reject with MESH_BAD_SIGNATURE
-        state["serial"] += 1
-        _write_zone(zone_path, state["serial"], [f'_quack-mesh.plant-17 IN TXT "v=1;pk={rogue_pub}"'])
-        _wait_for_txt(cluster, "hub", "_quack-mesh.plant-17.mesh.local", rogue_pub)
+        # 1) Caller hub matches _quack-mesh.hub TXT -> succeeds
+        cnt = cluster.node_sql(
+            "hub",
+            'SELECT count(*)::BIGINT FROM "plant-17".mes.orders WHERE matnr = \'MAT-000007\'',
+        )["rows"][0][0]
+        assert cnt == 20, f"Expected 20 rows under receiver dns_txt, got {cnt}"
 
-        bad_script = f"""
-import duckdb
-con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
-con.sql("LOAD httpfs; LOAD quack; LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
-con.sql(\"\"\"
-    CALL mesh_up(
-        node_id       := 'hub',
-        listen        := '',
-        advertise     := '',
-        dns_domain    := 'mesh.local',
-        dns_port      := 9501,
-        dns_trust     := 'dns_txt',
-        cluster_token := '{CLUSTER_TOKEN}'
-    )
-\"\"\")
-try:
-    con.sql("SELECT count(*)::BIGINT FROM \\"plant-17\\".mes.orders WHERE matnr = 'MAT-000007'").fetchall()
-    raise AssertionError("Mismatched DNS TXT pubkey unexpectedly succeeded")
-except Exception as exc:
-    assert "MESH_BAD_SIGNATURE" in str(exc), f"Expected MESH_BAD_SIGNATURE, got: {{exc}}"
-print("DNS_TXT_MISMATCH_REJECTED")
-"""
-        bad_res = cluster.exec_python("hub", bad_script)
-        assert "DNS_TXT_MISMATCH_REJECTED" in bad_res.stdout
+        # 2) Caller plant-03 mismatches _quack-mesh.plant-03 TXT -> plant-17 MUST reject MESH_BAD_SIGNATURE
+        bad_res = cluster.node_sql(
+            "plant-03",
+            'SELECT count(*)::BIGINT FROM "plant-17".mes.orders WHERE matnr = \'MAT-000007\'',
+            check=False,
+        )
+        assert not bad_res["ok"] and "MESH_BAD_SIGNATURE" in bad_res["error"], (
+            f"Expected MESH_BAD_SIGNATURE for mismatched caller TXT pubkey, got: {bad_res}"
+        )
     finally:
         state["serial"] += 1
         _write_zone(zone_path, state["serial"])
+        cluster.node_sql("plant-17", "CALL mesh_down()", check=False)
+        cluster.node_sql(
+            "plant-17",
+            f"""
+            CALL mesh_up(
+                node_id       := 'plant-17',
+                listen        := 'quack:0.0.0.0:9501',
+                advertise     := 'quack:plant-17:9501',
+                dns_domain    := 'mesh.local',
+                dns_port      := 9501,
+                cluster_token := '{CLUSTER_TOKEN}'
+            )
+            """,
+        )
 
 
 def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict]) -> None:
     """RED: Combine flat dns_domain discovery with real Keycloak OIDC JWT + quack_oauth policy_table."""
     cluster, _state = dns_cluster
     issuer, jwks_uri, alice_jwt = _acquire_alice_jwt(cluster)
+    bad_sig_char = "A" if alice_jwt[-1] != "A" else "B"
+    tampered_jwt = alice_jwt[:-1] + bad_sig_char
 
     cluster.node_sql(
         "plant-17",
@@ -607,14 +613,24 @@ con.sql(\"\"\"
         auth_mode  := 'quack_oauth'
     )
 \"\"\")
+# 1) Allowed table with valid Keycloak JWT
 con.sql("SET mesh_principal_token = '{alice_jwt}'")
 cnt = con.sql("SELECT count(*)::BIGINT FROM \\"plant-17\\".mes.orders WHERE matnr = 'MAT-000007'").fetchall()[0][0]
 assert cnt == 20, f"Expected 20 allowed rows, got {{cnt}}"
+# 2) Restricted table denied by quack_oauth policy_table
 try:
     con.sql("SELECT count(*) FROM \\"plant-17\\".hr.salaries").fetchall()
     raise AssertionError("Restricted hr.salaries unexpectedly allowed")
 except Exception as exc:
     assert "MESH_AUTHZ_DENIED" in str(exc), f"Expected MESH_AUTHZ_DENIED, got: {{exc}}"
+# 3) Missing and tampered JWT rejected with MESH_AUTHN_FAILED
+for label, tok in (("missing", ""), ("tampered", "{tampered_jwt}")):
+    con.sql(f"SET mesh_principal_token = '{{tok}}'")
+    try:
+        con.sql("SELECT count(*) FROM \\"plant-17\\".mes.orders WHERE matnr = 'MAT-000007'").fetchall()
+        raise AssertionError(f"{{label}} JWT unexpectedly accepted")
+    except Exception as exc:
+        assert "MESH_AUTHN_FAILED" in str(exc), f"Expected MESH_AUTHN_FAILED for {{label}} JWT, got: {{exc}}"
 print("OAUTH_DNS_OK")
 """
         res = cluster.exec_python("hub", oauth_script)
