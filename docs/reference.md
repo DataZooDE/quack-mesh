@@ -41,9 +41,23 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 | `ssl_cert_file` | `VARCHAR` | `NULL` | Server/node TLS certificate PEM path. Required when `disable_ssl := false` with non-empty `listen`. |
 | `ssl_key_file` | `VARCHAR` | `NULL` | Server/node TLS private key PEM path. |
 | `ssl_ca_file` | `VARCHAR` | `NULL` | CA bundle PEM path for verifying peer TLS certificates (`enable_server_cert_verification = true`). Applied even when `listen = ''`. |
-| `pull_interval` | `INTERVAL` | `INTERVAL 5 SECOND` | Background LSDB pull gossip interval (clamped `>= 200 ms`, persisted in `_quack_mesh.config`). |
+| `pull_interval` | `INTERVAL` | `INTERVAL 5 SECOND` (or `0` in pure flat-DNS mode) | Background LSDB pull gossip interval (`>= 200 ms`, or `0` to disable idle gossip; persisted in `_quack_mesh.config`). Defaults to `0` when `dns_domain` is set without paired links or explicit `pull_interval`. |
+| `dns_domain` | `VARCHAR` | `''` | Flat-mesh DNS suffix (e.g., `'tail12345.ts.net'` or `'quack-mesh.prod.svc.cluster.local'`). Enables lazy pre-bind resolution of `<node_id>.<dns_domain>` (exact RFC 1123 match; quote hyphenated identifiers like `"plant-17".mes.orders`). |
+| `dns_port` | `INTEGER` | `9494` (or inferred from `listen`) | Default Quack TCP port (`1..65535`) used for DNS-discovered peers. |
+| `dns_trust` | `VARCHAR` | `'auto'` | Flat-DNS trust mode: `'auto'` (selects `'oauth'` for `quack_oauth`, `'tofu'` for `cluster_token`, else throws `MESH_DNS_AUTH_REQUIRED`), `'oauth'`, `'tofu'`, `'dns_txt'`, or explicit opt-in `'network'`. |
+| `dns_srv` | `BOOLEAN` | `false` | Run best-effort DNS `SRV` peer discovery on startup when `dns_domain` is set. |
+| `dns_srv_name` | `VARCHAR` | `''` | Override `SRV` query name (default tries `_quack-mesh._tcp.<dns_domain>`, then `<dns_domain>` for Kubernetes headless Services). |
+| `cluster_token` | `VARCHAR` | `''` | Shared cluster bearer token for `dns_trust := 'tofu'` flat-DNS link authentication (constant-time comparison; persisted redacted in `SecretManager` as `quack_mesh_cluster_token`). |
 
 **Returns:** `node_id VARCHAR, status VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR`
+
+---
+
+### `mesh_discover()`
+
+Proactively queries DNS `SRV` records (`dns_srv_name`, or `_quack-mesh._tcp.<dns_domain>` falling back to `<dns_domain>` for Kubernetes headless Services), extracts exact RFC 1123 `node_id`s, registers `source = 'srv'` direct links (without overwriting paired links), and attaches `TYPE mesh` catalogs.
+
+**Returns:** `node_id VARCHAR, fqdn VARCHAR, port INTEGER, source VARCHAR, status VARCHAR`
 
 ---
 
@@ -145,17 +159,17 @@ Generates a new Ed25519 identity keypair, signs a dual-key rotation proof (`key_
 
 ### `mesh_status()`
 
-Returns local node identity, listener/advertise endpoints, epoch, link count, pending count, and effective `auth_mode`.
+Returns local node identity, listener/advertise endpoints, epoch, link count, pending count, effective `auth_mode`, and flat-DNS configuration.
 
-**Returns:** `node_id VARCHAR, state VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR, epoch BIGINT, link_count BIGINT, pending_count BIGINT, auth_mode VARCHAR`
+**Returns:** `node_id VARCHAR, state VARCHAR, pubkey VARCHAR, fingerprint VARCHAR, listen VARCHAR, advertise VARCHAR, epoch BIGINT, link_count BIGINT, pending_count BIGINT, auth_mode VARCHAR, dns_domain VARCHAR, dns_port INTEGER, dns_trust VARCHAR`
 
 ---
 
 ### `mesh_doctor()`
 
-Runs 7 health checks and reports `OK`, `WARN`, `FAIL`, or `SKIP` per check:
+Runs 7 health checks (8 when `dns_domain` is configured) and reports `OK`, `WARN`, `FAIL`, or `SKIP` per check:
 
-- `node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, `peer_links` (`FAIL` if all configured links are `DOWN`, `WARN` if `0` or partial `DOWN`), `tls_transport` (`WARN` when `disable_ssl=true`), `auth_mode`.
+- `node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, `peer_links` (`FAIL` if all configured links are `DOWN`, `WARN` if `0` or partial `DOWN`), `tls_transport` (`WARN` when `disable_ssl=true`), `auth_mode`, and `dns_resolver` (when `dns_domain` is set).
 
 **Returns:** `check_name VARCHAR, status VARCHAR, detail VARCHAR`
 
@@ -241,8 +255,8 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 
 | Table / Schema | Primary Key | Columns |
 |---|---|---|
-| `_quack_mesh.config` | `node_id` | `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, `created_at`, `disable_ssl`, `ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `pull_interval_ms`, `key_rotated_at_ms`, `key_rotation_sig` |
-| `_quack_mesh.links` | `peer_id` | `peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok` |
+| `_quack_mesh.config` | `node_id` | `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, `created_at`, `disable_ssl`, `ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `pull_interval_ms`, `key_rotated_at_ms`, `key_rotation_sig`, `dns_domain`, `dns_port`, `dns_trust`, `dns_srv`, `dns_srv_name` |
+| `_quack_mesh.links` | `peer_id` | `peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`, `source` (`'paired'`, `'dns'`, `'srv'`) |
 | `_quack_mesh.invites` | `token_id` | `token_id`, `expires_at`, `reusable`, `remaining_uses`, `ephemeral`, `auto_approve`, `tags` |
 | `_quack_mesh.pending_peers` | `node_id` | `node_id`, `pubkey`, `advertise_uri`, `requested_at`, `status` |
 | `_quack_mesh.revocations` | `revoked_node_id` | `revoked_node_id`, `revoked_pubkey`, `revoked_at`, `reason`, `issuer_id`, `issuer_sig` |
@@ -258,7 +272,7 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 | Secret Type | Secret Name Pattern | Redacted Fields | Purpose |
 |---|---|---|---|
 | `quack_mesh_identity` | `quack_mesh_identity` | `private_key` | Local node's Ed25519 keypair. Stored `PERSISTENT` for file DBs, `TEMPORARY` for `:memory:`. |
-| `quack_mesh_peer` | Per-peer link / invite / pending secret (`TYPE quack_mesh_peer`) | `inbound_token`, `outbound_token`, `secret_nonce`, `reverse_link_token`, `peer_link_token` | Inbound/outbound link credentials and invite/pending nonces. |
+| `quack_mesh_peer` | Per-peer link / invite / pending / `quack_mesh_cluster_token` secret (`TYPE quack_mesh_peer`) | `inbound_token`, `outbound_token`, `secret_nonce`, `reverse_link_token`, `peer_link_token`, `cluster_token` | Inbound/outbound link credentials, invite/pending nonces, and shared flat-DNS `cluster_token`. |
 | `quack` | Per-peer outbound Quack link secret (`TYPE quack`) | `token` (by Quack) | Scoped outbound Quack link credential for dialing `peer.uri`. |
 
 ---

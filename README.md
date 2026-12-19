@@ -14,7 +14,7 @@
 
 `quack_mesh` turns DuckDB instances speaking [Quack](https://github.com/duckdb/duckdb-quack) into a routed, self-discovering peer-to-peer mesh with federated query optimization and zero external daemons.
 
-- **Onboard like Tailscale:** Bootstrap a node with `CALL mesh_up(...)`, mint signed one-time or reusable invites with `mesh_invite(...)`, approve or auto-approve peers, and recover state on restart with a single `CALL mesh_up()`.
+- **Onboard like Tailscale — or skip invites on flat DNS:** Bootstrap a node with `CALL mesh_up(...)`, pair via signed `mesh_invite(...)` tokens for firewalled edge hierarchies, *or* set `dns_domain` on Tailscale MagicDNS / Kubernetes CoreDNS for zero-invite, zero-gossip lazy resolution (`"plant-17".mes.orders`) and `CALL mesh_discover()`.
 - **Query across hops by name:** Address any reachable node's tables as `node.schema.table` (`plant_17.mes.orders`) without manual `ATTACH` chains or direct L3 connectivity between non-adjacent nodes.
 - **Move bytes only when needed:** Collapse co-located filters, joins, and aggregates onto their owner, push partial aggregates below `UNION ALL`, and cut cross-node join traffic with runtime `IN (...)` filters and 1%-FPR Bloom semi-joins.
 - **Route around failures cleanly:** Pull-based link-state gossip (5 s), hop-constrained Dijkstra over measured RTT/Mbps, pre-chunk reroute-once (`QS1`), fail-fast mid-stream abort (`QS2`), and idempotent single-owner writes.
@@ -178,6 +178,7 @@ CALL mesh_up();
 | [04 Operations, Routing & Failover](docs/guides/04-operations-routing-and-failover.md) | `mesh_status`, `mesh_doctor`, `mesh_nodes`, `mesh_links`, `mesh_routes`, `mesh_ping`, gossip & Dijkstra, `QS1` reroute-once vs `QS2`, `mesh_rotate_key`, `mesh_revoke` |
 | [05 Security, TLS & quack-oauth](docs/guides/05-security-tls-and-quack-oauth.md) | Ed25519 envelope & LSA signatures, link-caller binding, remote SQL guard, link TLS + CA verification, `quack-oauth` JWT delegation |
 | [06 Errors & Troubleshooting](docs/guides/06-errors-and-troubleshooting.md) | Full `MESH_*` error catalog, root causes, actionable fixes, and Quack `2.0.1` upstream behavior notes |
+| [07 Flat-Mesh DNS Mode (Tailscale & K8s)](docs/guides/07-dns-flat-mesh-tailscale-k8s.md) | Zero-invite `dns_domain` mode, exact-match quoted identifiers, `mesh_discover()`, `oauth`/`tofu`/`dns_txt`/`network` trust modes, hybrid relays |
 | [SQL Reference](docs/reference.md) | Every SQL function, return column, setting, `_quack_mesh.*` table, `SecretManager` type, and statement rule |
 
 ### Runnable Multi-Process Examples
@@ -192,6 +193,7 @@ See [`examples/README.md`](examples/README.md) or run the entire suite via `make
 | [`04_failover_key_rotation_revoke`](examples/04_failover_key_rotation_revoke/) | 4-node diamond failover, `mesh_rotate_key()`, `mesh_revoke()`, `mesh_doctor()` |
 | [`05_tls_and_quack_oauth`](examples/05_tls_and_quack_oauth/) | Ephemeral test-CA 2-hop TLS, rogue-CA rejection, `quack-oauth` policies |
 | [`06_python_client`](examples/06_python_client/) | Python `duckdb` client querying a multi-hop mesh |
+| [`07_dns_flat_mesh`](examples/07_dns_flat_mesh/) | Zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` |
 
 ---
 
@@ -214,7 +216,7 @@ Requires DuckDB `v2.0.1` submodules (`git submodule update --init --recursive`),
 make release      # Build quack_mesh.duckdb_extension + Catch2 unit test binary
 make unit_test    # Run fast pure C++17 Catch2 tests (54,806 assertions)
 make test         # Run DuckDB sqllogictests
-make examples     # Run all 6 multi-process loopback examples
+make examples     # Run all 7 multi-process loopback examples
 make check_docs   # Validate doc SQL fences, identifiers, links, and plugin manifests
 make e2e          # Run Docker Compose + TCP/netem network E2E suites
 ```
