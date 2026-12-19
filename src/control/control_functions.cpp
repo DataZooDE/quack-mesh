@@ -1,0 +1,1205 @@
+#include "quack_mesh/control_functions.hpp"
+#include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/envelope.hpp"
+#include "quack_mesh/invite_token.hpp"
+
+#include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/interval.hpp"
+#include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/common/vector_operations/ternary_executor.hpp"
+#include "duckdb/function/scalar_function.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/literal.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/parser_options.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
+namespace duckdb {
+
+namespace {
+
+using Json = nlohmann::json;
+
+// ---------------------------------------------------------------------------
+// DuckDB Secret Types (quack_mesh_identity, quack_mesh_peer)
+// ---------------------------------------------------------------------------
+
+unique_ptr<BaseSecret> CreateMeshIdentitySecret(ClientContext &, CreateSecretInput &input) {
+	auto res = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	for (const char *key : {"node_id", "public_key", "private_key"}) {
+		auto it = input.options.find(key);
+		if (it != input.options.end()) {
+			res->secret_map[Identifier(key)] = it->second;
+		}
+	}
+	res->redact_keys.insert(Identifier("private_key"));
+	return std::move(res);
+}
+
+unique_ptr<BaseSecret> CreateMeshPeerSecret(ClientContext &, CreateSecretInput &input) {
+	auto res = make_uniq<KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	for (const auto &kv : input.options) {
+		res->secret_map[Identifier(kv.first)] = kv.second;
+	}
+	for (const char *rk : {"inbound_token", "outbound_token", "secret_nonce", "reverse_link_token", "peer_link_token"}) {
+		res->redact_keys.insert(Identifier(rk));
+	}
+	return std::move(res);
+}
+
+// ---------------------------------------------------------------------------
+// Quack Authentication & Authorization Callbacks
+// ---------------------------------------------------------------------------
+
+void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &mesh = GetMeshState(state.GetContext());
+	const int64_t now_ms = NowEpochMs();
+
+	TernaryExecutor::Execute<string_t, string_t, string_t, bool>(
+	    args.data[0], args.data[1], args.data[2], result, args.size(),
+	    [&](string_t sid_s, string_t client_tok_s, string_t) -> bool {
+		    const string sid = sid_s.GetString();
+		    const string tok = client_tok_s.GetString();
+		    if (sid.empty() || tok.empty()) {
+			    return false;
+		    }
+
+		    std::lock_guard<std::mutex> guard(mesh.mu);
+		    mesh.auth_sessions.erase(sid);
+
+		    // 1) Check active peer link inbound tokens (constant-time comparison).
+		    for (const auto &kv : mesh.links) {
+			    const auto &link = kv.second;
+			    if (link.inbound_token.empty() || link.state == "DOWN") {
+				    continue;
+			    }
+			    if (mesh.revocations.find(link.peer_id) != mesh.revocations.end() ||
+			        mesh.revoked_pubkeys.find(link.pubkey) != mesh.revoked_pubkeys.end()) {
+				    continue;
+			    }
+			    if (quack_mesh::ConstantTimeEquals(tok, link.inbound_token)) {
+				    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::LINK, link.peer_id};
+				    return true;
+			    }
+		    }
+
+		    // 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS.
+		    const bool has_pending = !mesh.pending_peers.empty();
+		    for (const auto &kv : mesh.invites) {
+			    const auto &inv = kv.second;
+			    if (inv.secret_nonce.empty() || now_ms >= inv.expires_ms) {
+				    continue;
+			    }
+			    if (inv.remaining_uses == 0 && !has_pending) {
+				    continue;
+			    }
+			    if (quack_mesh::ConstantTimeEquals(tok, inv.secret_nonce)) {
+				    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::INVITE, inv.token_id};
+				    return true;
+			    }
+		    }
+
+		    return false;
+	    });
+}
+
+bool ExtractMeshExecWireArg(const string &query_string, string &wire_out) {
+	wire_out.clear();
+	try {
+		Parser parser(Parser::GetBuiltinParser());
+		parser.ParseQuery(query_string);
+		if (parser.statements.size() != 1) {
+			return false;
+		}
+		if (parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
+			return false;
+		}
+		auto &sel_stmt = parser.statements[0]->Cast<SelectStatement>();
+		if (!sel_stmt.node || sel_stmt.node->type != QueryNodeType::SELECT_NODE) {
+			return false;
+		}
+		auto &sel = sel_stmt.node->Cast<SelectNode>();
+		if (!sel.cte_map.map.empty() || sel.where_clause || sel.having || sel.qualify || sel.sample ||
+		    !sel.groups.group_expressions.empty() || !sel.modifiers.empty()) {
+			return false;
+		}
+		for (const auto &expr : sel.select_list) {
+			if (!expr || (expr->GetExpressionType() != ExpressionType::STAR &&
+			              expr->GetExpressionType() != ExpressionType::COLUMN_REF)) {
+				return false;
+			}
+		}
+		if (!sel.from_table || sel.from_table->type != TableReferenceType::TABLE_FUNCTION) {
+			return false;
+		}
+		auto &tf_ref = sel.from_table->Cast<TableFunctionRef>();
+		if (!tf_ref.function || tf_ref.function->GetExpressionType() != ExpressionType::FUNCTION) {
+			return false;
+		}
+		auto &fn = tf_ref.function->Cast<FunctionExpression>();
+		auto children = fn.Children();
+		if (StringUtil::Lower(fn.FunctionName().GetIdentifierName()) != "mesh_exec" || children.size() != 1) {
+			return false;
+		}
+		const auto &arg = *children.begin();
+		if (arg.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+			return false;
+		}
+		const auto &lit = arg.Cast<ConstantExpression>().GetLiteral();
+		if (lit.kind != LiteralKind::STRING || lit.text.empty()) {
+			return false;
+		}
+		wire_out = lit.text;
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
+void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &mesh = GetMeshState(state.GetContext());
+
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [&](string_t sid_s, string_t query_s) -> bool {
+		    const string sid = sid_s.GetString();
+		    const string query = query_s.GetString();
+		    MeshAuthSession session;
+		    bool session_valid = false;
+		    {
+			    std::lock_guard<std::mutex> guard(mesh.mu);
+			    auto it = mesh.auth_sessions.find(sid);
+			    if (it != mesh.auth_sessions.end()) {
+				    session = it->second;
+				    if (session.kind == MeshAuthSession::Kind::LINK) {
+					    session_valid = mesh.revocations.find(session.id) == mesh.revocations.end() &&
+					                    mesh.links.find(session.id) != mesh.links.end();
+				    } else {
+					    session_valid = true;
+				    }
+			    }
+		    }
+		    if (!session_valid) {
+			    return false;
+		    }
+
+		    string wire;
+		    if (!ExtractMeshExecWireArg(query, wire)) {
+			    return false;
+		    }
+
+		    quack_mesh::Envelope env;
+		    string err;
+		    if (!quack_mesh::DecodeEnvelopeWire(wire, env, err)) {
+			    return false;
+		    }
+
+		    if (session.kind == MeshAuthSession::Kind::INVITE) {
+			    return env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO ||
+			           env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS;
+		    }
+
+		    // HLD §8.2 Rule 2: caller link identity must match route[hop - 1].
+		    if (env.hop < 1 || env.hop >= env.route.size()) {
+			    return false;
+		    }
+		    return env.route[env.hop - 1] == session.id;
+	    });
+}
+
+// ---------------------------------------------------------------------------
+// Quack Server Lifecycle Helpers
+// ---------------------------------------------------------------------------
+
+void EnsureQuackExtensionLoaded(DatabaseInstance &db) {
+	Connection conn(db);
+	auto res = conn.Query("LOAD httpfs; LOAD quack;");
+	if (res->HasError()) {
+		throw InvalidInputException("quack_mesh: failed to load httpfs/quack extensions: %s", res->GetError());
+	}
+}
+
+void StartQuackListener(ClientContext &context, MeshInstanceState &state, const string &ssl_cert_file,
+                        const string &ssl_key_file) {
+	if (state.listen.empty() || state.serving) {
+		return;
+	}
+	EnsureQuackExtensionLoaded(*context.db);
+
+	Connection conn(*context.db);
+	auto set_res = conn.Query("SET GLOBAL quack_authentication_function = 'quack_mesh_check_token'; "
+	                          "SET GLOBAL quack_authorization_function = 'quack_mesh_check_authorization';");
+	if (set_res->HasError()) {
+		throw InvalidInputException("quack_mesh: failed to configure quack auth callbacks: %s", set_res->GetError());
+	}
+
+	state.server_internal_token = GenerateRandomBase64UrlToken(24);
+	string sql = StringUtil::Format(
+	    "CALL quack_serve(%s, disable_ssl=%s, allow_other_hostname=true, token=%s", SqlQuote(state.listen),
+	    state.disable_ssl ? "true" : "false", SqlQuote(state.server_internal_token));
+	if (!ssl_cert_file.empty()) {
+		sql += ", ssl_cert_file=" + SqlQuote(ssl_cert_file);
+	}
+	if (!ssl_key_file.empty()) {
+		sql += ", ssl_key_file=" + SqlQuote(ssl_key_file);
+	}
+	sql += ")";
+
+	auto serve_res = conn.Query(sql);
+	if (serve_res->HasError()) {
+		throw InvalidInputException("quack_mesh: quack_serve(%s) failed: %s", state.listen, serve_res->GetError());
+	}
+	state.serving = true;
+}
+
+void StopQuackListener(DatabaseInstance &db, MeshInstanceState &state) {
+	if (!state.serving || state.listen.empty()) {
+		return;
+	}
+	Connection conn(db);
+	conn.Query("CALL quack_stop(" + SqlQuote(state.listen) + ")");
+	state.serving = false;
+}
+
+// ---------------------------------------------------------------------------
+// Pairing Handshake Client (mesh_up join / mesh_join)
+// ---------------------------------------------------------------------------
+
+struct PairingResponse {
+	string status;
+	string inviter_id;
+	string inviter_pubkey;
+	string peer_link_token;
+	string initial_lsdb;
+	string message;
+};
+
+PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceState &state,
+                                    const quack_mesh::InviteToken &inv_tok, quack_mesh::EnvelopeKind kind,
+                                    const Json &payload_json) {
+	quack_mesh::Envelope env;
+	env.v = quack_mesh::kEnvelopeVersion;
+	env.qid = GenerateQid();
+	env.kind = kind;
+	env.origin = state.node_id;
+	env.route = {state.node_id, inv_tok.inviter_id};
+	env.hop = 1;
+	env.deadline_ms = NowEpochMs() + 15000;
+	env.sql = payload_json.dump();
+
+	string err;
+	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+		throw InternalException("mesh_join: failed to sign pairing envelope: %s", err);
+	}
+	const string wire = quack_mesh::EncodeEnvelopeWire(env);
+	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+	const string query = StringUtil::Format(
+	    "FROM quack_query(%s, %s, disable_ssl=%s, token=%s)", SqlQuote(inv_tok.inviter_uri), SqlQuote(inner),
+	    state.disable_ssl ? "true" : "false", SqlQuote(inv_tok.secret_nonce));
+
+	Connection conn(db);
+	auto res = conn.Query(query);
+	if (res->HasError()) {
+		throw InvalidInputException("mesh_join: pairing request to %s failed: %s", inv_tok.inviter_uri, res->GetError());
+	}
+	auto chunk = res->Fetch();
+	if (!chunk || chunk->size() == 0 || chunk->ColumnCount() < 6) {
+		throw InvalidInputException("mesh_join: empty or invalid pairing response from %s", inv_tok.inviter_uri);
+	}
+	PairingResponse resp;
+	resp.status = chunk->GetValue(0, 0).ToString();
+	resp.inviter_id = chunk->GetValue(1, 0).ToString();
+	resp.inviter_pubkey = chunk->GetValue(2, 0).ToString();
+	resp.peer_link_token = chunk->GetValue(3, 0).ToString();
+	resp.initial_lsdb = chunk->GetValue(4, 0).ToString();
+	resp.message = chunk->GetValue(5, 0).ToString();
+	return resp;
+}
+
+void PerformJoin(ClientContext &context, MeshInstanceState &state, const string &token_str, int64_t timeout_ms) {
+	quack_mesh::InviteToken inv_tok;
+	string err;
+	if (!quack_mesh::ParseAndVerifyInviteToken(token_str, NowEpochMs(), inv_tok, err)) {
+		throw InvalidInputException("mesh_join: invalid invite token: %s", err);
+	}
+	if (inv_tok.inviter_id == state.node_id) {
+		throw InvalidInputException("mesh_join: cannot join self (%s)", state.node_id);
+	}
+
+	EnsureQuackExtensionLoaded(*context.db);
+
+	const string reverse_token = GenerateRandomBase64UrlToken(24);
+	// Pre-register temporary inbound token so inviter can connect back as soon as approved.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		MeshPeerLink pre;
+		pre.peer_id = inv_tok.inviter_id;
+		pre.uri = inv_tok.inviter_uri;
+		pre.pubkey = inv_tok.inviter_pubkey;
+		pre.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(inv_tok.inviter_id);
+		pre.state = "UP";
+		pre.inbound_token = reverse_token;
+		state.links[pre.peer_id] = pre;
+	}
+
+	Json hello_payload = Json::object();
+	hello_payload["node_id"] = state.node_id;
+	hello_payload["pubkey"] = state.identity_pubkey_b64;
+	hello_payload["advertise_uri"] = state.advertise;
+	hello_payload["token_id"] = inv_tok.token_id;
+	hello_payload["secret_nonce"] = inv_tok.secret_nonce;
+	hello_payload["reverse_link_token"] = reverse_token;
+
+	PairingResponse resp;
+	try {
+		resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_HELLO, hello_payload);
+	} catch (...) {
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.links.erase(inv_tok.inviter_id);
+		throw;
+	}
+
+	const int64_t deadline_ms = NowEpochMs() + timeout_ms;
+	int64_t backoff_ms = 100;
+	while (resp.status == "PENDING") {
+		if (NowEpochMs() >= deadline_ms) {
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.links.erase(inv_tok.inviter_id);
+			throw InvalidInputException("mesh_join: timed out waiting for approval from '%s'", inv_tok.inviter_id);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(backoff_ms));
+		backoff_ms = std::min<int64_t>(backoff_ms * 2, 500);
+
+		Json status_payload = Json::object();
+		status_payload["node_id"] = state.node_id;
+		status_payload["token_id"] = inv_tok.token_id;
+		status_payload["secret_nonce"] = inv_tok.secret_nonce;
+		resp = SendPairingEnvelope(*context.db, state, inv_tok, quack_mesh::EnvelopeKind::PAIR_STATUS, status_payload);
+	}
+
+	if (resp.status != "APPROVED") {
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.links.erase(inv_tok.inviter_id);
+		throw InvalidInputException("mesh_join: pairing rejected by '%s': %s", inv_tok.inviter_id, resp.message);
+	}
+
+	MeshPeerLink finalized;
+	finalized.peer_id = inv_tok.inviter_id;
+	finalized.uri = inv_tok.inviter_uri;
+	finalized.pubkey = inv_tok.inviter_pubkey;
+	finalized.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(inv_tok.inviter_id);
+	finalized.state = "UP";
+	finalized.inbound_token = reverse_token;
+	finalized.outbound_token = resp.peer_link_token;
+	finalized.last_ok_ms = NowEpochMs();
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.links[finalized.peer_id] = finalized;
+	}
+	PersistPeerSecrets(context, state, finalized);
+	PersistLinkRow(*context.db, state, finalized);
+	MergeLsdbSyncJson(*context.db, state, resp.initial_lsdb);
+	PublishSelfLsa(*context.db, state);
+}
+
+// ---------------------------------------------------------------------------
+// Generic Bind-Once / Execute-In-InitGlobal TableFunction Helpers
+// ---------------------------------------------------------------------------
+
+struct CallArgsBindData : public TableFunctionData {
+	vector<Value> inputs;
+	named_argument_map_t named_parameters;
+
+	static unique_ptr<CallArgsBindData> Capture(const TableFunctionBindInput &input) {
+		auto bd = make_uniq<CallArgsBindData>();
+		bd->inputs = input.inputs;
+		bd->named_parameters = input.named_parameters;
+		return bd;
+	}
+};
+
+struct VectorRowsGlobalState : public GlobalTableFunctionState {
+	vector<vector<Value>> rows;
+	idx_t offset = 0;
+};
+
+void ScanVectorRows(ClientContext &, TableFunctionInput &data, DataChunk &output) {
+	auto &state = data.global_state->Cast<VectorRowsGlobalState>();
+	idx_t count = 0;
+	while (state.offset < state.rows.size() && count < STANDARD_VECTOR_SIZE) {
+		const auto &row = state.rows[state.offset++];
+		for (idx_t c = 0; c < row.size(); ++c) {
+			output.data[c].SetValue(count, row[c]);
+		}
+		++count;
+	}
+	output.SetCardinalityUnsafe(count);
+}
+
+string GetStringParam(const CallArgsBindData &input, const char *name, const string &fallback = "") {
+	auto it = input.named_parameters.find(Identifier(name));
+	if (it == input.named_parameters.end() || it->second.IsNull()) {
+		return fallback;
+	}
+	return it->second.ToString();
+}
+
+bool GetBoolParam(const CallArgsBindData &input, const char *name, bool fallback) {
+	auto it = input.named_parameters.find(Identifier(name));
+	if (it == input.named_parameters.end() || it->second.IsNull()) {
+		return fallback;
+	}
+	return it->second.GetValue<bool>();
+}
+
+int64_t IntervalToMs(interval_t iv) {
+	return static_cast<int64_t>(iv.months) * 30LL * 86400LL * 1000LL + static_cast<int64_t>(iv.days) * 86400LL * 1000LL +
+	       (iv.micros / 1000LL);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_up
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshUpBind(ClientContext &, TableFunctionBindInput &input,
+                                    vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "status", "pubkey", "fingerprint", "listen", "advertise"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	const string req_catalog = GetStringParam(input, "state_catalog");
+	const string req_node_id = GetStringParam(input, "node_id");
+	const string req_listen = GetStringParam(input, "listen");
+	const string req_advertise = GetStringParam(input, "advertise");
+	const string req_join = GetStringParam(input, "join");
+	const string req_auth_mode = GetStringParam(input, "auth_mode", "mesh_key");
+	const string ssl_cert = GetStringParam(input, "ssl_cert_file");
+	const string ssl_key = GetStringParam(input, "ssl_key_file");
+	const bool default_disable_ssl = ssl_cert.empty() && ssl_key.empty();
+	const bool req_disable_ssl = GetBoolParam(input, "disable_ssl", default_disable_ssl);
+
+	ResolveStateCatalog(context, state, req_catalog);
+	state.disable_ssl = req_disable_ssl;
+
+	const bool loaded = LoadStateFromSql(context, state);
+
+	if (req_node_id.empty()) {
+		// Zero-arg restart recovery: CALL mesh_up()
+		if (!loaded) {
+			throw InvalidInputException(
+			    "mesh_up: no existing _quack_mesh.config in catalog '%s'; pass node_id and advertise to bootstrap",
+			    state.state_catalog);
+		}
+		if (!req_listen.empty()) {
+			state.listen = req_listen;
+		}
+		if (!req_advertise.empty()) {
+			state.advertise = req_advertise;
+		}
+	} else {
+		if (loaded && state.node_id == req_node_id) {
+			if (!req_listen.empty()) {
+				state.listen = req_listen;
+			}
+			if (!req_advertise.empty()) {
+				state.advertise = req_advertise;
+			}
+			PersistConfigRow(*context.db, state, NowEpochMs());
+		} else {
+			if (loaded && state.node_id != req_node_id) {
+				throw InvalidInputException("mesh_up: catalog '%s' is already initialized as node '%s'",
+				                            state.state_catalog, state.node_id);
+			}
+			EnsureMeshSchema(*context.db, state);
+			string err;
+			if (!quack_mesh::GenerateEd25519KeyPair(state.identity_keys, err)) {
+				throw InternalException("mesh_up: Ed25519 keygen failed: %s", err);
+			}
+			state.node_id = req_node_id;
+			state.listen = req_listen;
+			state.advertise = req_advertise.empty() ? req_listen : req_advertise;
+			state.epoch = 1;
+			state.lsa_seq = 0;
+			state.auth_mode = req_auth_mode;
+			state.identity_pubkey_b64 = quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(),
+			                                                        state.identity_keys.public_key.size());
+			state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+
+			PersistIdentitySecret(context, state);
+			PersistConfigRow(*context.db, state, NowEpochMs());
+			state.initialized = true;
+		}
+	}
+
+	EnsureMeshSchema(*context.db, state);
+	PublishSelfLsa(*context.db, state);
+
+	if (!state.listen.empty()) {
+		StartQuackListener(context, state, ssl_cert, ssl_key);
+		// Ensure TYPE quack outbound secrets exist once quack is loaded.
+		vector<MeshPeerLink> snapshot;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			for (const auto &kv : state.links) {
+				snapshot.push_back(kv.second);
+			}
+		}
+		for (const auto &link : snapshot) {
+			PersistPeerSecrets(context, state, link);
+		}
+	}
+
+	if (!req_join.empty()) {
+		PerformJoin(context, state, req_join, 30000);
+	}
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(state.node_id), Value("UP"), Value(state.identity_pubkey_b64),
+	                    Value(state.identity_fingerprint), Value(state.listen), Value(state.advertise)});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_down
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshDownBind(ClientContext &, TableFunctionBindInput &input,
+                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	StopQuackListener(*context.db, state);
+	state.initialized = false;
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(state.node_id), Value("DOWN")});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_invite
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshInviteBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::TIMESTAMP, LogicalType::VARCHAR};
+	names = {"token", "expires_at", "token_id"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshInviteInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_invite: node is not initialized; run CALL mesh_up(...) first");
+	}
+
+	int64_t ttl_ms = 15LL * 60LL * 1000LL;
+	auto ttl_it = input.named_parameters.find(Identifier("ttl"));
+	if (ttl_it != input.named_parameters.end() && !ttl_it->second.IsNull()) {
+		ttl_ms = IntervalToMs(ttl_it->second.GetValue<interval_t>());
+		if (ttl_ms <= 0) {
+			throw InvalidInputException("mesh_invite: ttl must be positive");
+		}
+	}
+
+	const bool reusable = GetBoolParam(input, "reusable", false);
+	const bool ephemeral = GetBoolParam(input, "ephemeral", false);
+	const bool auto_approve = GetBoolParam(input, "auto_approve", false);
+
+	int32_t max_uses = reusable ? -1 : 1;
+	auto max_it = input.named_parameters.find(Identifier("max_uses"));
+	if (max_it != input.named_parameters.end() && !max_it->second.IsNull()) {
+		max_uses = max_it->second.GetValue<int32_t>();
+	}
+
+	vector<string> tags;
+	auto tags_it = input.named_parameters.find(Identifier("tags"));
+	if (tags_it != input.named_parameters.end() && !tags_it->second.IsNull()) {
+		for (const auto &el : ListValue::GetChildren(tags_it->second)) {
+			tags.push_back(el.ToString());
+		}
+	}
+
+	const int64_t expires_ms = NowEpochMs() + ttl_ms;
+	quack_mesh::InviteToken tok;
+	tok.v = quack_mesh::kInviteTokenVersion;
+	tok.inviter_id = state.node_id;
+	tok.inviter_uri = state.advertise;
+	tok.expires_ms = expires_ms;
+	tok.reusable = reusable;
+	tok.ephemeral = ephemeral;
+	tok.auto_approve = auto_approve;
+	tok.tags = tags;
+
+	string encoded;
+	string err;
+	if (!quack_mesh::MintInviteToken(tok, state.identity_keys, encoded, err)) {
+		throw InternalException("mesh_invite: failed to mint invite token: %s", err);
+	}
+
+	MeshInviteRecord rec;
+	rec.token_id = tok.token_id;
+	rec.secret_nonce = tok.secret_nonce;
+	rec.expires_ms = expires_ms;
+	rec.reusable = reusable;
+	rec.remaining_uses = max_uses;
+	rec.ephemeral = ephemeral;
+	rec.auto_approve = auto_approve;
+	rec.tags = tags;
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.invites[rec.token_id] = rec;
+	}
+	PersistInviteSecret(context, state, rec);
+	PersistInviteRow(*context.db, state, rec);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(encoded), Value::TIMESTAMP(Timestamp::FromEpochMs(expires_ms)), Value(rec.token_id)});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_join
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshJoinBind(ClientContext &, TableFunctionBindInput &input,
+                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshJoinInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_join: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_join: token argument is required");
+	}
+	int64_t timeout_ms = 30000;
+	auto to_it = input.named_parameters.find(Identifier("timeout_ms"));
+	if (to_it != input.named_parameters.end() && !to_it->second.IsNull()) {
+		timeout_ms = to_it->second.GetValue<int64_t>();
+	}
+
+	PerformJoin(context, state, input.inputs[0].ToString(), timeout_ms);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(state.node_id), Value("APPROVED")});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_pending / mesh_approve / mesh_reject
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshPendingBind(ClientContext &, TableFunctionBindInput &input,
+                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::TIMESTAMP,
+	                LogicalType::VARCHAR};
+	names = {"node_id", "pubkey", "advertise_uri", "requested_at", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshPendingInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	std::lock_guard<std::mutex> guard(state.mu);
+	for (const auto &kv : state.pending_peers) {
+		if (kv.second.status == "PENDING") {
+			gs->rows.push_back({Value(kv.second.node_id), Value(kv.second.pubkey), Value(kv.second.advertise_uri),
+			                    Value::TIMESTAMP(Timestamp::FromEpochMs(kv.second.requested_at_ms)),
+			                    Value(kv.second.status)});
+		}
+	}
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshApproveBind(ClientContext &, TableFunctionBindInput &input,
+                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_approve: node is not initialized");
+	}
+	const string target_id = input.inputs[0].ToString();
+
+	MeshPendingPeer approved;
+	MeshPeerLink link;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto it = state.pending_peers.find(target_id);
+		if (it == state.pending_peers.end()) {
+			throw InvalidInputException("mesh_approve: no pending peer '%s'", target_id);
+		}
+		if (it->second.status != "PENDING") {
+			throw InvalidInputException("mesh_approve: peer '%s' has status '%s'", target_id, it->second.status);
+		}
+		if (it->second.peer_link_token.empty()) {
+			it->second.peer_link_token = GenerateRandomBase64UrlToken(24);
+		}
+		it->second.status = "APPROVED";
+		approved = it->second;
+
+		link.peer_id = approved.node_id;
+		link.uri = approved.advertise_uri;
+		link.pubkey = approved.pubkey;
+		link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(approved.node_id);
+		link.state = "UP";
+		link.inbound_token = approved.peer_link_token;
+		link.outbound_token = approved.reverse_link_token;
+		link.last_ok_ms = NowEpochMs();
+		state.links[link.peer_id] = link;
+	}
+
+	PersistPendingSecret(context, state, approved);
+	PersistPendingRow(*context.db, state, approved);
+	PersistPeerSecrets(context, state, link);
+	PersistLinkRow(*context.db, state, link);
+	PublishSelfLsa(*context.db, state);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(target_id), Value("APPROVED")});
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshRejectBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshRejectInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_reject: node is not initialized");
+	}
+	const string target_id = input.inputs[0].ToString();
+
+	MeshPendingPeer rejected;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto it = state.pending_peers.find(target_id);
+		if (it == state.pending_peers.end()) {
+			throw InvalidInputException("mesh_reject: no pending peer '%s'", target_id);
+		}
+		it->second.status = "REJECTED";
+		rejected = it->second;
+	}
+	PersistPendingRow(*context.db, state, rejected);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(target_id), Value("REJECTED")});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_link_add / mesh_link_drop / mesh_revoke
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshLinkAddBind(ClientContext &, TableFunctionBindInput &input,
+                                         vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"peer_id", "state"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_link_add: node is not initialized");
+	}
+
+	MeshPeerLink link;
+	link.peer_id = input.inputs[0].ToString();
+	link.uri = input.inputs[1].ToString();
+	link.pubkey = input.inputs[2].ToString();
+	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(link.peer_id);
+	link.state = "UP";
+	const string tok = GetStringParam(input, "token", GenerateRandomBase64UrlToken(24));
+	link.inbound_token = GetStringParam(input, "inbound_token", tok);
+	link.outbound_token = GetStringParam(input, "outbound_token", tok);
+	link.last_ok_ms = NowEpochMs();
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(link.peer_id) != state.revocations.end() ||
+		    state.revoked_pubkeys.find(link.pubkey) != state.revoked_pubkeys.end()) {
+			throw InvalidInputException("MESH_REVOKED: peer '%s' is revoked", link.peer_id);
+		}
+		state.links[link.peer_id] = link;
+	}
+	PersistPeerSecrets(context, state, link);
+	PersistLinkRow(*context.db, state, link);
+	PublishSelfLsa(*context.db, state);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(link.peer_id), Value(link.state)});
+	return std::move(gs);
+}
+
+void EvictAuthSessionsLocked(MeshInstanceState &state, const string &id) {
+	for (auto it = state.auth_sessions.begin(); it != state.auth_sessions.end();) {
+		if (it->second.id == id) {
+			it = state.auth_sessions.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+unique_ptr<FunctionData> MeshLinkDropBind(ClientContext &, TableFunctionBindInput &input,
+                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"peer_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_link_drop: node is not initialized");
+	}
+	const string peer_id = input.inputs[0].ToString();
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.links.erase(peer_id);
+		EvictAuthSessionsLocked(state, peer_id);
+	}
+	DeletePeerSecrets(context, state, peer_id);
+	DeleteLinkRow(*context.db, state, peer_id);
+	PublishSelfLsa(*context.db, state);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(peer_id), Value("DROPPED")});
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshRevokeBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"revoked_node_id", "status"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_revoke: node is not initialized");
+	}
+	const string target_id = input.inputs[0].ToString();
+	const string reason = GetStringParam(input, "reason", "revoked");
+	const int64_t now_ms = NowEpochMs();
+
+	string revoked_pubkey;
+	LookupNodePubkey(state, target_id, revoked_pubkey);
+
+	Json rev_payload = Json::object();
+	rev_payload["revoked_node_id"] = target_id;
+	rev_payload["revoked_pubkey"] = revoked_pubkey;
+	rev_payload["revoked_at_ms"] = now_ms;
+	rev_payload["reason"] = reason;
+	rev_payload["issuer_id"] = state.node_id;
+
+	string issuer_sig;
+	string err;
+	if (!quack_mesh::SignEd25519(state.identity_keys.private_key, rev_payload.dump(), issuer_sig, err)) {
+		throw InternalException("mesh_revoke: failed to sign revocation: %s", err);
+	}
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.revocations[target_id] = revoked_pubkey;
+		if (!revoked_pubkey.empty()) {
+			state.revoked_pubkeys.insert(revoked_pubkey);
+		}
+		state.links.erase(target_id);
+		state.lsdb.erase(target_id);
+		state.pending_peers.erase(target_id);
+		EvictAuthSessionsLocked(state, target_id);
+	}
+	DeletePeerSecrets(context, state, target_id);
+	DeleteLinkRow(*context.db, state, target_id);
+	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, issuer_sig);
+	PublishSelfLsa(*context.db, state);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(target_id), Value("REVOKED")});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_status / mesh_doctor
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshStatusBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,  LogicalType::BIGINT,
+	                LogicalType::BIGINT,  LogicalType::VARCHAR};
+	names = {"node_id", "state", "pubkey",     "fingerprint",   "listen",
+	         "advertise", "epoch", "link_count", "pending_count", "auth_mode"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshStatusInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	std::lock_guard<std::mutex> guard(state.mu);
+	int64_t pending_cnt = 0;
+	for (const auto &kv : state.pending_peers) {
+		if (kv.second.status == "PENDING") {
+			++pending_cnt;
+		}
+	}
+	gs->rows.push_back({Value(state.node_id), Value(state.initialized ? "UP" : "DOWN"), Value(state.identity_pubkey_b64),
+	                    Value(state.identity_fingerprint), Value(state.listen), Value(state.advertise),
+	                    Value::BIGINT(state.epoch), Value::BIGINT(static_cast<int64_t>(state.links.size())),
+	                    Value::BIGINT(pending_cnt), Value(state.auth_mode)});
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshDoctorBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"check_name", "status", "detail"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshDoctorInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+
+	gs->rows.push_back(
+	    {Value("node_initialized"), Value(state.initialized ? "OK" : "FAIL"),
+	     Value(state.initialized ? ("node_id=" + state.node_id + ", state_catalog=" + state.state_catalog)
+	                             : "not initialized")});
+
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	const bool has_id_secret = sm.GetSecretByName(txn, "quack_mesh_identity") != nullptr;
+	gs->rows.push_back({Value("identity_secret"), Value(has_id_secret ? "OK" : "FAIL"),
+	                    Value(has_id_secret ? ("fingerprint=" + state.identity_fingerprint)
+	                                        : "quack_mesh_identity secret missing")});
+
+	const auto secret_types = sm.AllSecretTypes();
+	const bool quack_loaded =
+	    std::any_of(secret_types.begin(), secret_types.end(), [](const SecretType &t) { return t.name == "quack"; });
+	gs->rows.push_back({Value("quack_extension"), Value(quack_loaded ? "OK" : "WARN"),
+	                    Value(quack_loaded ? "quack loaded" : "quack not loaded (offline/client-only)")});
+
+	gs->rows.push_back({Value("quack_listener"), Value(state.serving ? "OK" : (state.listen.empty() ? "SKIP" : "WARN")),
+	                    Value(state.serving ? ("serving on " + state.listen) : "listener inactive")});
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		gs->rows.push_back({Value("peer_links"), Value("OK"),
+		                    Value(StringUtil::Format("%zu configured links, %zu revocations", state.links.size(),
+		                                             state.revocations.size()))});
+	}
+
+	gs->rows.push_back({Value("auth_mode"), Value("OK"), Value("mode=" + state.auth_mode)});
+	return std::move(gs);
+}
+
+} // namespace
+
+void RegisterMeshSecrets(ExtensionLoader &loader) {
+	{
+		SecretType type;
+		type.name = "quack_mesh_identity";
+		type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+		type.default_provider = "config";
+		loader.RegisterSecretType(type);
+
+		CreateSecretFunction fn = {"quack_mesh_identity", "config", CreateMeshIdentitySecret, {}};
+		fn.named_parameters[Identifier("node_id")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("public_key")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("private_key")] = LogicalType::VARCHAR;
+		loader.RegisterFunction(fn);
+	}
+	{
+		SecretType type;
+		type.name = "quack_mesh_peer";
+		type.deserializer = KeyValueSecret::Deserialize<KeyValueSecret>;
+		type.default_provider = "config";
+		loader.RegisterSecretType(type);
+
+		CreateSecretFunction fn = {"quack_mesh_peer", "config", CreateMeshPeerSecret, {}};
+		fn.named_parameters[Identifier("kind")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("peer_id")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("node_id")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("token_id")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("inbound_token")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("outbound_token")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("secret_nonce")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("reverse_link_token")] = LogicalType::VARCHAR;
+		fn.named_parameters[Identifier("peer_link_token")] = LogicalType::VARCHAR;
+		loader.RegisterFunction(fn);
+	}
+}
+
+void RegisterMeshControlFunctions(ExtensionLoader &loader) {
+	// Quack authentication & authorization callbacks
+	{
+		ScalarFunction fn("quack_mesh_check_token",
+		                  {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+		                  CheckTokenScalarFun);
+		fn.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(fn);
+	}
+	{
+		ScalarFunction fn("quack_mesh_check_authorization", {LogicalType::VARCHAR, LogicalType::VARCHAR},
+		                  LogicalType::BOOLEAN, CheckAuthorizationScalarFun);
+		fn.SetStability(FunctionStability::VOLATILE);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_up(...)
+	{
+		FunctionSignature sig;
+		sig.AddKeywordOnly(Identifier("node_id"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("listen"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("advertise"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("join"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("state_catalog"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("auth_mode"), LogicalType::VARCHAR, Value("mesh_key"));
+		sig.AddKeywordOnly(Identifier("disable_ssl"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+		sig.AddKeywordOnly(Identifier("ssl_cert_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("ssl_key_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_down()
+	{
+		TableFunction fn("mesh_down", {}, ScanVectorRows, MeshDownBind, MeshDownInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_invite(...)
+	{
+		FunctionSignature sig;
+		sig.AddKeywordOnly(Identifier("ttl"), LogicalType::INTERVAL, Value(LogicalType::INTERVAL));
+		sig.AddKeywordOnly(Identifier("reusable"), LogicalType::BOOLEAN, Value(false));
+		sig.AddKeywordOnly(Identifier("ephemeral"), LogicalType::BOOLEAN, Value(false));
+		sig.AddKeywordOnly(Identifier("auto_approve"), LogicalType::BOOLEAN, Value(false));
+		sig.AddKeywordOnly(Identifier("tags"), LogicalType::LIST(LogicalType::VARCHAR),
+		                   Value(LogicalType::LIST(LogicalType::VARCHAR)));
+		sig.AddKeywordOnly(Identifier("max_uses"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
+		TableFunction fn("mesh_invite", std::move(sig), ScanVectorRows, MeshInviteBind, MeshInviteInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_join(token)
+	{
+		FunctionSignature sig;
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddKeywordOnly(Identifier("timeout_ms"), LogicalType::BIGINT, Value::BIGINT(30000));
+		TableFunction fn("mesh_join", std::move(sig), ScanVectorRows, MeshJoinBind, MeshJoinInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_pending()
+	{
+		TableFunction fn("mesh_pending", {}, ScanVectorRows, MeshPendingBind, MeshPendingInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_approve(node_id)
+	{
+		TableFunction fn("mesh_approve", {LogicalType::VARCHAR}, ScanVectorRows, MeshApproveBind, MeshApproveInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_reject(node_id)
+	{
+		TableFunction fn("mesh_reject", {LogicalType::VARCHAR}, ScanVectorRows, MeshRejectBind, MeshRejectInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_link_add(peer_id, uri, pubkey, ...)
+	{
+		FunctionSignature sig;
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddKeywordOnly(Identifier("token"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("inbound_token"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("outbound_token"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		TableFunction fn("mesh_link_add", std::move(sig), ScanVectorRows, MeshLinkAddBind, MeshLinkAddInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_link_drop(peer_id)
+	{
+		TableFunction fn("mesh_link_drop", {LogicalType::VARCHAR}, ScanVectorRows, MeshLinkDropBind, MeshLinkDropInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_revoke(node_id, reason := ...)
+	{
+		FunctionSignature sig;
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddKeywordOnly(Identifier("reason"), LogicalType::VARCHAR, Value("revoked"));
+		TableFunction fn("mesh_revoke", std::move(sig), ScanVectorRows, MeshRevokeBind, MeshRevokeInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_status()
+	{
+		TableFunction fn("mesh_status", {}, ScanVectorRows, MeshStatusBind, MeshStatusInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_doctor()
+	{
+		TableFunction fn("mesh_doctor", {}, ScanVectorRows, MeshDoctorBind, MeshDoctorInit);
+		loader.RegisterFunction(fn);
+	}
+}
+
+} // namespace duckdb

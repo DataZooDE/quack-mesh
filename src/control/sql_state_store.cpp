@@ -1,0 +1,878 @@
+#include "quack_mesh/mesh_state.hpp"
+
+#include "duckdb/catalog/catalog_transaction.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/storage/storage_manager.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cctype>
+#include <ctime>
+#include <iomanip>
+#include <queue>
+#include <sstream>
+
+namespace duckdb {
+
+namespace {
+
+using Json = nlohmann::json;
+
+string QuoteSqlIdentifier(const string &ident) {
+	return "\"" + StringUtil::Replace(ident, "\"", "\"\"") + "\"";
+}
+
+string QualifiedMeshTable(const MeshInstanceState &state, const string &table) {
+	if (state.state_catalog.empty()) {
+		return "_quack_mesh." + table;
+	}
+	return QuoteSqlIdentifier(state.state_catalog) + "._quack_mesh." + table;
+}
+
+void ExecWriteSql(DatabaseInstance &db, MeshInstanceState &state, const string &sql) {
+	std::lock_guard<std::mutex> guard(state.db_write_mu);
+	Connection conn(db);
+	auto res = conn.Query(sql);
+	if (res->HasError()) {
+		throw InvalidInputException("quack_mesh SQL state error: %s (SQL: %s)", res->GetError(), sql);
+	}
+}
+
+unique_ptr<QueryResult> ExecReadSql(DatabaseInstance &db, const string &sql) {
+	Connection conn(db);
+	auto res = conn.Query(sql);
+	if (res->HasError()) {
+		throw InvalidInputException("quack_mesh SQL read error: %s (SQL: %s)", res->GetError(), sql);
+	}
+	return res;
+}
+
+SecretPersistType PersistTypeForState(const MeshInstanceState &state) {
+	return state.state_in_memory ? SecretPersistType::TEMPORARY : SecretPersistType::PERSISTENT;
+}
+
+string SecretStorageForState(const MeshInstanceState &state) {
+	return state.state_in_memory ? "memory" : "local_file";
+}
+
+string GetKvField(const KeyValueSecret &kv, const char *key) {
+	auto it = kv.secret_map.find(key);
+	if (it == kv.secret_map.end() || it->second.IsNull()) {
+		return {};
+	}
+	return it->second.ToString();
+}
+
+void RegisterPeerKvSecret(ClientContext &context, const MeshInstanceState &state, const string &name,
+                          const unordered_map<string, string> &fields, const vector<string> &redact_keys) {
+	vector<string> scope;
+	auto secret = make_uniq<KeyValueSecret>(scope, Identifier("quack_mesh_peer"), Identifier("config"), Identifier(name));
+	for (const auto &kv : fields) {
+		secret->secret_map[Identifier(kv.first)] = Value(kv.second);
+	}
+	for (const auto &rk : redact_keys) {
+		secret->redact_keys.insert(Identifier(rk));
+	}
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT, PersistTypeForState(state),
+	                  SecretStorageForState(state));
+}
+
+void DropSecretIfExists(ClientContext &context, const string &name) {
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	if (sm.GetSecretByName(txn, name)) {
+		sm.DropSecretByName(txn, Identifier(name), OnEntryNotFound::RETURN_NULL);
+	}
+}
+
+} // namespace
+
+MeshInstanceState &GetMeshState(DatabaseInstance &db) {
+	return *db.GetObjectCache().GetOrCreate<MeshInstanceState>(MeshInstanceState::ObjectType());
+}
+
+MeshInstanceState &GetMeshState(ClientContext &context) {
+	return GetMeshState(*context.db);
+}
+
+int64_t NowEpochMs() {
+	return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+	    .count();
+}
+
+string FormatEpochMsUtc(int64_t ms) {
+	const std::time_t secs = static_cast<std::time_t>(ms / 1000);
+	int64_t rem_ms = ms % 1000;
+	if (rem_ms < 0) {
+		rem_ms += 1000;
+	}
+	std::tm tm_utc {};
+#ifdef _WIN32
+	gmtime_s(&tm_utc, &secs);
+#else
+	gmtime_r(&secs, &tm_utc);
+#endif
+	std::ostringstream oss;
+	oss << std::put_time(&tm_utc, "%Y-%m-%d %H:%M:%S") << '.' << std::setw(3) << std::setfill('0') << rem_ms;
+	return oss.str();
+}
+
+string SqlQuote(const string &val) {
+	string out = "'";
+	out.reserve(val.size() + 2);
+	for (char c : val) {
+		if (c == '\'') {
+			out += "''";
+		} else {
+			out.push_back(c);
+		}
+	}
+	out.push_back('\'');
+	return out;
+}
+
+string SanitizeIdentifierSuffix(const string &raw) {
+	string out;
+	out.reserve(raw.size());
+	for (unsigned char c : raw) {
+		if (std::isalnum(c) || c == '_') {
+			out.push_back(static_cast<char>(std::tolower(c)));
+		} else {
+			out.push_back('_');
+		}
+	}
+	if (out.empty()) {
+		out = "node";
+	}
+	return out;
+}
+
+string GenerateRandomBase64UrlToken(size_t num_bytes) {
+	vector<uint8_t> buf(num_bytes);
+	string err;
+	if (!quack_mesh::RandomBytes(buf.data(), buf.size(), err)) {
+		throw InternalException("quack_mesh random token generation failed: %s", err);
+	}
+	return quack_mesh::Base64UrlEncode(buf);
+}
+
+string GenerateQid() {
+	return "q-" + GenerateRandomBase64UrlToken(16);
+}
+
+void ResolveStateCatalog(ClientContext &context, MeshInstanceState &state, const string &requested_catalog) {
+	auto &db_mgr = DatabaseManager::Get(context);
+	string target = requested_catalog;
+	if (target.empty()) {
+		target = db_mgr.GetDefaultDatabase(context).GetIdentifierName();
+	}
+	auto attached = db_mgr.GetDatabase(context, Identifier(target));
+	if (!attached) {
+		throw InvalidInputException("quack_mesh: state_catalog '%s' is not attached", target);
+	}
+	state.state_catalog = attached->GetName().GetIdentifierName();
+	state.state_in_memory = attached->GetStorageManager().InMemory();
+}
+
+void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
+	const string cat = QuoteSqlIdentifier(state.state_catalog);
+	ExecWriteSql(db, state, "CREATE SCHEMA IF NOT EXISTS " + cat + "._quack_mesh");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "config") +
+	                 " (node_id VARCHAR PRIMARY KEY, listen VARCHAR NOT NULL, advertise VARCHAR NOT NULL, "
+	                 "epoch BIGINT NOT NULL, pubkey VARCHAR NOT NULL, prev_pubkey VARCHAR, "
+	                 "auth_mode VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
+	                 " (peer_id VARCHAR PRIMARY KEY, uri VARCHAR NOT NULL, pubkey VARCHAR NOT NULL, "
+	                 "secret_name VARCHAR NOT NULL, state VARCHAR NOT NULL, rtt_ms DOUBLE NOT NULL DEFAULT 0.0, "
+	                 "mbps DOUBLE NOT NULL DEFAULT 0.0, failures INTEGER NOT NULL DEFAULT 0, last_ok TIMESTAMP)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
+	                 " (token_id VARCHAR PRIMARY KEY, expires_at TIMESTAMP NOT NULL, reusable BOOLEAN NOT NULL, "
+	                 "remaining_uses INTEGER NOT NULL, ephemeral BOOLEAN NOT NULL, auto_approve BOOLEAN NOT NULL, "
+	                 "tags VARCHAR[] NOT NULL)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "pending_peers") +
+	                 " (node_id VARCHAR PRIMARY KEY, pubkey VARCHAR NOT NULL, advertise_uri VARCHAR NOT NULL, "
+	                 "requested_at TIMESTAMP NOT NULL, status VARCHAR NOT NULL)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "revocations") +
+	                 " (revoked_node_id VARCHAR PRIMARY KEY, revoked_pubkey VARCHAR NOT NULL, "
+	                 "revoked_at TIMESTAMP NOT NULL, reason VARCHAR NOT NULL, issuer_id VARCHAR NOT NULL, "
+	                 "issuer_sig VARCHAR NOT NULL)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "lsa") +
+	                 " (node_id VARCHAR PRIMARY KEY, epoch BIGINT NOT NULL, seq BIGINT NOT NULL, "
+	                 "links_json VARCHAR NOT NULL, catalog_digest VARCHAR NOT NULL, stats_digest VARCHAR NOT NULL, "
+	                 "pubkey VARCHAR NOT NULL, received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "write_log") +
+	                 " (qid VARCHAR NOT NULL, batch INTEGER NOT NULL, applied_at TIMESTAMP NOT NULL, "
+	                 "rows BIGINT NOT NULL, PRIMARY KEY (qid, batch))");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "trace_local") +
+	                 " (qid VARCHAR NOT NULL, role VARCHAR NOT NULL, peer_in VARCHAR, peer_out VARCHAR, "
+	                 "t0 BIGINT NOT NULL, t_first BIGINT, t_end BIGINT, rows BIGINT NOT NULL DEFAULT 0, "
+	                 "bytes BIGINT NOT NULL DEFAULT 0, snapshot VARCHAR, error VARCHAR)");
+}
+
+void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
+	vector<string> scope;
+	auto secret = make_uniq<KeyValueSecret>(scope, Identifier("quack_mesh_identity"), Identifier("config"),
+	                                        Identifier("quack_mesh_identity"));
+	secret->secret_map[Identifier("node_id")] = Value(state.node_id);
+	secret->secret_map[Identifier("public_key")] = Value(state.identity_pubkey_b64);
+	secret->secret_map[Identifier("private_key")] = Value(quack_mesh::Base64UrlEncode(
+	    state.identity_keys.private_key.data(), state.identity_keys.private_key.size()));
+	secret->redact_keys.insert(Identifier("private_key"));
+
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT, PersistTypeForState(state),
+	                  SecretStorageForState(state));
+}
+
+bool LoadIdentitySecret(ClientContext &context, const string &expected_pubkey, quack_mesh::Ed25519KeyPair &out) {
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	auto entry = sm.GetSecretByName(txn, "quack_mesh_identity");
+	if (!entry) {
+		return false;
+	}
+	const auto *kv = dynamic_cast<const KeyValueSecret *>(entry->secret.get());
+	if (!kv || kv->GetType() != "quack_mesh_identity") {
+		return false;
+	}
+	const string priv_b64 = GetKvField(*kv, "private_key");
+	vector<uint8_t> priv_bytes;
+	if (!quack_mesh::Base64UrlDecode(priv_b64, priv_bytes) ||
+	    priv_bytes.size() != quack_mesh::kEd25519PrivateKeyBytes) {
+		quack_mesh::SecureCleanse(priv_bytes.data(), priv_bytes.size());
+		return false;
+	}
+	std::copy(priv_bytes.begin(), priv_bytes.end(), out.private_key.begin());
+	quack_mesh::SecureCleanse(priv_bytes.data(), priv_bytes.size());
+
+	string err;
+	if (!quack_mesh::DeriveEd25519PublicKey(out.private_key, out.public_key, err)) {
+		out.Scrub();
+		return false;
+	}
+	const string derived_b64 = quack_mesh::Base64UrlEncode(out.public_key.data(), out.public_key.size());
+	if (!expected_pubkey.empty() && derived_b64 != expected_pubkey) {
+		out.Scrub();
+		return false;
+	}
+	return true;
+}
+
+void PersistPeerSecrets(ClientContext &context, MeshInstanceState &state, const MeshPeerLink &link) {
+	const string suffix = SanitizeIdentifierSuffix(link.peer_id);
+	RegisterPeerKvSecret(context, state, "quack_mesh_in_" + suffix,
+	                     {{"kind", "peer_link"},
+	                      {"peer_id", link.peer_id},
+	                      {"inbound_token", link.inbound_token},
+	                      {"outbound_token", link.outbound_token}},
+	                     {"inbound_token", "outbound_token"});
+
+	auto &sm = SecretManager::Get(context);
+	const auto secret_types = sm.AllSecretTypes();
+	const bool has_quack_secret =
+	    std::any_of(secret_types.begin(), secret_types.end(), [](const SecretType &t) { return t.name == "quack"; });
+	if (!link.outbound_token.empty() && has_quack_secret) {
+		const string secret_name = link.secret_name.empty() ? ("quack_mesh_link_" + suffix) : link.secret_name;
+		const string persist_kw = state.state_in_memory ? "" : "PERSISTENT ";
+		const string sql = StringUtil::Format(
+		    "CREATE OR REPLACE %sSECRET %s (TYPE quack, TOKEN %s, SCOPE %s)", persist_kw,
+		    QuoteSqlIdentifier(secret_name), SqlQuote(link.outbound_token), SqlQuote(link.uri));
+		ExecWriteSql(*context.db, state, sql);
+	}
+}
+
+void DeletePeerSecrets(ClientContext &context, MeshInstanceState &state, const string &peer_id) {
+	const string suffix = SanitizeIdentifierSuffix(peer_id);
+	DropSecretIfExists(context, "quack_mesh_in_" + suffix);
+	DropSecretIfExists(context, "quack_mesh_link_" + suffix);
+	DropSecretIfExists(context, "quack_mesh_pending_" + suffix);
+}
+
+void PersistInviteSecret(ClientContext &context, MeshInstanceState &state, const MeshInviteRecord &inv) {
+	const string suffix = SanitizeIdentifierSuffix(inv.token_id);
+	RegisterPeerKvSecret(context, state, "quack_mesh_invite_" + suffix,
+	                     {{"kind", "invite"}, {"token_id", inv.token_id}, {"secret_nonce", inv.secret_nonce}},
+	                     {"secret_nonce"});
+}
+
+void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, const MeshPendingPeer &pending) {
+	const string suffix = SanitizeIdentifierSuffix(pending.node_id);
+	RegisterPeerKvSecret(context, state, "quack_mesh_pending_" + suffix,
+	                     {{"kind", "pending"},
+	                      {"node_id", pending.node_id},
+	                      {"reverse_link_token", pending.reverse_link_token},
+	                      {"peer_link_token", pending.peer_link_token}},
+	                     {"reverse_link_token", "peer_link_token"});
+}
+
+void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms) {
+	const string tbl = QualifiedMeshTable(state, "config");
+	ExecWriteSql(db, state, "DELETE FROM " + tbl);
+	const string sql = StringUtil::Format(
+	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at) "
+	    "VALUES (%s, %s, %s, %lld, %s, NULL, %s, TIMESTAMP %s)",
+	    tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
+	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), SqlQuote(state.auth_mode),
+	    SqlQuote(FormatEpochMsUtc(created_at_ms)));
+	ExecWriteSql(db, state, sql);
+}
+
+void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link) {
+	const string tbl = QualifiedMeshTable(state, "links");
+	const string last_ok_sql =
+	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok) "
+	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s)",
+	    tbl, SqlQuote(link.peer_id), SqlQuote(link.uri), SqlQuote(link.pubkey), SqlQuote(link.secret_name),
+	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql);
+	ExecWriteSql(db, state, sql);
+}
+
+void DeleteLinkRow(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id) {
+	const string tbl = QualifiedMeshTable(state, "links");
+	ExecWriteSql(db, state, StringUtil::Format("DELETE FROM %s WHERE peer_id = %s", tbl, SqlQuote(peer_id)));
+}
+
+void PersistInviteRow(DatabaseInstance &db, MeshInstanceState &state, const MeshInviteRecord &inv) {
+	const string tbl = QualifiedMeshTable(state, "invites");
+	string tags_sql = "[]::VARCHAR[]";
+	if (!inv.tags.empty()) {
+		tags_sql = "[";
+		for (size_t i = 0; i < inv.tags.size(); ++i) {
+			if (i > 0) {
+				tags_sql += ", ";
+			}
+			tags_sql += SqlQuote(inv.tags[i]);
+		}
+		tags_sql += "]::VARCHAR[]";
+	}
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s "
+	    "(token_id, expires_at, reusable, remaining_uses, ephemeral, auto_approve, tags) "
+	    "VALUES (%s, TIMESTAMP %s, %s, %d, %s, %s, %s)",
+	    tbl, SqlQuote(inv.token_id), SqlQuote(FormatEpochMsUtc(inv.expires_ms)), inv.reusable ? "true" : "false",
+	    inv.remaining_uses, inv.ephemeral ? "true" : "false", inv.auto_approve ? "true" : "false", tags_sql);
+	ExecWriteSql(db, state, sql);
+}
+
+void UpdateInviteRemainingUses(DatabaseInstance &db, MeshInstanceState &state, const string &token_id,
+                               int32_t remaining_uses) {
+	const string tbl = QualifiedMeshTable(state, "invites");
+	ExecWriteSql(db, state,
+	             StringUtil::Format("UPDATE %s SET remaining_uses = %d WHERE token_id = %s", tbl, remaining_uses,
+	                                SqlQuote(token_id)));
+}
+
+void PersistPendingRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPendingPeer &pending) {
+	const string tbl = QualifiedMeshTable(state, "pending_peers");
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s (node_id, pubkey, advertise_uri, requested_at, status) "
+	    "VALUES (%s, %s, %s, TIMESTAMP %s, %s)",
+	    tbl, SqlQuote(pending.node_id), SqlQuote(pending.pubkey), SqlQuote(pending.advertise_uri),
+	    SqlQuote(FormatEpochMsUtc(pending.requested_at_ms)), SqlQuote(pending.status));
+	ExecWriteSql(db, state, sql);
+}
+
+void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const string &revoked_node_id,
+                          const string &revoked_pubkey, int64_t revoked_at_ms, const string &reason,
+                          const string &issuer_id, const string &issuer_sig) {
+	const string tbl = QualifiedMeshTable(state, "revocations");
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s "
+	    "(revoked_node_id, revoked_pubkey, revoked_at, reason, issuer_id, issuer_sig) "
+	    "VALUES (%s, %s, TIMESTAMP %s, %s, %s, %s)",
+	    tbl, SqlQuote(revoked_node_id), SqlQuote(revoked_pubkey), SqlQuote(FormatEpochMsUtc(revoked_at_ms)),
+	    SqlQuote(reason), SqlQuote(issuer_id), SqlQuote(issuer_sig));
+	ExecWriteSql(db, state, sql);
+}
+
+void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa) {
+	const string tbl = QualifiedMeshTable(state, "lsa");
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s "
+	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, received_at, rx_seq) "
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, TIMESTAMP %s, %lld)",
+	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
+	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
+	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq));
+	ExecWriteSql(db, state, sql);
+}
+
+void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
+                      const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
+                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error) {
+	const string tbl = QualifiedMeshTable(state, "trace_local");
+	const string peer_in_sql = peer_in.empty() ? "NULL" : SqlQuote(peer_in);
+	const string peer_out_sql = peer_out.empty() ? "NULL" : SqlQuote(peer_out);
+	const string t_first_sql = t_first_ms > 0 ? std::to_string(t_first_ms) : "NULL";
+	const string t_end_sql = t_end_ms > 0 ? std::to_string(t_end_ms) : "NULL";
+	const string err_sql = error.empty() ? "NULL" : SqlQuote(error);
+	const string sql = StringUtil::Format(
+	    "INSERT INTO %s (qid, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, snapshot, error) "
+	    "VALUES (%s, %s, %s, %s, %lld, %s, %s, %lld, %lld, NULL, %s)",
+	    tbl, SqlQuote(qid), SqlQuote(role), peer_in_sql, peer_out_sql, static_cast<long long>(t0_ms), t_first_sql,
+	    t_end_sql, static_cast<long long>(rows), static_cast<long long>(bytes), err_sql);
+	try {
+		ExecWriteSql(db, state, sql);
+	} catch (...) {
+		// Tracing must not mask query execution results.
+	}
+}
+
+bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
+	auto &db = *context.db;
+	auto check = ExecReadSql(
+	    db, StringUtil::Format("SELECT count(*) FROM information_schema.tables "
+	                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' AND table_name = 'config'",
+	                           SqlQuote(state.state_catalog)));
+	auto check_chunk = check->Fetch();
+	if (!check_chunk || check_chunk->size() == 0 || check_chunk->GetValue(0, 0).GetValue<int64_t>() == 0) {
+		return false;
+	}
+
+	auto cfg_res = ExecReadSql(
+	    db, "SELECT node_id, listen, advertise, epoch, pubkey, auth_mode FROM " + QualifiedMeshTable(state, "config"));
+	auto cfg_chunk = cfg_res->Fetch();
+	if (!cfg_chunk || cfg_chunk->size() == 0) {
+		return false;
+	}
+
+	state.node_id = cfg_chunk->GetValue(0, 0).ToString();
+	state.listen = cfg_chunk->GetValue(1, 0).ToString();
+	state.advertise = cfg_chunk->GetValue(2, 0).ToString();
+	state.epoch = cfg_chunk->GetValue(3, 0).GetValue<int64_t>();
+	state.identity_pubkey_b64 = cfg_chunk->GetValue(4, 0).ToString();
+	state.auth_mode = cfg_chunk->GetValue(5, 0).ToString();
+
+	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, state.identity_keys)) {
+		throw InvalidInputException(
+		    "mesh_up: found _quack_mesh.config for node '%s' but matching quack_mesh_identity secret is missing",
+		    state.node_id);
+	}
+	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+
+	state.links.clear();
+	auto links_res = ExecReadSql(db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures FROM " +
+	                                     QualifiedMeshTable(state, "links"));
+	while (auto chunk = links_res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			MeshPeerLink link;
+			link.peer_id = chunk->GetValue(0, r).ToString();
+			link.uri = chunk->GetValue(1, r).ToString();
+			link.pubkey = chunk->GetValue(2, r).ToString();
+			link.secret_name = chunk->GetValue(3, r).ToString();
+			link.state = chunk->GetValue(4, r).ToString();
+			link.rtt_ms = chunk->GetValue(5, r).GetValue<double>();
+			link.mbps = chunk->GetValue(6, r).GetValue<double>();
+			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
+			state.links[link.peer_id] = std::move(link);
+		}
+	}
+
+	state.invites.clear();
+	auto inv_res = ExecReadSql(
+	    db, "SELECT token_id, epoch_ms(expires_at), reusable, remaining_uses, ephemeral, auto_approve, tags FROM " +
+	            QualifiedMeshTable(state, "invites"));
+	while (auto chunk = inv_res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			MeshInviteRecord inv;
+			inv.token_id = chunk->GetValue(0, r).ToString();
+			inv.expires_ms = chunk->GetValue(1, r).GetValue<int64_t>();
+			inv.reusable = chunk->GetValue(2, r).GetValue<bool>();
+			inv.remaining_uses = chunk->GetValue(3, r).GetValue<int32_t>();
+			inv.ephemeral = chunk->GetValue(4, r).GetValue<bool>();
+			inv.auto_approve = chunk->GetValue(5, r).GetValue<bool>();
+			auto tags_val = chunk->GetValue(6, r);
+			if (!tags_val.IsNull()) {
+				for (const auto &el : ListValue::GetChildren(tags_val)) {
+					inv.tags.push_back(el.ToString());
+				}
+			}
+			state.invites[inv.token_id] = std::move(inv);
+		}
+	}
+
+	state.pending_peers.clear();
+	auto pend_res = ExecReadSql(db, "SELECT node_id, pubkey, advertise_uri, epoch_ms(requested_at), status FROM " +
+	                                    QualifiedMeshTable(state, "pending_peers"));
+	while (auto chunk = pend_res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			MeshPendingPeer p;
+			p.node_id = chunk->GetValue(0, r).ToString();
+			p.pubkey = chunk->GetValue(1, r).ToString();
+			p.advertise_uri = chunk->GetValue(2, r).ToString();
+			p.requested_at_ms = chunk->GetValue(3, r).GetValue<int64_t>();
+			p.status = chunk->GetValue(4, r).ToString();
+			state.pending_peers[p.node_id] = std::move(p);
+		}
+	}
+
+	state.revocations.clear();
+	state.revoked_pubkeys.clear();
+	auto rev_res =
+	    ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey FROM " + QualifiedMeshTable(state, "revocations"));
+	while (auto chunk = rev_res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			const string nid = chunk->GetValue(0, r).ToString();
+			const string pk = chunk->GetValue(1, r).ToString();
+			state.revocations[nid] = pk;
+			if (!pk.empty()) {
+				state.revoked_pubkeys.insert(pk);
+			}
+		}
+	}
+
+	state.lsdb.clear();
+	int64_t max_rx = 0;
+	auto lsa_res = ExecReadSql(
+	    db,
+	    "SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, epoch_ms(received_at), rx_seq "
+	    "FROM " +
+	        QualifiedMeshTable(state, "lsa"));
+	while (auto chunk = lsa_res->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			MeshLsaRecord rec;
+			rec.node_id = chunk->GetValue(0, r).ToString();
+			rec.epoch = chunk->GetValue(1, r).GetValue<int64_t>();
+			rec.seq = chunk->GetValue(2, r).GetValue<int64_t>();
+			rec.links_json = chunk->GetValue(3, r).ToString();
+			rec.catalog_digest = chunk->GetValue(4, r).ToString();
+			rec.stats_digest = chunk->GetValue(5, r).ToString();
+			rec.pubkey = chunk->GetValue(6, r).ToString();
+			rec.received_at_ms = chunk->GetValue(7, r).GetValue<int64_t>();
+			rec.rx_seq = chunk->GetValue(8, r).GetValue<int64_t>();
+			max_rx = std::max(max_rx, rec.rx_seq);
+			if (rec.node_id == state.node_id) {
+				state.lsa_seq = std::max(state.lsa_seq, rec.seq);
+			}
+			state.lsdb[rec.node_id] = std::move(rec);
+		}
+	}
+	state.next_rx_seq = max_rx + 1;
+
+	// Restore peer inbound/outbound tokens and invite nonces from SecretManager
+	auto &sm = SecretManager::Get(context);
+	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
+	for (const auto &entry : sm.AllSecrets(txn)) {
+		const auto *kv = dynamic_cast<const KeyValueSecret *>(entry.secret.get());
+		if (!kv) {
+			continue;
+		}
+		if (kv->GetType() == "quack_mesh_peer") {
+			const string kind = GetKvField(*kv, "kind");
+			if (kind == "peer_link") {
+				const string pid = GetKvField(*kv, "peer_id");
+				auto it = state.links.find(pid);
+				if (it != state.links.end()) {
+					it->second.inbound_token = GetKvField(*kv, "inbound_token");
+					it->second.outbound_token = GetKvField(*kv, "outbound_token");
+				}
+			} else if (kind == "invite") {
+				const string tid = GetKvField(*kv, "token_id");
+				auto it = state.invites.find(tid);
+				if (it != state.invites.end()) {
+					it->second.secret_nonce = GetKvField(*kv, "secret_nonce");
+				}
+			} else if (kind == "pending") {
+				const string nid = GetKvField(*kv, "node_id");
+				auto it = state.pending_peers.find(nid);
+				if (it != state.pending_peers.end()) {
+					it->second.reverse_link_token = GetKvField(*kv, "reverse_link_token");
+					it->second.peer_link_token = GetKvField(*kv, "peer_link_token");
+				}
+			}
+		} else if (kv->GetType() == "quack") {
+			const string tok = GetKvField(*kv, "token");
+			for (auto &pair : state.links) {
+				if (pair.second.secret_name == kv->GetName().GetIdentifierName() && pair.second.outbound_token.empty()) {
+					pair.second.outbound_token = tok;
+				}
+			}
+		}
+	}
+
+	state.initialized = true;
+	return true;
+}
+
+void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
+	MeshLsaRecord self_lsa;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		Json links_arr = Json::array();
+		for (const auto &kv : state.links) {
+			if (kv.second.state == "DOWN") {
+				continue;
+			}
+			Json l = Json::object();
+			l["peer_id"] = kv.second.peer_id;
+			l["uri"] = kv.second.uri;
+			l["pubkey"] = kv.second.pubkey;
+			l["rtt_ms"] = kv.second.rtt_ms;
+			l["mbps"] = kv.second.mbps;
+			links_arr.push_back(std::move(l));
+		}
+		self_lsa.node_id = state.node_id;
+		self_lsa.epoch = state.epoch;
+		self_lsa.seq = ++state.lsa_seq;
+		self_lsa.links_json = links_arr.dump();
+		self_lsa.pubkey = state.identity_pubkey_b64;
+		self_lsa.received_at_ms = NowEpochMs();
+		self_lsa.rx_seq = state.next_rx_seq++;
+		state.lsdb[self_lsa.node_id] = self_lsa;
+	}
+	PersistLsaRow(db, state, self_lsa);
+}
+
+string BuildLsdbSyncJson(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	Json root = Json::object();
+	Json lsas = Json::array();
+	for (const auto &kv : state.lsdb) {
+		const auto &r = kv.second;
+		Json item = Json::object();
+		item["node_id"] = r.node_id;
+		item["epoch"] = r.epoch;
+		item["seq"] = r.seq;
+		item["links_json"] = r.links_json;
+		item["catalog_digest"] = r.catalog_digest;
+		item["stats_digest"] = r.stats_digest;
+		item["pubkey"] = r.pubkey;
+		lsas.push_back(std::move(item));
+	}
+	Json revs = Json::array();
+	for (const auto &kv : state.revocations) {
+		Json r = Json::object();
+		r["revoked_node_id"] = kv.first;
+		r["revoked_pubkey"] = kv.second;
+		revs.push_back(std::move(r));
+	}
+	root["lsas"] = std::move(lsas);
+	root["revocations"] = std::move(revs);
+	return root.dump();
+}
+
+void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json) {
+	if (sync_json.empty()) {
+		return;
+	}
+	Json root = Json::parse(sync_json, nullptr, false);
+	if (root.is_discarded() || !root.is_object()) {
+		return;
+	}
+
+	vector<MeshLsaRecord> to_persist;
+	vector<pair<string, string>> revs_to_persist;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto revs_it = root.find("revocations");
+		if (revs_it != root.end() && revs_it->is_array()) {
+			for (const auto &r : *revs_it) {
+				if (!r.is_object() || !r.contains("revoked_node_id") || !r.contains("revoked_pubkey")) {
+					continue;
+				}
+				const string nid = r["revoked_node_id"].get<string>();
+				const string pk = r["revoked_pubkey"].get<string>();
+				if (!nid.empty() && state.revocations.find(nid) == state.revocations.end()) {
+					state.revocations[nid] = pk;
+					if (!pk.empty()) {
+						state.revoked_pubkeys.insert(pk);
+					}
+					state.links.erase(nid);
+					for (auto sit = state.auth_sessions.begin(); sit != state.auth_sessions.end();) {
+						if (sit->second.id == nid) {
+							sit = state.auth_sessions.erase(sit);
+						} else {
+							++sit;
+						}
+					}
+					revs_to_persist.emplace_back(nid, pk);
+				}
+			}
+		}
+
+		auto lsas_it = root.find("lsas");
+		if (lsas_it != root.end() && lsas_it->is_array()) {
+			const int64_t now_ms = NowEpochMs();
+			for (const auto &item : *lsas_it) {
+				if (!item.is_object() || !item.contains("node_id") || !item.contains("epoch") ||
+				    !item.contains("seq") || !item.contains("pubkey")) {
+					continue;
+				}
+				MeshLsaRecord rec;
+				rec.node_id = item["node_id"].get<string>();
+				rec.epoch = item["epoch"].get<int64_t>();
+				rec.seq = item["seq"].get<int64_t>();
+				rec.links_json = item.value("links_json", string("[]"));
+				rec.catalog_digest = item.value("catalog_digest", string());
+				rec.stats_digest = item.value("stats_digest", string());
+				rec.pubkey = item["pubkey"].get<string>();
+				if (rec.node_id.empty() || state.revocations.find(rec.node_id) != state.revocations.end() ||
+				    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
+					continue;
+				}
+				auto cur_it = state.lsdb.find(rec.node_id);
+				if (cur_it != state.lsdb.end()) {
+					if (rec.epoch < cur_it->second.epoch ||
+					    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
+						continue;
+					}
+				}
+				rec.received_at_ms = now_ms;
+				rec.rx_seq = state.next_rx_seq++;
+				state.lsdb[rec.node_id] = rec;
+				to_persist.push_back(rec);
+			}
+		}
+	}
+
+	const int64_t now_ms = NowEpochMs();
+	for (const auto &rev : revs_to_persist) {
+		DeleteLinkRow(db, state, rev.first);
+		PersistRevocationRow(db, state, rev.first, rev.second, now_ms, "lsdb_sync", state.node_id, "");
+	}
+	for (const auto &rec : to_persist) {
+		PersistLsaRow(db, state, rec);
+	}
+}
+
+vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (dest_node.empty() || state.node_id.empty()) {
+		return {};
+	}
+	if (state.revocations.find(dest_node) != state.revocations.end()) {
+		return {};
+	}
+	if (dest_node == state.node_id) {
+		return {state.node_id};
+	}
+	auto direct_it = state.links.find(dest_node);
+	if (direct_it != state.links.end() && direct_it->second.state != "DOWN") {
+		return {state.node_id, dest_node};
+	}
+
+	// Build adjacency list from direct links + LSDB
+	std::unordered_map<string, vector<string>> adj;
+	for (const auto &kv : state.links) {
+		if (kv.second.state != "DOWN" && state.revocations.find(kv.first) == state.revocations.end()) {
+			adj[state.node_id].push_back(kv.first);
+			adj[kv.first].push_back(state.node_id);
+		}
+	}
+	for (const auto &kv : state.lsdb) {
+		if (state.revocations.find(kv.first) != state.revocations.end()) {
+			continue;
+		}
+		Json arr = Json::parse(kv.second.links_json, nullptr, false);
+		if (!arr.is_array()) {
+			continue;
+		}
+		for (const auto &el : arr) {
+			if (el.is_object() && el.contains("peer_id") && el["peer_id"].is_string()) {
+				const string pid = el["peer_id"].get<string>();
+				if (!pid.empty() && state.revocations.find(pid) == state.revocations.end()) {
+					adj[kv.first].push_back(pid);
+				}
+			}
+		}
+	}
+
+	std::queue<string> q;
+	std::unordered_map<string, string> parent;
+	q.push(state.node_id);
+	parent[state.node_id] = "";
+
+	while (!q.empty()) {
+		string cur = q.front();
+		q.pop();
+		if (cur == dest_node) {
+			vector<string> path;
+			for (string at = dest_node; !at.empty(); at = parent[at]) {
+				path.push_back(at);
+			}
+			std::reverse(path.begin(), path.end());
+			return path;
+		}
+		auto it = adj.find(cur);
+		if (it == adj.end()) {
+			continue;
+		}
+		// Deterministic sorted neighbor order
+		auto neighbors = it->second;
+		std::sort(neighbors.begin(), neighbors.end());
+		for (const auto &nxt : neighbors) {
+			if (parent.find(nxt) == parent.end()) {
+				parent[nxt] = cur;
+				q.push(nxt);
+			}
+		}
+	}
+	return {};
+}
+
+bool LookupNodePubkey(MeshInstanceState &state, const string &node_id, string &pubkey_out) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (node_id == state.node_id) {
+		pubkey_out = state.identity_pubkey_b64;
+		return !pubkey_out.empty();
+	}
+	auto lit = state.links.find(node_id);
+	if (lit != state.links.end() && !lit->second.pubkey.empty()) {
+		pubkey_out = lit->second.pubkey;
+		return true;
+	}
+	auto lsit = state.lsdb.find(node_id);
+	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
+		pubkey_out = lsit->second.pubkey;
+		return true;
+	}
+	// Also check links_json inside LSAs (for newly joined peers whose peer LSA hasn't arrived yet)
+	for (const auto &kv : state.lsdb) {
+		Json arr = Json::parse(kv.second.links_json, nullptr, false);
+		if (!arr.is_array()) {
+			continue;
+		}
+		for (const auto &el : arr) {
+			if (el.is_object() && el.value("peer_id", string()) == node_id) {
+				const string pk = el.value("pubkey", string());
+				if (!pk.empty()) {
+					pubkey_out = pk;
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+} // namespace duckdb

@@ -2,6 +2,8 @@
 
 #include "quack_mesh_extension.hpp"
 #include "mesh_version.hpp"
+#include "quack_mesh/control_functions.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 #include "duckdb.hpp"
 #include "duckdb/function/scalar_function.hpp"
 
@@ -18,6 +20,10 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                      "with federated joins and Tailscale-style pairing.");
 	auto fn = ScalarFunction("quack_mesh_version", {}, LogicalType::VARCHAR, QuackMeshVersionFun);
 	loader.RegisterFunction(fn);
+
+	RegisterMeshSecrets(loader);
+	RegisterMeshControlFunctions(loader);
+	RegisterMeshExecFunctions(loader);
 }
 
 void QuackMeshExtension::Load(ExtensionLoader &loader) {
