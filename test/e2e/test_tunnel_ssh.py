@@ -149,20 +149,20 @@ except OSError:
 
 
 def test_01_ssh_tunnel_export_and_via_tunnel_link(ssh_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: Export plant-17 via SSH -R (`tunnel_secret := 'bastion'`) and link hub via_tunnel := 'bastion'."""
+    """Pattern 1 (ssh -R export): plant-17 exports via SSH -R, hub dials bastion:19494 and runs federated join."""
     cluster, _state = ssh_cluster
 
     cluster.node_sql(
         "plant-17",
         """
         CALL mesh_up(
-            node_id       := 'plant-17',
-            listen        := 'quack:127.0.0.1:9494',
-            advertise     := 'quack:127.0.0.1:19494',
-            tunnel_secret := 'bastion',
-            tunnel_port   := 9494,
+            node_id            := 'plant-17',
+            listen             := 'quack:0.0.0.0:9494',
+            advertise          := 'quack:10.239.52.2:19494',
+            tunnel_secret      := 'bastion',
+            tunnel_port        := 9494,
             tunnel_remote_port := 19494,
-            cluster_token := 'ssh-e2e-token-01'
+            cluster_token      := 'ssh-e2e-token-01'
         );
         """,
     )
@@ -179,28 +179,20 @@ def test_01_ssh_tunnel_export_and_via_tunnel_link(ssh_cluster: tuple[Chain3Clust
         );
         """,
     )
+    hub_pub = cluster.node_sql("hub", "SELECT pubkey FROM _quack_mesh.config")["rows"][0][0]
+    cluster.node_sql(
+        "plant-17",
+        f"CALL mesh_link_add('hub', 'quack:127.0.0.1:9494', '{hub_pub}', token := 'ssh-e2e-token-01');",
+    )
     cluster.node_sql(
         "hub",
-        f"""
-        CALL mesh_link_add(
-            'plant-17',
-            'quack:127.0.0.1:19494',
-            '{p17_pub}',
-            token      := 'ssh-e2e-token-01',
-            via_tunnel := 'bastion'
-        );
-        """,
+        f"CALL mesh_link_add('plant-17', 'quack:10.239.52.2:19494', '{p17_pub}', token := 'ssh-e2e-token-01');",
     )
 
-    tuns = cluster.node_sql("hub", "SELECT tunnel_id, status FROM tunnels()")["rows"]
-    assert tuns and any(str(r[1]).lower().startswith(("listening", "exporting")) for r in tuns), (
-        f"Expected active managed tunnel on hub (Listening/Exporting), got: {tuns}"
+    p17_tuns = cluster.node_sql("plant-17", "SELECT tunnel_id, status FROM tunnels()")["rows"]
+    assert p17_tuns and any(str(r[1]).lower().startswith("exporting") for r in p17_tuns), (
+        f"Expected active SSH export tunnel on plant-17, got: {p17_tuns}"
     )
-
-
-def test_02_ssh_tunnel_federated_join_and_doctor(ssh_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: 1-hop federated join across real SSH bastion tunnel + mesh_doctor() tunnel checks."""
-    cluster, _state = ssh_cluster
 
     rows = cluster.node_sql(
         "hub",
@@ -213,16 +205,55 @@ def test_02_ssh_tunnel_federated_join_and_doctor(ssh_cluster: tuple[Chain3Cluste
         ORDER BY m.matnr
         """,
     )["rows"]
-    assert len(rows) == 200, f"Expected 200 materials, got {len(rows)}"
-    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders, got {sum(r[1] for r in rows)}"
-
-    doc = cluster.node_sql("hub", "SELECT check_name, status FROM mesh_doctor()")["rows"]
-    by_name = {r[0]: r[1] for r in doc}
-    assert by_name.get("tunnel_links") == "OK", f"Expected tunnel_links=OK in mesh_doctor(), got: {doc}"
+    assert len(rows) == 200, f"Expected 200 materials over SSH -R export, got {len(rows)}"
+    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders over SSH -R export, got {sum(r[1] for r in rows)}"
 
     doc_p17 = cluster.node_sql("plant-17", "SELECT check_name, status FROM mesh_doctor()")["rows"]
     by_name_p17 = {r[0]: r[1] for r in doc_p17}
     assert by_name_p17.get("tunnel_export") == "OK", f"Expected tunnel_export=OK on plant-17, got: {doc_p17}"
+
+
+def test_02_ssh_tunnel_federated_join_and_doctor(ssh_cluster: tuple[Chain3Cluster, dict]) -> None:
+    """Pattern 2 (ssh -L via_tunnel): hub imports isolated plant-17 via bastion and runs federated join."""
+    cluster, _state = ssh_cluster
+    p17_pub = cluster.node_sql("plant-17", "SELECT pubkey FROM _quack_mesh.config")["rows"][0][0]
+
+    cluster.node_sql("hub", "CALL mesh_link_drop('plant-17');")
+    cluster.node_sql(
+        "hub",
+        f"""
+        CALL mesh_link_add(
+            'plant-17',
+            'quack:10.239.53.17:9494',
+            '{p17_pub}',
+            token      := 'ssh-e2e-token-01',
+            via_tunnel := 'bastion'
+        );
+        """,
+    )
+
+    tuns = cluster.node_sql("hub", "SELECT tunnel_id, status FROM tunnels()")["rows"]
+    assert tuns and any(str(r[1]).lower().startswith(("listening", "exporting")) for r in tuns), (
+        f"Expected active managed tunnel on hub (Listening/Exporting), got: {tuns}"
+    )
+
+    rows = cluster.node_sql(
+        "hub",
+        """
+        SELECT m.matnr, count(*)::BIGINT AS cnt
+        FROM "plant-17".mes.orders o
+        JOIN sap.mara m USING (matnr)
+        WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
+        GROUP BY m.matnr
+        ORDER BY m.matnr
+        """,
+    )["rows"]
+    assert len(rows) == 200, f"Expected 200 materials over SSH -L import, got {len(rows)}"
+    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders over SSH -L import, got {sum(r[1] for r in rows)}"
+
+    doc = cluster.node_sql("hub", "SELECT check_name, status FROM mesh_doctor()")["rows"]
+    by_name = {r[0]: r[1] for r in doc}
+    assert by_name.get("tunnel_links") == "OK", f"Expected tunnel_links=OK in mesh_doctor(), got: {doc}"
 
 
 def test_03_mesh_down_closes_managed_tunnels(ssh_cluster: tuple[Chain3Cluster, dict]) -> None:
