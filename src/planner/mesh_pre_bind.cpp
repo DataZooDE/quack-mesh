@@ -449,14 +449,18 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 	string self_node_id;
 	string state_catalog;
 	string dns_domain;
+	string tunnel_secret;
+	bool mdns_enabled = false;
 	{
 		std::lock_guard<std::mutex> state_guard(state.mu);
 		initialized = state.initialized;
 		self_node_id = state.node_id;
 		state_catalog = state.state_catalog;
 		dns_domain = state.dns_domain;
+		tunnel_secret = state.tunnel_secret;
+		mdns_enabled = state.mdns_enabled;
 	}
-	if (!initialized || dns_domain.empty()) {
+	if (!initialized || (dns_domain.empty() && tunnel_secret.empty() && !mdns_enabled)) {
 		return;
 	}
 
@@ -473,14 +477,20 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 		if (db_mgr.GetDatabase(Identifier(name))) {
 			continue;
 		}
-		// Exact match only: skip non-RFC-1123 labels (e.g. underscores) without network lookup.
-		if (!quack_mesh::IsValidDnsLabel(name)) {
-			continue;
-		}
-		string fqdn;
+		bool resolved = false;
+		string target;
 		string err;
-		if (!ResolveAndRegisterDnsPeer(state, name, fqdn, err)) {
-			// NXDOMAIN is negative-cached (10s); let DuckDB emit standard Catalog does not exist error.
+		// Priority: dns_domain -> erpl_tunnel (Tailscale tag filter) -> local mDNS/DNS-SD.
+		if (!dns_domain.empty() && quack_mesh::IsValidDnsLabel(name)) {
+			resolved = ResolveAndRegisterDnsPeer(state, name, target, err);
+		}
+		if (!resolved && !tunnel_secret.empty()) {
+			resolved = ResolveAndRegisterTunnelPeer(*context.db, state, name, target, err);
+		}
+		if (!resolved && mdns_enabled && quack_mesh::IsValidDnsLabel(name)) {
+			resolved = ResolveAndRegisterMdnsPeer(state, name, target, err);
+		}
+		if (!resolved) {
 			continue;
 		}
 		Connection conn(*context.db);

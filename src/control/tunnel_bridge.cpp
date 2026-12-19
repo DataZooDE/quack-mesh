@@ -1,5 +1,6 @@
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/tunnel_spec.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
@@ -8,11 +9,6 @@
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <unordered_map>
 #include <unordered_set>
 
@@ -20,35 +16,11 @@ namespace duckdb {
 
 namespace {
 
-uint16_t PickTempLoopbackPort() {
-	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) {
-		throw IOException("quack_mesh: failed to create socket for ephemeral loopback port");
-	}
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	addr.sin_port = 0;
-	if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-		::close(fd);
-		throw IOException("quack_mesh: failed to bind ephemeral loopback port");
-	}
-	socklen_t len = sizeof(addr);
-	if (::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-		::close(fd);
-		throw IOException("quack_mesh: getsockname failed for ephemeral loopback port");
-	}
-	const uint16_t port = ntohs(addr.sin_port);
-	::close(fd);
-	if (port == 0) {
-		throw IOException("quack_mesh: kernel returned port 0 for ephemeral loopback bind");
-	}
-	return port;
-}
-
 bool IsTunnelStatusHealthy(const string &status) {
 	const string low = StringUtil::Lower(status);
-	return !low.empty() && low != "closed" && low != "error";
+	// erpl-tunnel emits "Listening..." for live imports and "Exporting..." for live exports;
+	// dead/stopped states include "Closed", "Error", "Tunnel stopped", and "Configuring".
+	return StringUtil::StartsWith(low, "listening") || StringUtil::StartsWith(low, "exporting");
 }
 
 string GetKvFieldLocal(const KeyValueSecret &kv, const char *key) {
@@ -120,7 +92,11 @@ string GetTunnelSecretBackend(ClientContext &context, const string &secret_name)
 	}
 	if (stype == "tunnel") {
 		const string backend = GetKvFieldLocal(*kv, "backend");
-		if (backend == "ssh" || backend == "tailscale" || backend == "netbird") {
+		// In erpl-tunnel (ADR-005), TYPE tunnel without explicit backend defaults to 'ssh'.
+		if (backend.empty() || backend == "ssh") {
+			return "ssh";
+		}
+		if (backend == "tailscale" || backend == "netbird") {
 			return backend;
 		}
 		throw InvalidInputException(
@@ -137,6 +113,16 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 	EnsureErplTunnelLoaded(db);
 	TunnelExportResult out;
 	const string eff_local_host = local_host.empty() ? "127.0.0.1" : local_host;
+
+	// Close any prior managed export tunnel before creating a new export.
+	int64_t prev_export_id = -1;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		prev_export_id = state.export_tunnel_id;
+	}
+	if (prev_export_id >= 0) {
+		CloseManagedTunnel(db, state, prev_export_id);
+	}
 
 	// Note: PRAGMA named parameters in erpl_tunnel use '=' (NOT ':=').
 	string sql = StringUtil::Format("PRAGMA tunnel_export(secret=%s, local_host=%s, local_port=%u",
@@ -181,8 +167,9 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 		auto self_res = conn.Query(StringUtil::Format(
 		    "SELECT host_name, dns_name, mesh_ip, online FROM tunnel_self(secret := %s)", SqlQuote(secret_name)));
 		if (self_res->HasError()) {
-			throw InvalidInputException("quack_mesh: tunnel_self failed on secret '%s': %s", secret_name,
-			                            SanitizeMeshError(self_res->GetError()));
+			const string err = SanitizeMeshError(self_res->GetError());
+			CloseManagedTunnel(db, state, out.tunnel_id);
+			throw InvalidInputException("quack_mesh: tunnel_self failed on secret '%s': %s", secret_name, err);
 		}
 		auto self_chunk = self_res->Fetch();
 		if (self_chunk && self_chunk->size() > 0) {
@@ -190,8 +177,12 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 			out.self_dns_name = self_chunk->GetValue(1, 0).IsNull() ? "" : self_chunk->GetValue(1, 0).ToString();
 			out.self_mesh_ip = self_chunk->GetValue(2, 0).IsNull() ? "" : self_chunk->GetValue(2, 0).ToString();
 			if (!out.self_mesh_ip.empty()) {
+				const string addr =
+				    (out.self_mesh_ip.find(':') != string::npos && out.self_mesh_ip.front() != '[')
+				        ? ("[" + out.self_mesh_ip + "]")
+				        : out.self_mesh_ip;
 				out.advertise_uri =
-				    StringUtil::Format("quack:%s:%u", out.self_mesh_ip, static_cast<unsigned>(out.bound_remote_port));
+				    StringUtil::Format("quack:%s:%u", addr, static_cast<unsigned>(out.bound_remote_port));
 			}
 		}
 	}
@@ -202,39 +193,50 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 TunnelImportResult EnsureImportTunnel(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id,
                                       const string &secret_name, const string &remote_host, uint16_t remote_port) {
 	EnsureErplTunnelLoaded(db);
+	const string target_host =
+	    (remote_host.find(':') != string::npos && remote_host.front() != '[') ? ("[" + remote_host + "]") : remote_host;
+	const string expected_remote_uri =
+	    StringUtil::Format("quack:%s:%u", target_host, static_cast<unsigned>(remote_port));
 	int64_t existing_tid = -1;
 	string existing_uri;
+	bool target_matches = false;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		auto it = state.links.find(peer_id);
 		if (it != state.links.end() && it->second.tunnel_id >= 0 && !it->second.uri.empty()) {
 			existing_tid = it->second.tunnel_id;
 			existing_uri = it->second.uri;
+			target_matches = (it->second.via_tunnel == secret_name && it->second.remote_uri == expected_remote_uri);
 		}
 	}
 
 	if (existing_tid >= 0) {
-		const auto statuses = QueryLiveTunnelStatuses(db);
-		auto sit = statuses.find(existing_tid);
-		if (sit != statuses.end() && IsTunnelStatusHealthy(sit->second)) {
-			TunnelImportResult reused;
-			reused.tunnel_id = existing_tid;
-			reused.local_uri = existing_uri;
-			const auto colon = existing_uri.rfind(':');
-			if (colon != string::npos) {
-				try {
-					reused.local_port = static_cast<uint16_t>(std::stoi(existing_uri.substr(colon + 1)));
-				} catch (...) {
+		if (target_matches) {
+			const auto statuses = QueryLiveTunnelStatuses(db);
+			auto sit = statuses.find(existing_tid);
+			if (sit != statuses.end() && IsTunnelStatusHealthy(sit->second)) {
+				TunnelImportResult reused;
+				reused.tunnel_id = existing_tid;
+				reused.local_uri = existing_uri;
+				const auto colon = existing_uri.rfind(':');
+				if (colon != string::npos) {
+					try {
+						reused.local_port = static_cast<uint16_t>(std::stoi(existing_uri.substr(colon + 1)));
+					} catch (...) {
+					}
 				}
+				return reused;
 			}
-			return reused;
 		}
 		CloseManagedTunnel(db, state, existing_tid);
 	}
 
 	string last_err;
 	for (int attempt = 0; attempt < 3; ++attempt) {
-		const uint16_t local_port = PickTempLoopbackPort();
+		const uint16_t local_port = quack_mesh::PickEphemeralLoopbackPort();
+		if (local_port == 0) {
+			throw IOException("quack_mesh: failed to allocate ephemeral loopback port for tunnel_import");
+		}
 		const string sql = StringUtil::Format(
 		    "PRAGMA tunnel_import(secret=%s, remote_host=%s, remote_port=%u, local_port=%u)",
 		    SqlQuote(secret_name), SqlQuote(remote_host), static_cast<unsigned>(remote_port),

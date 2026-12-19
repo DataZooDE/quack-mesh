@@ -9,6 +9,7 @@
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/dns_resolver.hpp"
 #include "quack_mesh/lsdb.hpp"
+#include "quack_mesh/mdns_sd.hpp"
 #include "quack_mesh/router.hpp"
 
 #include <atomic>
@@ -149,6 +150,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 
 	// Local LAN mDNS / DNS-SD (_quack-mesh._tcp.local)
 	bool mdns_enabled = false;
+	std::shared_ptr<quack_mesh::MdnsService> mdns_service;
 
 	// Lock-free O(1) fast path for PlannerExtension::pre_bind_function
 	std::atomic<bool> has_lazy_discovery{false};
@@ -287,6 +289,14 @@ bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &
 std::shared_ptr<quack_mesh::CachingDnsResolver> GetOrCreateDnsResolver(MeshInstanceState &state);
 void ClearDnsCache(MeshInstanceState &state);
 bool ResolveAndRegisterDnsPeer(MeshInstanceState &state, const string &node_id, string &fqdn_out, string &err_out);
+
+/// mDNS/DNS-SD (_quack-mesh._tcp.local) and erpl_tunnel discovery helpers.
+void StartMdnsService(MeshInstanceState &state);
+void StopMdnsService(MeshInstanceState &state);
+bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state, const string &node_id,
+                                  string &target_out, string &err_out);
+bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id, string &addr_out, string &err_out);
+bool HasAnyLazyDiscovery(const MeshInstanceState &state);
 
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);
