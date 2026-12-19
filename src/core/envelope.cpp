@@ -203,10 +203,12 @@ bool DecodeEnvelopeJson(const std::string &json_str, Envelope &out, std::string 
 	}
 
 	int64_t batch = -1;
-	if (!RequireIntField(j, "batch", batch, err) || batch < 0) {
-		if (err.empty()) {
-			err = "batch must be a non-negative integer";
-		}
+	if (!RequireIntField(j, "batch", batch, err)) {
+		return false;
+	}
+	const bool valid_batch = (batch >= 0) || (env.kind == EnvelopeKind::WRITE_COMMIT && batch == -1);
+	if (!valid_batch) {
+		err = "batch must be a non-negative integer (or -1 for WRITE_COMMIT)";
 		return false;
 	}
 	env.batch = batch;

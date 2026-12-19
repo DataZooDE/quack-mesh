@@ -1,8 +1,13 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -12,12 +17,20 @@
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/query_node/cte_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
@@ -25,7 +38,11 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
+#include <map>
 #include <memory>
 
 namespace duckdb {
@@ -52,16 +69,24 @@ void CheckExpressionSafe(const ParsedExpression &expr) {
 	    expr, [&](const ParsedExpression &child) { CheckExpressionSafe(child); });
 }
 
-void CheckQueryNodeSafe(QueryNode &node);
+void CheckQueryNodeSafe(QueryNode &node, const string &allowed_mesh_tmp_table = "");
 
-void CheckTableRefSafe(TableRef &ref) {
+bool IsForbiddenInternalSchema(const string &lschema) {
+	return lschema == "_quack_mesh" || lschema == "information_schema" || lschema == "pg_catalog" ||
+	       lschema == "system" || lschema == "temp";
+}
+
+void CheckTableRefSafe(TableRef &ref, const string &allowed_mesh_tmp_table = "") {
 	if (ref.type == TableReferenceType::BASE_TABLE) {
 		const auto &bt = ref.Cast<BaseTableRef>();
 		const auto &qname = bt.GetQualifiedName();
 		const string lschema = StringUtil::Lower(qname.Schema().GetIdentifierName());
 		const string ltable = StringUtil::Lower(qname.Name().GetIdentifierName());
-		if (lschema == "_quack_mesh" || ltable.rfind("_quack_mesh", 0) == 0 || ltable == "duckdb_secrets" ||
-		    ltable == "duckdb_settings" || ltable.rfind("pragma_", 0) == 0) {
+		const bool is_allowed_stage =
+		    !allowed_mesh_tmp_table.empty() && lschema == "mesh_tmp" && ltable == allowed_mesh_tmp_table;
+		if (!is_allowed_stage &&
+		    (lschema == "_quack_mesh" || lschema == "mesh_tmp" || ltable.rfind("_quack_mesh", 0) == 0 ||
+		     ltable == "duckdb_secrets" || ltable == "duckdb_settings" || ltable.rfind("pragma_", 0) == 0)) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: access to internal table '%s.%s' is forbidden",
 			                            qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName());
 		}
@@ -73,44 +98,43 @@ void CheckTableRefSafe(TableRef &ref) {
 	} else if (ref.type == TableReferenceType::SUBQUERY) {
 		auto &sq = ref.Cast<SubqueryRef>();
 		if (sq.subquery && sq.subquery->node) {
-			CheckQueryNodeSafe(*sq.subquery->node);
+			CheckQueryNodeSafe(*sq.subquery->node, allowed_mesh_tmp_table);
 		}
 	} else if (ref.type == TableReferenceType::JOIN) {
 		auto &jr = ref.Cast<JoinRef>();
 		if (jr.left) {
-			CheckTableRefSafe(*jr.left);
+			CheckTableRefSafe(*jr.left, allowed_mesh_tmp_table);
 		}
 		if (jr.right) {
-			CheckTableRefSafe(*jr.right);
+			CheckTableRefSafe(*jr.right, allowed_mesh_tmp_table);
 		}
 	}
 	ParsedExpressionIterator::EnumerateTableRefChildren(
-	    ref, [&](unique_ptr<ParsedExpression> &expr) { CheckExpressionSafe(*expr); },
-	    [&](TableRef &child_ref) { CheckTableRefSafe(child_ref); });
+	    ref, [&](unique_ptr<ParsedExpression> &expr) { CheckExpressionSafe(*expr); }, [](TableRef &) {});
 }
 
-void CheckQueryNodeSafe(QueryNode &node) {
+void CheckQueryNodeSafe(QueryNode &node, const string &allowed_mesh_tmp_table) {
 	for (auto &cte : node.cte_map.map) {
 		if (cte.second && cte.second->query_node) {
-			CheckQueryNodeSafe(*cte.second->query_node);
+			CheckQueryNodeSafe(*cte.second->query_node, allowed_mesh_tmp_table);
 		}
 	}
 	if (node.type == QueryNodeType::SELECT_NODE) {
 		auto &sel = node.Cast<SelectNode>();
 		if (sel.from_table) {
-			CheckTableRefSafe(*sel.from_table);
+			CheckTableRefSafe(*sel.from_table, allowed_mesh_tmp_table);
 		}
 	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
 		auto &setop = node.Cast<SetOperationNode>();
 		for (auto &child : setop.children) {
 			if (child) {
-				CheckQueryNodeSafe(*child);
+				CheckQueryNodeSafe(*child, allowed_mesh_tmp_table);
 			}
 		}
 	}
 	ParsedExpressionIterator::EnumerateQueryNodeChildren(
 	    node, [&](unique_ptr<ParsedExpression> &expr) { CheckExpressionSafe(*expr); },
-	    [&](TableRef &child_ref) { CheckTableRefSafe(child_ref); });
+	    [&](TableRef &child_ref) { CheckTableRefSafe(child_ref, allowed_mesh_tmp_table); });
 }
 
 void ValidateRemoteQuerySql(const string &sql) {
@@ -124,6 +148,124 @@ void ValidateRemoteQuerySql(const string &sql) {
 		throw InvalidInputException("MESH_AUTHZ_DENIED: empty SELECT statement");
 	}
 	CheckQueryNodeSafe(*sel_stmt.node);
+}
+
+void ValidateTargetSchemaAndTable(const string &schema_raw, const string &table_raw, bool stage_only,
+                                  const string &expected_stage_table) {
+	const string lschema = StringUtil::Lower(schema_raw.empty() ? "main" : schema_raw);
+	const string ltable = StringUtil::Lower(table_raw);
+	if (stage_only) {
+		if (lschema != "mesh_tmp" || ltable != expected_stage_table) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: WRITE_STAGE may only modify 'mesh_tmp.%s'",
+			                            expected_stage_table);
+		}
+		return;
+	}
+	if (IsForbiddenInternalSchema(lschema) || lschema == "mesh_tmp" || ltable.rfind("_quack_mesh", 0) == 0) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: remote write to internal table '%s.%s' is forbidden",
+		                            schema_raw, table_raw);
+	}
+}
+
+void ValidateRemoteWriteSql(const string &sql, quack_mesh::EnvelopeKind kind, const string &qid) {
+	Parser parser(Parser::GetBuiltinParser());
+	parser.ParseQuery(sql);
+	const string expected_stage = StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid));
+
+	if (kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
+		if (parser.statements.empty() || parser.statements.size() > 2) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: WRITE_STAGE permits 1 or 2 statements");
+		}
+	} else {
+		if (parser.statements.size() != 1) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: remote write only permits a single statement");
+		}
+	}
+
+	const bool stage_only = (kind == quack_mesh::EnvelopeKind::WRITE_STAGE);
+	const string allowed_read_stage = (kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) ? expected_stage : "";
+
+	for (const auto &stmt : parser.statements) {
+		if (stmt->type == StatementType::INSERT_STATEMENT) {
+			auto &ins = stmt->Cast<InsertStatement>();
+			if (!ins.node) {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed INSERT");
+			}
+			ValidateTargetSchemaAndTable(ins.node->qualified_name.Schema().GetIdentifierName(),
+			                             ins.node->qualified_name.Name().GetIdentifierName(), stage_only, expected_stage);
+			if (ins.node->select_statement && ins.node->select_statement->node) {
+				CheckQueryNodeSafe(*ins.node->select_statement->node, allowed_read_stage);
+			}
+			for (const auto &ret : ins.node->returning_list) {
+				if (ret) {
+					CheckExpressionSafe(*ret);
+				}
+			}
+		} else if (!stage_only && stmt->type == StatementType::UPDATE_STATEMENT) {
+			auto &upd = stmt->Cast<UpdateStatement>();
+			if (!upd.node || !upd.node->table || upd.node->table->type != TableReferenceType::BASE_TABLE) {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed UPDATE");
+			}
+			const auto &qname = upd.node->table->Cast<BaseTableRef>().GetQualifiedName();
+			ValidateTargetSchemaAndTable(qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName(), false, "");
+			if (upd.node->from_table) {
+				CheckTableRefSafe(*upd.node->from_table, allowed_read_stage);
+			}
+			if (upd.node->set_info) {
+				if (upd.node->set_info->condition) {
+					CheckExpressionSafe(*upd.node->set_info->condition);
+				}
+				for (const auto &expr : upd.node->set_info->expressions) {
+					if (expr) {
+						CheckExpressionSafe(*expr);
+					}
+				}
+			}
+		} else if (!stage_only && stmt->type == StatementType::DELETE_STATEMENT) {
+			auto &del = stmt->Cast<DeleteStatement>();
+			if (!del.node || !del.node->table || del.node->table->type != TableReferenceType::BASE_TABLE) {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed DELETE");
+			}
+			const auto &qname = del.node->table->Cast<BaseTableRef>().GetQualifiedName();
+			ValidateTargetSchemaAndTable(qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName(), false, "");
+			for (auto &using_ref : del.node->using_clauses) {
+				if (using_ref) {
+					CheckTableRefSafe(*using_ref, allowed_read_stage);
+				}
+			}
+			if (del.node->condition) {
+				CheckExpressionSafe(*del.node->condition);
+			}
+		} else if (stmt->type == StatementType::CREATE_STATEMENT) {
+			auto &cr = stmt->Cast<CreateStatement>();
+			if (!cr.info || cr.info->type != CatalogType::TABLE_ENTRY) {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: remote CREATE only permits TABLE entries");
+			}
+			auto &tbl_info = cr.info->Cast<CreateTableInfo>();
+			ValidateTargetSchemaAndTable(tbl_info.GetQualifiedName().Schema().GetIdentifierName(),
+			                             tbl_info.GetTableName().GetIdentifierName(), stage_only, expected_stage);
+			if (tbl_info.query && tbl_info.query->node) {
+				CheckQueryNodeSafe(*tbl_info.query->node, allowed_read_stage);
+			}
+		} else {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: statement type not permitted via remote write");
+		}
+	}
+}
+
+string HexEncodeSha256(const std::array<uint8_t, quack_mesh::kSha256DigestBytes> &digest) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	string out;
+	out.reserve(digest.size() * 2);
+	for (uint8_t b : digest) {
+		out.push_back(kHex[(b >> 4) & 0x0F]);
+		out.push_back(kHex[b & 0x0F]);
+	}
+	return out;
+}
+
+string QualifiedMeshTmpTable(const MeshInstanceState &state, const string &table_name) {
+	return QuoteMeshSqlIdentifier(state.state_catalog) + ".mesh_tmp." + QuoteMeshSqlIdentifier(table_name);
 }
 
 // ---------------------------------------------------------------------------
@@ -173,6 +315,7 @@ bool PullLsdbDeltaFromPeer(DatabaseInstance &db, MeshInstanceState &state, const
 	}
 	const string sync_json = chunk->GetValue(0, 0).ToString();
 	MergeLsdbSyncJson(db, state, sync_json);
+	SyncAttachedPeerCatalogs(db, state);
 	return true;
 }
 
@@ -379,8 +522,17 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		return std::move(bind_data);
 	}
 
+	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
+		return_types = {LogicalType::VARCHAR};
+		names = {"catalog_json"};
+		return std::move(bind_data);
+	}
+
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
 		ValidateRemoteQuerySql(env.sql);
+		if (!env.schema_hash.empty()) {
+			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
+		}
 		bind_data->downstream_sql = env.sql;
 		Connection prep_conn(*context.db);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
@@ -392,6 +544,21 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		for (const auto &col_name : prep->GetNames()) {
 			names.emplace_back(col_name);
 		}
+		return std::move(bind_data);
+	}
+
+	if (env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
+	    env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+		if (env.qid.empty()) {
+			throw InvalidInputException("MESH_MALFORMED: write envelope missing qid");
+		}
+		ValidateRemoteWriteSql(env.sql, env.kind, env.qid);
+		if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
+		    !env.schema_hash.empty()) {
+			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
+		}
+		return_types = {LogicalType::BIGINT};
+		names = {"rows"};
 		return std::move(bind_data);
 	}
 
@@ -462,6 +629,7 @@ void HandlePairHello(ClientContext &context, MeshInstanceState &state, const qua
 		PersistPeerSecrets(context, state, link);
 		PersistLinkRow(*context.db, state, link);
 		PublishSelfLsa(*context.db, state);
+		SyncAttachedPeerCatalogs(*context.db, state);
 		const string lsdb_json = BuildLsdbSyncJson(state);
 
 		gs.static_rows.push_back({Value("APPROVED"), Value(state.node_id), Value(state.identity_pubkey_b64),
@@ -558,6 +726,98 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
 			gs->static_rows.push_back({Value(BuildLsdbSyncJson(state))});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
+			gs->static_rows.push_back({Value(ComputeCatalogJsonAndDigest(*context.db, state))});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::QUERY && !bind.env.schema_hash.empty()) {
+			VerifySchemaHashOnOwner(*context.db, state, bind.env.schema_hash);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
+		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
+		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+			RunWriteTmpTtlGc(*context.db, state);
+			if ((bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
+			     bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
+			    !bind.env.schema_hash.empty()) {
+				VerifySchemaHashOnOwner(*context.db, state, bind.env.schema_hash);
+			}
+			int64_t affected_rows = 0;
+			bool was_replay = false;
+			string write_err;
+			{
+				std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+				const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
+				const int32_t batch_i32 = static_cast<int32_t>(bind.env.batch);
+				Connection check_conn(*context.db);
+				auto dup_res = check_conn.Query(StringUtil::Format(
+				    "SELECT rows FROM %s WHERE qid = %s AND batch = %d LIMIT 1", wl_tbl, SqlQuote(bind.env.qid),
+				    batch_i32));
+				if (dup_res->HasError()) {
+					throw InvalidInputException("MESH_WRITE_ERROR: write_log lookup failed: %s", dup_res->GetError());
+				}
+				if (auto dup_chunk = dup_res->Fetch(); dup_chunk && dup_chunk->size() > 0) {
+					affected_rows = dup_chunk->GetValue(0, 0).GetValue<int64_t>();
+					was_replay = true;
+				} else {
+					if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
+						auto mk_schema = check_conn.Query(
+						    "CREATE SCHEMA IF NOT EXISTS " + QuoteMeshSqlIdentifier(state.state_catalog) + ".mesh_tmp");
+						if (mk_schema->HasError()) {
+							throw InvalidInputException("MESH_WRITE_ERROR: failed to create mesh_tmp schema: %s",
+							                            mk_schema->GetError());
+						}
+					}
+
+					auto beg = check_conn.Query("BEGIN TRANSACTION");
+					if (beg->HasError()) {
+						throw InvalidInputException("MESH_WRITE_ERROR: BEGIN failed: %s", beg->GetError());
+					}
+					auto exec_res = check_conn.Query(bind.env.sql);
+					if (exec_res->HasError()) {
+						check_conn.Query("ROLLBACK");
+						write_err = exec_res->GetError();
+					} else {
+						if (auto res_chunk = exec_res->Fetch();
+						    res_chunk && res_chunk->size() > 0 && res_chunk->ColumnCount() > 0 &&
+						    res_chunk->data[0].GetType().IsIntegral()) {
+							affected_rows = res_chunk->GetValue(0, 0).GetValue<int64_t>();
+						}
+						auto log_res = check_conn.Query(StringUtil::Format(
+						    "INSERT INTO %s (qid, batch, applied_at, rows) VALUES (%s, %d, TIMESTAMP %s, %lld)", wl_tbl,
+						    SqlQuote(bind.env.qid), batch_i32, SqlQuote(FormatEpochMsUtc(NowEpochMs())),
+						    static_cast<long long>(affected_rows)));
+						if (log_res->HasError()) {
+							check_conn.Query("ROLLBACK");
+							throw InvalidInputException("MESH_WRITE_ERROR: write_log insert failed: %s",
+							                            log_res->GetError());
+						}
+						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+							const string stage_tbl =
+							    QualifiedMeshTmpTable(state, "q_" + SanitizeIdentifierSuffix(bind.env.qid));
+							check_conn.Query("DROP TABLE IF EXISTS " + stage_tbl);
+						}
+						auto com = check_conn.Query("COMMIT");
+						if (com->HasError()) {
+							check_conn.Query("ROLLBACK");
+							throw InvalidInputException("MESH_WRITE_ERROR: COMMIT failed: %s", com->GetError());
+						}
+					}
+				}
+			}
+
+			if (!write_err.empty()) {
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
+				                 NowEpochMs(), 0, 0, write_err);
+				throw InvalidInputException("MESH_WRITE_ERROR: %s", write_err);
+			}
+			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+			                 NowEpochMs(), affected_rows, 0, was_replay ? "idempotent_replay" : "");
+			gs->static_rows.push_back({Value::BIGINT(affected_rows)});
 			return std::move(gs);
 		}
 	}
@@ -776,6 +1036,371 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 }
 
 } // namespace
+
+string QuoteMeshSqlIdentifier(const string &ident) {
+	string out = "\"";
+	for (char c : ident) {
+		if (c == '"') {
+			out += "\"\"";
+		} else {
+			out.push_back(c);
+		}
+	}
+	out.push_back('"');
+	return out;
+}
+
+string FormatMeshSqlLiteral(const Value &val, const LogicalType &type) {
+	if (val.IsNull()) {
+		return "NULL::" + type.ToString();
+	}
+	switch (type.id()) {
+	case LogicalTypeId::BOOLEAN:
+		return val.GetValue<bool>() ? "TRUE" : "FALSE";
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UHUGEINT:
+		return val.ToString();
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE: {
+		const string s = val.ToString();
+		if (s == "nan" || s == "NaN" || s == "inf" || s == "Infinity" || s == "-inf" || s == "-Infinity") {
+			return "CAST(" + SqlQuote(s) + " AS " + type.ToString() + ")";
+		}
+		return s;
+	}
+	case LogicalTypeId::DECIMAL:
+		return val.ToString() + "::" + type.ToString();
+	case LogicalTypeId::VARCHAR:
+		return SqlQuote(val.ToString());
+	default:
+		return "CAST(" + SqlQuote(val.ToString()) + " AS " + type.ToString() + ")";
+	}
+}
+
+string ComputeTableSchemaHash(const string &schema_name, const string &table_name,
+                              const vector<std::pair<string, string>> &columns) {
+	string canonical = schema_name + "." + table_name + ":";
+	for (size_t i = 0; i < columns.size(); ++i) {
+		if (i > 0) {
+			canonical.push_back(';');
+		}
+		canonical += columns[i].first + "=" + columns[i].second;
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
+	return HexEncodeSha256(digest);
+}
+
+string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	struct TableEntryMeta {
+		string table_type;
+		vector<std::pair<string, string>> columns;
+	};
+	std::map<string, std::map<string, TableEntryMeta>> schemas;
+	vector<std::pair<string, string>> views_to_prepare;
+
+	Connection conn(db);
+	conn.BeginTransaction();
+	try {
+		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
+		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
+			const string sname = schema_entry.name.GetIdentifierName();
+			const string lsname = StringUtil::Lower(sname);
+			if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
+			    lsname == "pg_catalog") {
+				return;
+			}
+			schema_entry.Scan(*conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+				if (entry.internal) {
+					return;
+				}
+				if (entry.type == CatalogType::VIEW_ENTRY) {
+					views_to_prepare.emplace_back(sname, entry.name.GetIdentifierName());
+					return;
+				}
+				if (entry.type != CatalogType::TABLE_ENTRY) {
+					return;
+				}
+				auto &tbl = entry.Cast<TableCatalogEntry>();
+				auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
+				meta.table_type = "BASE TABLE";
+				for (const auto &col : tbl.GetColumns().Physical()) {
+					meta.columns.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
+				}
+			});
+		});
+		conn.Commit();
+	} catch (...) {
+		conn.Rollback();
+		throw;
+	}
+
+	for (const auto &vp : views_to_prepare) {
+		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
+		                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
+		auto prep = conn.Prepare(q);
+		if (prep->HasError()) {
+			continue;
+		}
+		auto &meta = schemas[vp.first][vp.second];
+		meta.table_type = "VIEW";
+		const auto &vnames = prep->GetNames();
+		const auto &vtypes = prep->GetTypes();
+		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+			meta.columns.emplace_back(vnames[i], vtypes[i].ToString());
+		}
+	}
+
+	Json root = Json::object();
+	Json schemas_json = Json::object();
+	string digest_input;
+	for (const auto &sp : schemas) {
+		Json tables_json = Json::object();
+		for (const auto &tp : sp.second) {
+			const string shash = ComputeTableSchemaHash(sp.first, tp.first, tp.second.columns);
+			digest_input += sp.first + "." + tp.first + "=" + shash + "\n";
+
+			Json tbl = Json::object();
+			tbl["table_type"] = tp.second.table_type;
+			tbl["schema_hash"] = shash;
+			Json cols = Json::array();
+			for (const auto &cp : tp.second.columns) {
+				Json c = Json::object();
+				c["name"] = cp.first;
+				c["type"] = cp.second;
+				cols.push_back(std::move(c));
+			}
+			tbl["columns"] = std::move(cols);
+			tables_json[tp.first] = std::move(tbl);
+		}
+		schemas_json[sp.first] = std::move(tables_json);
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
+	root["catalog_digest"] = HexEncodeSha256(cat_digest);
+	root["schemas"] = std::move(schemas_json);
+	return root.dump();
+}
+
+void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec) {
+	Json spec = Json::parse(schema_hash_spec, nullptr, false);
+	if (spec.is_discarded() || !spec.is_object()) {
+		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
+	}
+	Connection conn(db);
+	for (auto it = spec.begin(); it != spec.end(); ++it) {
+		if (!it.value().is_string()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
+		}
+		const string &qualified = it.key();
+		const auto dot_pos = qualified.find('.');
+		if (dot_pos == string::npos) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid qualified table '%s'", qualified);
+		}
+		const string sname = qualified.substr(0, dot_pos);
+		const string tname = qualified.substr(dot_pos + 1);
+		const string expected = it.value().get<string>();
+
+		vector<std::pair<string, string>> cols;
+		bool is_view = false;
+		bool found = false;
+		conn.BeginTransaction();
+		try {
+			auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
+			auto entry = local_cat.GetEntry(*conn.context, CatalogType::TABLE_ENTRY, Identifier(sname),
+			                                Identifier(tname), OnEntryNotFound::RETURN_NULL);
+			if (entry) {
+				if (entry->type == CatalogType::VIEW_ENTRY) {
+					is_view = true;
+					found = true;
+				} else if (entry->type == CatalogType::TABLE_ENTRY) {
+					auto &tbl = entry->Cast<TableCatalogEntry>();
+					for (const auto &col : tbl.GetColumns().Physical()) {
+						cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
+					}
+					found = true;
+				}
+			}
+			conn.Commit();
+		} catch (...) {
+			conn.Rollback();
+			throw;
+		}
+		if (is_view) {
+			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
+			                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
+			auto prep = conn.Prepare(q);
+			if (prep->HasError()) {
+				found = false;
+			} else {
+				const auto &vnames = prep->GetNames();
+				const auto &vtypes = prep->GetTypes();
+				for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+					cols.emplace_back(vnames[i], vtypes[i].ToString());
+				}
+			}
+		}
+		if (!found || cols.empty()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
+			                            state.node_id);
+		}
+		const string live_hash = ComputeTableSchemaHash(sname, tname, cols);
+		if (live_hash != expected) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: schema mismatch for '%s.%s' on '%s' (expected %s, got %s)",
+			                            sname, tname, state.node_id, expected, live_hash);
+		}
+	}
+}
+
+void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms) {
+	if (ttl_ms <= 0) {
+		return;
+	}
+	const int64_t cutoff_ms = NowEpochMs() - ttl_ms;
+	Connection conn(db);
+	const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
+	auto expired = conn.Query(StringUtil::Format(
+	    "SELECT DISTINCT w.qid FROM %s w "
+	    "WHERE w.batch > 0 AND epoch_ms(w.applied_at) < %lld "
+	    "  AND NOT EXISTS (SELECT 1 FROM %s c WHERE c.qid = w.qid AND c.batch = -1)",
+	    wl_tbl, static_cast<long long>(cutoff_ms), wl_tbl));
+	if (expired->HasError()) {
+		return;
+	}
+	vector<string> stale_qids;
+	while (auto chunk = expired->Fetch()) {
+		for (idx_t r = 0; r < chunk->size(); ++r) {
+			stale_qids.push_back(chunk->GetValue(0, r).ToString());
+		}
+	}
+	for (const auto &qid : stale_qids) {
+		const string stbl = QualifiedMeshTmpTable(state, "q_" + SanitizeIdentifierSuffix(qid));
+		conn.Query("DROP TABLE IF EXISTS " + stbl);
+		conn.Query(StringUtil::Format("DELETE FROM %s WHERE qid = %s AND batch > 0", wl_tbl, SqlQuote(qid)));
+	}
+}
+
+namespace {
+
+string BuildRouteDispatchSql(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
+                             quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
+                             const string &qid, int64_t batch, int64_t timeout_ms) {
+	if (!state.initialized) {
+		throw InvalidInputException("MESH_NOT_READY: local node is not initialized (run CALL mesh_up)");
+	}
+
+	bool disable_ssl = true;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(dest_node) != state.revocations.end()) {
+			throw InvalidInputException("MESH_REVOKED: destination '%s' has been revoked", dest_node);
+		}
+		disable_ssl = state.disable_ssl;
+	}
+
+	vector<string> route = FindRouteToNode(state, dest_node);
+	if (route.empty()) {
+		// Try refreshing LSDB deltas from active direct links in case new nodes joined.
+		vector<string> peer_ids;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			for (const auto &kv : state.links) {
+				if (kv.second.state != "DOWN") {
+					peer_ids.push_back(kv.first);
+				}
+			}
+		}
+		for (const auto &pid : peer_ids) {
+			PullLsdbDeltaFromPeer(db, state, pid);
+		}
+		route = FindRouteToNode(state, dest_node);
+	}
+	if (route.empty()) {
+		throw InvalidInputException("MESH_OWNER_UNREACHABLE: no route to node '%s'", dest_node);
+	}
+
+	quack_mesh::Envelope env;
+	env.v = quack_mesh::kEnvelopeVersion;
+	env.qid = qid.empty() ? GenerateQid() : qid;
+	env.kind = kind;
+	env.origin = state.node_id;
+	env.route = route;
+	env.hop = 0;
+	env.deadline_ms = NowEpochMs() + timeout_ms;
+	env.sql = sql;
+	env.schema_hash = schema_hash;
+	env.batch = batch;
+
+	string err;
+	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+		throw InternalException("BuildRouteDispatchSql: signing failed: %s", err);
+	}
+
+	if (route.size() == 1 && route[0] == state.node_id) {
+		const string wire = quack_mesh::EncodeEnvelopeWire(env);
+		return "FROM mesh_exec(" + SqlQuote(wire) + ")";
+	}
+
+	if (!quack_mesh::ForwardEnvelope(env, err)) {
+		throw InvalidInputException("MESH_MISROUTED: %s", err);
+	}
+	const string &next_hop = route[1];
+	string next_uri;
+	string next_token;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto it = state.links.find(next_hop);
+		if (it == state.links.end() || it->second.state == "DOWN") {
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE: next hop '%s' is unavailable", next_hop);
+		}
+		next_uri = it->second.uri;
+		next_token = it->second.outbound_token;
+	}
+	const string wire = quack_mesh::EncodeEnvelopeWire(env);
+	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+	string exec_sql = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(next_uri), SqlQuote(inner),
+	                                     disable_ssl ? "true" : "false");
+	if (!next_token.empty()) {
+		exec_sql += ", token=" + SqlQuote(next_token);
+	}
+	exec_sql += ")";
+	return exec_sql;
+}
+
+} // namespace
+
+std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
+SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node, quack_mesh::EnvelopeKind kind,
+                   const string &sql, const string &schema_hash, const string &qid, int64_t batch, int64_t timeout_ms) {
+	const string exec_sql = BuildRouteDispatchSql(db, state, dest_node, kind, sql, schema_hash, qid, batch, timeout_ms);
+	auto conn = make_uniq<Connection>(db);
+	auto res = conn->Submit(exec_sql);
+	if (res->HasError()) {
+		throw InvalidInputException("%s", res->GetError());
+	}
+	return {std::move(conn), std::move(res)};
+}
+
+unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
+                                            quack_mesh::EnvelopeKind kind, const string &sql,
+                                            const string &schema_hash, const string &qid, int64_t batch,
+                                            int64_t timeout_ms) {
+	const string exec_sql = BuildRouteDispatchSql(db, state, dest_node, kind, sql, schema_hash, qid, batch, timeout_ms);
+	Connection conn(db);
+	auto res = conn.Query(exec_sql);
+	if (res->HasError()) {
+		throw InvalidInputException("%s", res->GetError());
+	}
+	return res;
+}
 
 void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	{

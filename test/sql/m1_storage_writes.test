@@ -1,0 +1,169 @@
+# name: test/sql/m1_storage_writes.test
+# description: QM-4 MeshStorageExtension, lazy CATALOG/schema_hash, and QM-5 routed single-owner writes
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
+
+# QM-4: Adding a link auto-attaches a TYPE mesh catalog for the peer
+statement ok
+CALL mesh_link_add('peer_x', 'quack:peer_x:9509', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok_x');
+
+query TT
+SELECT database_name, type FROM duckdb_databases() WHERE database_name = 'peer_x';
+----
+peer_x	mesh
+
+# Lazy attach succeeds even when peer has no route; querying it fails with MESH_OWNER_UNREACHABLE
+statement ok
+ATTACH 'mesh:missing_node' AS missing_node (TYPE mesh);
+
+statement error
+SELECT * FROM missing_node.main.orders;
+----
+MESH_OWNER_UNREACHABLE
+
+# Attach local node alias via TYPE mesh for offline read/schema_hash/DML verification
+statement ok
+CREATE TABLE main.items (id INTEGER, val VARCHAR);
+
+statement ok
+INSERT INTO main.items VALUES (1, '10'), (2, '20');
+
+statement ok
+ATTACH 'mesh:hub' AS hub_remote (TYPE mesh);
+
+# Node-qualified read with filter + projection pushdown
+query II
+SELECT count(*)::BIGINT, sum(id)::BIGINT FROM hub_remote.main.items WHERE id >= 1;
+----
+2	3
+
+# Internal _quack_mesh schema must NOT be readable through mesh catalog
+statement error
+SELECT * FROM hub_remote._quack_mesh.config;
+----
+does not exist
+
+# Schema drift between cached catalog bind and query execution triggers MESH_SCHEMA_CHANGED
+statement ok
+ALTER TABLE main.items ALTER COLUMN val TYPE BIGINT USING val::BIGINT;
+
+statement error
+SELECT id, val FROM hub_remote.main.items ORDER BY id;
+----
+MESH_SCHEMA_CHANGED
+
+# Subsequent query after cache invalidation sees the updated schema cleanly
+query II
+SELECT id, val FROM hub_remote.main.items ORDER BY id;
+----
+1	10
+2	20
+
+# QM-5: Routed INSERT writes to owner and records entry in _quack_mesh.write_log
+statement ok
+INSERT INTO hub_remote.main.items VALUES (3, 30);
+
+query I
+SELECT count(*)::BIGINT FROM main.items WHERE id = 3 AND val = 30;
+----
+1
+
+query T
+SELECT count(*) >= 1 FROM _quack_mesh.write_log WHERE batch = 0 AND rows = 1;
+----
+true
+
+# Cross-catalog INSERT ... SELECT into mesh table
+statement ok
+INSERT INTO hub_remote.main.items SELECT id + 10, val + 100 FROM main.items WHERE id <= 2;
+
+query II
+SELECT id, val FROM main.items WHERE id >= 11 ORDER BY id;
+----
+11	110
+12	120
+
+# Routed UPDATE and DELETE
+statement ok
+UPDATE hub_remote.main.items SET val = 999 WHERE id = 3;
+
+query I
+SELECT val FROM main.items WHERE id = 3;
+----
+999
+
+statement ok
+DELETE FROM hub_remote.main.items WHERE id = 3;
+
+query I
+SELECT count(*)::BIGINT FROM main.items WHERE id = 3;
+----
+0
+
+# Multi-node write transaction rejected with MESH_MULTI_NODE_WRITE and leaves state clean
+statement error
+BEGIN;
+INSERT INTO hub_remote.main.items VALUES (99, 99);
+INSERT INTO main.items VALUES (100, 100);
+COMMIT;
+----
+MESH_MULTI_NODE_WRITE
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*)::BIGINT FROM main.items WHERE id IN (99, 100);
+----
+0
+
+# Multi-batch (>4 MB) staged write via WRITE_STAGE + WRITE_COMMIT (batch = -1)
+statement ok
+CREATE TABLE main.big_items (id INTEGER, payload VARCHAR);
+
+statement ok
+INSERT INTO hub_remote.main.big_items
+SELECT i::INTEGER, repeat('x', 2000)
+FROM range(2500) t(i);
+
+query I
+SELECT count(*)::BIGINT FROM main.big_items;
+----
+2500
+
+query T
+SELECT count(*) >= 2 FROM _quack_mesh.write_log WHERE batch > 0;
+----
+true
+
+query T
+SELECT count(*) >= 1 FROM _quack_mesh.write_log WHERE batch = -1 AND rows = 2500;
+----
+true
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
+# Zero-arg restart restores attached mesh peer catalogs
+statement ok
+DETACH peer_x;
+
+statement ok
+CALL mesh_down();
+
+statement ok
+CALL mesh_up();
+
+query TT
+SELECT database_name, type FROM duckdb_databases() WHERE database_name = 'peer_x';
+----
+peer_x	mesh
+
+statement ok
+CALL mesh_down();
