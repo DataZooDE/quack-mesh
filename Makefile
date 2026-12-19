@@ -26,3 +26,11 @@ e2e: release
 		exit 1; \
 	fi
 	uv run --no-project --with pytest --with 'duckdb>=2.0' pytest test/e2e -v
+
+.PHONY: examples
+examples: release
+	./scripts/run_examples.sh
+
+.PHONY: check_docs
+check_docs: release
+	python3 scripts/check_doc_snippets.py
