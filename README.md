@@ -106,6 +106,8 @@ CALL mesh_approve('plant_17');
 
 Within one 5-second gossip cycle, `hub` discovers `plant_17`, computes the 2-hop Dijkstra route, and auto-attaches `plant_17` as a `TYPE mesh` catalog. Now run a federated join from `hub`:
 
+<p align="center"><img src="docs/assets/two-hop-query-flow.svg" alt="2-hop federated join execution: hub filters local sap.mara, pushes matnr IN keys through region relay to plant_17, pruning 100,000 mes.orders rows down to 4,000 streamed rows (80 KB)" width="880"></p>
+
 ```sql
 -- check:multi-node
 SELECT dest, path, round(cost, 1) AS cost, hops, reachable
