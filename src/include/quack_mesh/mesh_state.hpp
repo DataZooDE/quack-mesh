@@ -70,6 +70,7 @@ struct MeshLsaRecord {
 	string pubkey;
 	string prev_pubkey;
 	string sig;
+	string rotation_sig;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
 };
@@ -124,6 +125,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
 	int64_t key_rotated_at_ms = 0;
+	string key_rotation_sig;
 	string identity_fingerprint;
 
 	std::unordered_map<string, MeshPeerLink> links;

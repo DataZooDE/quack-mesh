@@ -513,7 +513,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS) {
 		Json payload = Json::parse(env.sql, nullptr, false);
 		if (payload.is_discarded() || !payload.is_object() || !payload.contains("node_id") ||
-		    !payload.contains("token_id") || !payload.contains("secret_nonce")) {
+		    !payload["node_id"].is_string() || !payload.contains("token_id") || !payload["token_id"].is_string() ||
+		    !payload.contains("secret_nonce") || !payload["secret_nonce"].is_string()) {
 			throw InvalidInputException("MESH_MALFORMED: invalid PAIR_STATUS payload");
 		}
 		const string joiner_id = payload["node_id"].get<string>();
@@ -679,8 +680,13 @@ void HandlePairHello(ClientContext &context, MeshInstanceState &state, const qua
 			throw InvalidInputException("MESH_PAIR_EXPIRED: invite token expired");
 		}
 		auto existing_pend = state.pending_peers.find(joiner_id);
-		if (existing_pend != state.pending_peers.end() && existing_pend->second.status == "REJECTED") {
-			throw InvalidInputException("MESH_PAIR_REJECTED: peer '%s' was rejected", joiner_id);
+		if (existing_pend != state.pending_peers.end()) {
+			if (existing_pend->second.pubkey != joiner_pub) {
+				throw InvalidInputException("MESH_PAIR_CONFLICT: pending peer '%s' pubkey mismatch", joiner_id);
+			}
+			if (existing_pend->second.status == "REJECTED") {
+				throw InvalidInputException("MESH_PAIR_REJECTED: peer '%s' was rejected", joiner_id);
+			}
 		}
 		const bool is_retry = existing_pend != state.pending_peers.end();
 		if (!is_retry) {

@@ -196,10 +196,16 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	string err_msg = try_route(primary_route, 1);
 	if (!err_msg.empty()) {
 		if (!IsRetryableMeshTransportError(err_msg)) {
+			gs->inflight_guard.reset();
 			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
 			}
-			throw InvalidInputException("%s", SanitizeMeshError(err_msg));
+			const string safe = SanitizeMeshError(err_msg);
+			if (err_msg.find("Transferred a partial file") != string::npos &&
+			    safe.find("MESH_STREAM_ABORTED") == string::npos) {
+				throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe);
+			}
+			throw InvalidInputException("%s", safe);
 		}
 
 		const string safe_err = SanitizeMeshError(err_msg);
@@ -221,19 +227,28 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 
 		string alt_err = try_route(alt_route, 2);
 		if (!alt_err.empty()) {
+			gs->inflight_guard.reset();
+			const string safe_alt = SanitizeMeshError(alt_err);
 			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", alt_err);
+				throw InvalidInputException("%s", safe_alt);
+			}
+			if (alt_err.find("Transferred a partial file") != string::npos ||
+			    alt_err.find("MESH_STREAM_ABORTED") != string::npos) {
+				if (safe_alt.find("MESH_STREAM_ABORTED") == string::npos) {
+					throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe_alt);
+				}
+				throw InvalidInputException("%s", safe_alt);
 			}
 			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
 			RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", alt_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-			                 alt_err, 2, 0);
+			                 safe_alt, 2, 0);
 			{
 				std::lock_guard<std::mutex> guard(state.mu);
 				state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0,
-				                         NowEpochMs() - gs->t0_ms, alt_err};
+				                         NowEpochMs() - gs->t0_ms, safe_alt};
 			}
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, alt_err);
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, safe_alt);
 		}
 	}
 
@@ -448,11 +463,16 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	string err_msg = try_route(primary_route, 1);
 	if (!err_msg.empty()) {
 		if (!IsRetryableMeshTransportError(err_msg)) {
+			gs->inflight_guard.reset();
 			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
 			}
-			gs->inflight_guard.reset();
-			throw InvalidInputException("%s", SanitizeMeshError(err_msg));
+			const string safe = SanitizeMeshError(err_msg);
+			if (err_msg.find("Transferred a partial file") != string::npos &&
+			    safe.find("MESH_STREAM_ABORTED") == string::npos) {
+				throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe);
+			}
+			throw InvalidInputException("%s", safe);
 		}
 		const string safe_err = SanitizeMeshError(err_msg);
 		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
@@ -470,16 +490,26 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 		}
 		string alt_err = try_route(alt_route, 2);
 		if (!alt_err.empty()) {
+			gs->inflight_guard.reset();
+			const string safe_alt = SanitizeMeshError(alt_err);
 			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
 				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", alt_err);
+				throw InvalidInputException("%s", safe_alt);
+			}
+			if (alt_err.find("Transferred a partial file") != string::npos ||
+			    alt_err.find("MESH_STREAM_ABORTED") != string::npos) {
+				if (safe_alt.find("MESH_STREAM_ABORTED") == string::npos) {
+					throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe_alt);
+				}
+				throw InvalidInputException("%s", safe_alt);
 			}
 			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
 			RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", alt_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-			                 alt_err, 2, 0);
+			                 safe_alt, 2, 0);
 			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0, NowEpochMs() - gs->t0_ms, alt_err};
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, alt_err);
+			state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0, NowEpochMs() - gs->t0_ms,
+			                         safe_alt};
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, safe_alt);
 		}
 	}
 	{

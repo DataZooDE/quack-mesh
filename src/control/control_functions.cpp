@@ -110,7 +110,9 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 		    }
 
 		    // 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS.
-		    const bool has_pending = !mesh.pending_peers.empty();
+		    const bool has_pending = std::any_of(
+		        mesh.pending_peers.begin(), mesh.pending_peers.end(),
+		        [](const auto &kv) { return kv.second.status == "PENDING"; });
 		    for (const auto &kv : mesh.invites) {
 			    const auto &inv = kv.second;
 			    if (inv.secret_nonce.empty() || now_ms >= inv.expires_ms) {
@@ -1273,12 +1275,19 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	if (!quack_mesh::GenerateEd25519KeyPair(*next_keys, err)) {
 		throw InternalException("mesh_rotate_key: Ed25519 keygen failed: %s", err);
 	}
+	const string new_pub_b64 =
+	    quack_mesh::Base64UrlEncode(next_keys->public_key.data(), next_keys->public_key.size());
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		string rot_sig;
+		if (state.identity_keys &&
+		    !quack_mesh::SignLsaRotation(state.node_id, new_pub_b64, state.identity_keys->private_key, rot_sig, err)) {
+			throw InternalException("mesh_rotate_key: rotation proof signing failed: %s", err);
+		}
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
 		state.key_rotated_at_ms = NowEpochMs();
-		state.identity_pubkey_b64 =
-		    quack_mesh::Base64UrlEncode(next_keys->public_key.data(), next_keys->public_key.size());
+		state.key_rotation_sig = std::move(rot_sig);
+		state.identity_pubkey_b64 = new_pub_b64;
 		state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(next_keys->public_key);
 		state.identity_keys = std::move(next_keys);
 	}

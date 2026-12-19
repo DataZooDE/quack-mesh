@@ -72,6 +72,14 @@ bool VerifyLsaFields(const std::string &node_id, int64_t epoch, int64_t seq, con
                      const std::string &prev_pubkey, const std::string &sig_b64url,
                      const std::string &verify_pubkey_b64url);
 
+/// Canonical payload `"rotate|<node_id>|<new_pubkey>"` signed by the old private key on `mesh_rotate_key()`.
+std::string LsaRotationCanonicalBytes(const std::string &node_id, const std::string &new_pubkey);
+bool SignLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                     const std::array<uint8_t, kEd25519PrivateKeyBytes> &old_private_key, std::string &sig_out,
+                     std::string &err);
+bool VerifyLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                       const std::string &rotation_sig_b64url, const std::string &old_pubkey_b64url);
+
 struct Lsa {
 	std::string node_id;
 	uint64_t epoch = 0;

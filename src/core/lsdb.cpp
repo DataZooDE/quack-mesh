@@ -364,6 +364,28 @@ bool VerifyLsaFields(const std::string &node_id, int64_t epoch, int64_t seq, con
 	return VerifyEd25519(verify_pubkey_b64url, msg, sig_b64url);
 }
 
+std::string LsaRotationCanonicalBytes(const std::string &node_id, const std::string &new_pubkey) {
+	return "rotate|" + node_id + "|" + new_pubkey;
+}
+
+bool SignLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                     const std::array<uint8_t, kEd25519PrivateKeyBytes> &old_private_key, std::string &sig_out,
+                     std::string &err) {
+	if (node_id.empty() || new_pubkey.empty()) {
+		err = "empty node_id or new_pubkey";
+		return false;
+	}
+	return SignEd25519(old_private_key, LsaRotationCanonicalBytes(node_id, new_pubkey), sig_out, err);
+}
+
+bool VerifyLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                       const std::string &rotation_sig_b64url, const std::string &old_pubkey_b64url) {
+	if (node_id.empty() || new_pubkey.empty() || rotation_sig_b64url.empty() || old_pubkey_b64url.empty()) {
+		return false;
+	}
+	return VerifyEd25519(old_pubkey_b64url, LsaRotationCanonicalBytes(node_id, new_pubkey), rotation_sig_b64url);
+}
+
 std::string EncodeLsaJson(const Lsa &lsa) {
 	return EncodeLsaJsonObj(lsa).dump();
 }

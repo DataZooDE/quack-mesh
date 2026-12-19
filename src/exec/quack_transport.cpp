@@ -51,6 +51,7 @@ bool IsRetryableMeshTransportError(const string &err_msg) {
 	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_QUERY_ERROR") != string::npos ||
 	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
 	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
+	    err_msg.find("Transferred a partial file") != string::npos ||
 	    err_msg.find("Constraint Error") != string::npos) {
 		return false;
 	}
