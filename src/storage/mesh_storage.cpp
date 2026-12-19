@@ -402,6 +402,10 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
 			throw InvalidInputException("%s", err_msg);
 		}
+		if (err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
+		    err_msg.find("Transferred a partial file") != string::npos) {
+			throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, err_msg);
+		}
 		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
 			throw InvalidInputException("%s", err_msg);
 		}
@@ -1340,6 +1344,13 @@ optional_ptr<SchemaCatalogEntry> MeshCatalog::LookupSchema(CatalogTransaction tr
 		return nullptr;
 	}
 	if (transaction.HasContext()) {
+		auto &state = GetMeshState(transaction.GetContext());
+		{
+			std::lock_guard<std::mutex> sguard(state.mu);
+			if (state.revocations.find(remote_node_id) != state.revocations.end()) {
+				throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", remote_node_id);
+			}
+		}
 		EnsureCatalogLoaded(transaction.GetContext(), sname);
 	}
 	std::lock_guard<std::mutex> guard(cache_mu);

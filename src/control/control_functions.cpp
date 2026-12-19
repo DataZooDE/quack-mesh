@@ -984,11 +984,6 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	DeleteLinkRow(*context.db, state, target_id);
 	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);
 	PublishSelfLsa(*context.db, state);
-	try {
-		Connection dconn(*context.db);
-		dconn.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(target_id));
-	} catch (...) {
-	}
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(target_id), Value("REVOKED")});

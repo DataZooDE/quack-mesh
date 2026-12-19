@@ -154,8 +154,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		}
 	}
 
-	// Prune expired remote LSAs (> 120s) and detach revoked peer catalogs
-	vector<string> revoked_ids;
+	// Prune expired remote LSAs (> 120s)
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		const int64_t now_ms = NowEpochMs();
@@ -168,20 +167,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 				++it;
 			}
 		}
-		for (const auto &kv : state.revocations) {
-			revoked_ids.push_back(kv.first);
-		}
 		RecomputeRoutingTableLocked(state);
-	}
-
-	for (const auto &rid : revoked_ids) {
-		if (DatabaseManager::Get(db).GetDatabase(Identifier(rid))) {
-			try {
-				Connection conn(db);
-				conn.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(rid));
-			} catch (...) {
-			}
-		}
 	}
 
 	const int64_t now_ms = NowEpochMs();
