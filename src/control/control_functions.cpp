@@ -183,13 +183,22 @@ void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector
 		    const string sid = sid_s.GetString();
 		    const string query = query_s.GetString();
 		    MeshAuthSession session;
+		    bool session_valid = false;
 		    {
 			    std::lock_guard<std::mutex> guard(mesh.mu);
 			    auto it = mesh.auth_sessions.find(sid);
-			    if (it == mesh.auth_sessions.end()) {
-				    return false;
+			    if (it != mesh.auth_sessions.end()) {
+				    session = it->second;
+				    if (session.kind == MeshAuthSession::Kind::LINK) {
+					    session_valid = mesh.revocations.find(session.id) == mesh.revocations.end() &&
+					                    mesh.links.find(session.id) != mesh.links.end();
+				    } else {
+					    session_valid = true;
+				    }
 			    }
-			    session = it->second;
+		    }
+		    if (!session_valid) {
+			    return false;
 		    }
 
 		    string wire;
@@ -197,17 +206,22 @@ void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector
 			    return false;
 		    }
 
+		    quack_mesh::Envelope env;
+		    string err;
+		    if (!quack_mesh::DecodeEnvelopeWire(wire, env, err)) {
+			    return false;
+		    }
+
 		    if (session.kind == MeshAuthSession::Kind::INVITE) {
-			    quack_mesh::Envelope env;
-			    string err;
-			    if (!quack_mesh::DecodeEnvelopeWire(wire, env, err)) {
-				    return false;
-			    }
 			    return env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO ||
 			           env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS;
 		    }
 
-		    return true;
+		    // HLD §8.2 Rule 2: caller link identity must match route[hop - 1].
+		    if (env.hop < 1 || env.hop >= env.route.size()) {
+			    return false;
+		    }
+		    return env.route[env.hop - 1] == session.id;
 	    });
 }
 
@@ -865,6 +879,16 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	return std::move(gs);
 }
 
+void EvictAuthSessionsLocked(MeshInstanceState &state, const string &id) {
+	for (auto it = state.auth_sessions.begin(); it != state.auth_sessions.end();) {
+		if (it->second.id == id) {
+			it = state.auth_sessions.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
 unique_ptr<FunctionData> MeshLinkDropBind(ClientContext &, TableFunctionBindInput &input,
                                           vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -882,6 +906,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, Ta
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state.links.erase(peer_id);
+		EvictAuthSessionsLocked(state, peer_id);
 	}
 	DeletePeerSecrets(context, state, peer_id);
 	DeleteLinkRow(*context.db, state, peer_id);
@@ -934,6 +959,7 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 		state.links.erase(target_id);
 		state.lsdb.erase(target_id);
 		state.pending_peers.erase(target_id);
+		EvictAuthSessionsLocked(state, target_id);
 	}
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);

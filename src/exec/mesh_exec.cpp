@@ -42,8 +42,8 @@ void CheckExpressionSafe(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr.Cast<FunctionExpression>();
 		const string lname = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
-		if (lname == "duckdb_secrets" || lname == "which_secret" || lname.rfind("mesh_", 0) == 0 ||
-		    lname.rfind("quack_", 0) == 0) {
+		if (lname == "duckdb_secrets" || lname == "duckdb_settings" || lname == "which_secret" ||
+		    lname.rfind("pragma_", 0) == 0 || lname.rfind("mesh_", 0) == 0 || lname.rfind("quack_", 0) == 0) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: function '%s' is forbidden via remote mesh_exec",
 			                            fn.FunctionName().GetIdentifierName());
 		}
@@ -60,7 +60,8 @@ void CheckTableRefSafe(TableRef &ref) {
 		const auto &qname = bt.GetQualifiedName();
 		const string lschema = StringUtil::Lower(qname.Schema().GetIdentifierName());
 		const string ltable = StringUtil::Lower(qname.Name().GetIdentifierName());
-		if (lschema == "_quack_mesh" || ltable.rfind("_quack_mesh", 0) == 0 || ltable == "duckdb_secrets") {
+		if (lschema == "_quack_mesh" || ltable.rfind("_quack_mesh", 0) == 0 || ltable == "duckdb_secrets" ||
+		    ltable == "duckdb_settings" || ltable.rfind("pragma_", 0) == 0) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: access to internal table '%s.%s' is forbidden",
 			                            qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName());
 		}

@@ -26,5 +26,50 @@ SELECT responder, hop FROM mesh_ping('hub', count := 2);
 hub	0
 hub	0
 
+# Link-caller binding & revoked-session eviction in quack_mesh_check_authorization
+statement ok
+CALL mesh_link_add('peer_a', 'quack:peer_a:9501', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok_peer_a_secret');
+
+query T
+SELECT quack_mesh_check_token('sess_a', 'tok_peer_a_secret', 'srv');
+----
+true
+
+# Ad-hoc SQL outside mesh_exec is denied
+query T
+SELECT quack_mesh_check_authorization('sess_a', 'SELECT * FROM _quack_mesh.config');
+----
+false
+
+# Spoofed route[hop-1] != session.id ('other_peer' != 'peer_a') is denied (HLD 8.2 Rule 2)
+query T
+SELECT quack_mesh_check_authorization(
+    'sess_a',
+    'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"other_peer","route":["other_peer","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+);
+----
+false
+
+# Matching route[hop-1] == 'peer_a' is allowed
+query T
+SELECT quack_mesh_check_authorization(
+    'sess_a',
+    'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+);
+----
+true
+
+# Revoking peer_a evicts existing auth_sessions
+statement ok
+CALL mesh_revoke('peer_a', reason := 'test');
+
+query T
+SELECT quack_mesh_check_authorization(
+    'sess_a',
+    'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+);
+----
+false
+
 statement ok
 CALL mesh_down();

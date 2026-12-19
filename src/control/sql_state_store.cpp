@@ -708,6 +708,13 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 						state.revoked_pubkeys.insert(pk);
 					}
 					state.links.erase(nid);
+					for (auto sit = state.auth_sessions.begin(); sit != state.auth_sessions.end();) {
+						if (sit->second.id == nid) {
+							sit = state.auth_sessions.erase(sit);
+						} else {
+							++sit;
+						}
+					}
 					revs_to_persist.emplace_back(nid, pk);
 				}
 			}
