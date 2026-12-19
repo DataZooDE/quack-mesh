@@ -265,3 +265,30 @@ TEST_CASE("LSDB JSON serialization matches HLD §6.3 LSA and LSDB_DELTA structur
 	REQUIRE_FALSE(DecodeLsaJson(R"({"node_id":"","epoch":1,"seq":1})", bad_lsa, err));
 	REQUIRE_FALSE(DecodeLsaJson(R"({"node_id":"x","epoch":-1,"seq":1})", bad_lsa, err));
 }
+
+TEST_CASE("LSA signing and authenticated key-rotation proof", "[lsdb][crit07]") {
+	Ed25519KeyPair k1, k2, k_evil;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(k1, err));
+	REQUIRE(GenerateEd25519KeyPair(k2, err));
+	REQUIRE(GenerateEd25519KeyPair(k_evil, err));
+
+	const std::string k1_b64 = Base64UrlEncode(k1.public_key.data(), k1.public_key.size());
+	const std::string k2_b64 = Base64UrlEncode(k2.public_key.data(), k2.public_key.size());
+	const std::string evil_b64 = Base64UrlEncode(k_evil.public_key.data(), k_evil.public_key.size());
+
+	// Legitimate rotation K1 -> K2: signed by K2, rotation proof signed by K1
+	std::string lsa_sig, rot_sig;
+	REQUIRE(SignLsaFields("plant_17", 1, 5, "[]", "cat", "st", k2_b64, k1_b64, k2.private_key, lsa_sig, err));
+	REQUIRE(SignLsaRotation("plant_17", k2_b64, k1.private_key, rot_sig, err));
+	REQUIRE(VerifyLsaFields("plant_17", 1, 5, "[]", "cat", "st", k2_b64, k1_b64, lsa_sig, k2_b64));
+	REQUIRE(VerifyLsaRotation("plant_17", k2_b64, rot_sig, k1_b64));
+
+	// Forged rotation K1 -> K_evil: attacker signs LSA with K_evil and rotation proof with K_evil (not K1)
+	std::string evil_lsa_sig, evil_rot_sig;
+	REQUIRE(SignLsaFields("plant_17", 1, 6, "[]", "cat", "st", evil_b64, k1_b64, k_evil.private_key, evil_lsa_sig, err));
+	REQUIRE(SignLsaRotation("plant_17", evil_b64, k_evil.private_key, evil_rot_sig, err));
+	REQUIRE(VerifyLsaFields("plant_17", 1, 6, "[]", "cat", "st", evil_b64, k1_b64, evil_lsa_sig, evil_b64));
+	REQUIRE_FALSE(VerifyLsaRotation("plant_17", evil_b64, evil_rot_sig, k1_b64));
+	REQUIRE_FALSE(VerifyLsaRotation("plant_17", evil_b64, rot_sig, k1_b64)); // reusing K1->K2 proof for K_evil fails
+}

@@ -167,15 +167,20 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
     else:
         raise AssertionError("hub did not discover plant_17")
 
-    # 1) Valid Keycloak JWT allowed on plant_17.mes.orders
-    cluster.node_sql("hub", f"SET mesh_principal_token = '{alice_jwt}'")
+    # 1) Valid Keycloak JWT allowed on plant_17.mes.orders (same session)
     cnt = cluster.node_sql(
-        "hub", "SELECT count(*)::BIGINT FROM plant_17.mes.orders WHERE matnr = 'MAT-000007'"
+        "hub",
+        f"SET mesh_principal_token = '{alice_jwt}';\n"
+        "SELECT count(*)::BIGINT FROM plant_17.mes.orders WHERE matnr = 'MAT-000007'",
     )["rows"][0][0]
     assert cnt == 20
 
     # 2) Restricted plant_17.hr.salaries denied by quack-oauth policy_table
-    denied = cluster.node_sql("hub", "SELECT count(*) FROM plant_17.hr.salaries", check=False)
+    denied = cluster.node_sql(
+        "hub",
+        f"SET mesh_principal_token = '{alice_jwt}';\nSELECT count(*) FROM plant_17.hr.salaries",
+        check=False,
+    )
     assert not denied["ok"] and "MESH_AUTHZ_DENIED" in denied["error"], denied
 
     # 3) Direct ad-hoc SQL over peer link cred denied (only mesh_exec allowed)
@@ -190,9 +195,11 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
     parts = alice_jwt.split(".")
     bad_sig = ("A" if parts[2][0] != "A" else "B") + parts[2][1:]
     tampered_jwt = f"{parts[0]}.{parts[1]}.{bad_sig}"
-    cluster.node_sql("hub", f"SET mesh_principal_token = '{tampered_jwt}'")
     bad_res = cluster.node_sql(
-        "hub", "SELECT count(*) FROM plant_17.mes.orders WHERE matnr = 'MAT-000007'", check=False
+        "hub",
+        f"SET mesh_principal_token = '{tampered_jwt}';\n"
+        "SELECT count(*) FROM plant_17.mes.orders WHERE matnr = 'MAT-000007'",
+        check=False,
     )
     assert not bad_res["ok"] and (
         "MESH_AUTHN_FAILED" in bad_res["error"] or "MESH_AUTHZ_DENIED" in bad_res["error"]
@@ -253,6 +260,7 @@ os._exit(0)
             node_id := 'hub',
             listen := 'quack:0.0.0.0:9520',
             advertise := 'quack:hub:9520',
+            auth_mode := 'mesh_key',
             ssl_cert_file := '/certs/hub.crt',
             ssl_key_file := '/certs/hub.key',
             ssl_ca_file := '/certs/ca.crt'
@@ -266,6 +274,7 @@ os._exit(0)
             node_id := 'relay',
             listen := 'quack:0.0.0.0:9522',
             advertise := 'quack:relay:9522',
+            auth_mode := 'mesh_key',
             ssl_cert_file := '/certs/relay.crt',
             ssl_key_file := '/certs/relay.key',
             ssl_ca_file := '/certs/ca.crt'
@@ -279,6 +288,7 @@ os._exit(0)
             node_id := 'plant_17',
             listen := 'quack:0.0.0.0:9521',
             advertise := 'quack:plant_17:9521',
+            auth_mode := 'mesh_key',
             ssl_cert_file := '/certs/plant_17.crt',
             ssl_key_file := '/certs/plant_17.key',
             ssl_ca_file := '/certs/ca.crt'

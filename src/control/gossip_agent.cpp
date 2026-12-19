@@ -1,6 +1,7 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_storage.hpp"
+#include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/lsdb.hpp"
 #include "quack_mesh/router.hpp"
@@ -34,7 +35,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 
 	vector<LinkSnapshot> links_snap;
 	string self_id;
-	quack_mesh::Ed25519KeyPair keys_copy;
+	std::shared_ptr<const quack_mesh::Ed25519KeyPair> keys_copy;
 	bool disable_ssl = true;
 	int64_t last_originated = 0;
 	{
@@ -72,17 +73,12 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		env.sql = std::to_string(ls.rx_cursor);
 
 		string err;
-		if (!quack_mesh::SignEnvelope(env, keys_copy.private_key, err)) {
+		if (!keys_copy || !quack_mesh::SignEnvelope(env, keys_copy->private_key, err)) {
 			continue;
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
 		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-		string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(ls.uri), SqlQuote(inner),
-		                              disable_ssl ? "true" : "false");
-		if (!ls.outbound_token.empty()) {
-			q += ", token=" + SqlQuote(ls.outbound_token);
-		}
-		q += ")";
+		const string q = BuildQuackQueryCall(ls.uri, inner, disable_ssl, ls.outbound_token);
 
 		const auto t0 = std::chrono::steady_clock::now();
 		bool ok = false;
@@ -150,7 +146,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 
 		if (have_link) {
 			try {
-				PersistLinkRow(db, state, updated_link);
+				UpdateLinkMetricsRow(db, state, updated_link);
 			} catch (...) {
 			}
 		}
@@ -184,7 +180,12 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 } // namespace
 
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) {
-	StopBackgroundGossipAgent(state);
+	std::lock_guard<std::mutex> lifecycle_guard(state.lifecycle_mu);
+	state.stop_gossip.store(true);
+	state.gossip_cv.notify_all();
+	if (state.gossip_thread.joinable()) {
+		state.gossip_thread.join();
+	}
 	if (state.listen.empty()) {
 		return;
 	}
@@ -204,7 +205,10 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return state.stop_gossip.load(); });
 		}
 		while (!state.stop_gossip.load()) {
-			GossipTick(db, state);
+			try {
+				GossipTick(db, state);
+			} catch (...) {
+			}
 			int64_t interval_ms = 5000;
 			{
 				std::lock_guard<std::mutex> guard(state.mu);
@@ -222,6 +226,7 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 }
 
 void StopBackgroundGossipAgent(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> lifecycle_guard(state.lifecycle_mu);
 	state.stop_gossip.store(true);
 	state.gossip_cv.notify_all();
 	if (state.gossip_thread.joinable()) {

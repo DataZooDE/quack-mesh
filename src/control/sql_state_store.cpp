@@ -1,4 +1,5 @@
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/quack_transport.hpp"
 
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
@@ -43,7 +44,7 @@ void ExecWriteSql(DatabaseInstance &db, MeshInstanceState &state, const string &
 	Connection conn(db);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
-		throw InvalidInputException("quack_mesh SQL state error: %s (SQL: %s)", res->GetError(), sql);
+		throw InvalidInputException("quack_mesh SQL state error: %s", SanitizeMeshError(res->GetError()));
 	}
 }
 
@@ -51,7 +52,7 @@ unique_ptr<QueryResult> ExecReadSql(DatabaseInstance &db, const string &sql) {
 	Connection conn(db);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
-		throw InvalidInputException("quack_mesh SQL read error: %s (SQL: %s)", res->GetError(), sql);
+		throw InvalidInputException("quack_mesh SQL read error: %s", SanitizeMeshError(res->GetError()));
 	}
 	return res;
 }
@@ -197,7 +198,18 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "config") +
 	                 " (node_id VARCHAR PRIMARY KEY, listen VARCHAR NOT NULL, advertise VARCHAR NOT NULL, "
 	                 "epoch BIGINT NOT NULL, pubkey VARCHAR NOT NULL, prev_pubkey VARCHAR, "
-	                 "auth_mode VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL)");
+	                 "auth_mode VARCHAR NOT NULL, created_at TIMESTAMP NOT NULL, "
+	                 "disable_ssl BOOLEAN NOT NULL DEFAULT true, ssl_cert_file VARCHAR, ssl_key_file VARCHAR, "
+	                 "ssl_ca_file VARCHAR, pull_interval_ms BIGINT NOT NULL DEFAULT 5000, "
+	                 "key_rotated_at_ms BIGINT NOT NULL DEFAULT 0)");
+	const string cfg_tbl = QualifiedMeshTable(state, "config");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS disable_ssl BOOLEAN DEFAULT true");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_cert_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_key_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS ssl_ca_file VARCHAR");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS pull_interval_ms BIGINT DEFAULT 5000");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS key_rotated_at_ms BIGINT DEFAULT 0");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS key_rotation_sig VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
@@ -226,7 +238,13 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "lsa") +
 	                 " (node_id VARCHAR PRIMARY KEY, epoch BIGINT NOT NULL, seq BIGINT NOT NULL, "
 	                 "links_json VARCHAR NOT NULL, catalog_digest VARCHAR NOT NULL, stats_digest VARCHAR NOT NULL, "
-	                 "pubkey VARCHAR NOT NULL, received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	                 "pubkey VARCHAR NOT NULL, sig VARCHAR DEFAULT '', received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
+	                 " ADD COLUMN IF NOT EXISTS sig VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
+	                 " ADD COLUMN IF NOT EXISTS rotation_sig VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "write_log") +
@@ -256,8 +274,9 @@ void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
 	                                        Identifier("quack_mesh_identity"));
 	secret->secret_map[Identifier("node_id")] = Value(state.node_id);
 	secret->secret_map[Identifier("public_key")] = Value(state.identity_pubkey_b64);
-	secret->secret_map[Identifier("private_key")] = Value(quack_mesh::Base64UrlEncode(
-	    state.identity_keys.private_key.data(), state.identity_keys.private_key.size()));
+	auto keys = SnapshotIdentityKeys(state);
+	secret->secret_map[Identifier("private_key")] = Value(
+	    keys ? quack_mesh::Base64UrlEncode(keys->private_key.data(), keys->private_key.size()) : string());
 	secret->redact_keys.insert(Identifier("private_key"));
 
 	auto &sm = SecretManager::Get(context);
@@ -349,14 +368,31 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms) {
 	const string tbl = QualifiedMeshTable(state, "config");
-	ExecWriteSql(db, state, "DELETE FROM " + tbl);
 	const string prev_sql = state.prev_identity_pubkey_b64.empty() ? "NULL" : SqlQuote(state.prev_identity_pubkey_b64);
+	const string cert_sql = state.ssl_cert_file.empty() ? "NULL" : SqlQuote(state.ssl_cert_file);
+	const string key_sql = state.ssl_key_file.empty() ? "NULL" : SqlQuote(state.ssl_key_file);
+	const string ca_sql = state.ssl_ca_file.empty() ? "NULL" : SqlQuote(state.ssl_ca_file);
 	const string sql = StringUtil::Format(
-	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at) "
-	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s)",
-	    tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
+	    "BEGIN TRANSACTION; DELETE FROM %s; "
+	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
+	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig) "
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s); COMMIT;",
+	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
-	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)));
+	    SqlQuote(state.auth_mode), SqlQuote(FormatEpochMsUtc(created_at_ms)),
+	    state.disable_ssl ? "true" : "false", cert_sql, key_sql, ca_sql,
+	    static_cast<long long>(state.pull_interval_ms), static_cast<long long>(state.key_rotated_at_ms),
+	    SqlQuote(state.key_rotation_sig));
+	ExecWriteSql(db, state, sql);
+}
+
+void UpdateLinkMetricsRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link) {
+	const string tbl = QualifiedMeshTable(state, "links");
+	const string last_ok_sql =
+	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
+	const string sql = StringUtil::Format(
+	    "UPDATE %s SET state = %s, rtt_ms = %f, mbps = %f, failures = %d, last_ok = %s WHERE peer_id = %s",
+	    tbl, SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql, SqlQuote(link.peer_id));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -433,12 +469,19 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa) {
 	const string tbl = QualifiedMeshTable(state, "lsa");
 	const string sql = StringUtil::Format(
-	    "INSERT OR REPLACE INTO %s "
-	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, received_at, rx_seq) "
-	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, TIMESTAMP %s, %lld)",
+	    "INSERT INTO %s "
+	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, sig, rotation_sig, received_at, rx_seq) "
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
+	    "ON CONFLICT (node_id) DO UPDATE SET "
+	    "epoch = excluded.epoch, seq = excluded.seq, links_json = excluded.links_json, "
+	    "catalog_digest = excluded.catalog_digest, stats_digest = excluded.stats_digest, "
+	    "pubkey = excluded.pubkey, sig = excluded.sig, rotation_sig = excluded.rotation_sig, "
+	    "received_at = excluded.received_at, rx_seq = excluded.rx_seq "
+	    "WHERE excluded.epoch > %s.epoch OR (excluded.epoch = %s.epoch AND excluded.seq > %s.seq)",
 	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
 	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
-	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq));
+	    SqlQuote(lsa.sig), SqlQuote(lsa.rotation_sig), SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)),
+	    static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
 	ExecWriteSql(db, state, sql);
 }
 
@@ -478,13 +521,16 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	auto cfg_res = ExecReadSql(
-	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode FROM " +
+	    db, "SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, "
+	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
+	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, '') FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
 		return false;
 	}
 
+	std::lock_guard<std::mutex> state_guard(state.mu);
 	state.node_id = cfg_chunk->GetValue(0, 0).ToString();
 	state.listen = cfg_chunk->GetValue(1, 0).ToString();
 	state.advertise = cfg_chunk->GetValue(2, 0).ToString();
@@ -492,17 +538,28 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.identity_pubkey_b64 = cfg_chunk->GetValue(4, 0).ToString();
 	state.prev_identity_pubkey_b64 = cfg_chunk->GetValue(5, 0).IsNull() ? "" : cfg_chunk->GetValue(5, 0).ToString();
 	state.auth_mode = cfg_chunk->GetValue(6, 0).ToString();
+	state.disable_ssl = cfg_chunk->GetValue(7, 0).GetValue<bool>();
+	state.ssl_cert_file = cfg_chunk->GetValue(8, 0).IsNull() ? "" : cfg_chunk->GetValue(8, 0).ToString();
+	state.ssl_key_file = cfg_chunk->GetValue(9, 0).IsNull() ? "" : cfg_chunk->GetValue(9, 0).ToString();
+	state.ssl_ca_file = cfg_chunk->GetValue(10, 0).IsNull() ? "" : cfg_chunk->GetValue(10, 0).ToString();
+	state.pull_interval_ms = std::max<int64_t>(200, cfg_chunk->GetValue(11, 0).GetValue<int64_t>());
+	state.key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
+	state.key_rotation_sig = cfg_chunk->GetValue(13, 0).IsNull() ? "" : cfg_chunk->GetValue(13, 0).ToString();
 
-	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, state.identity_keys)) {
+	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
+	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, *loaded_keys)) {
 		throw InvalidInputException(
 		    "mesh_up: found _quack_mesh.config for node '%s' but matching quack_mesh_identity secret is missing",
 		    state.node_id);
 	}
-	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
+	state.identity_keys = std::move(loaded_keys);
 
 	state.links.clear();
-	auto links_res = ExecReadSql(db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures FROM " +
-	                                     QualifiedMeshTable(state, "links"));
+	auto links_res = ExecReadSql(
+	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0) "
+	        "FROM " +
+	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
 			MeshPeerLink link;
@@ -514,6 +571,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.rtt_ms = chunk->GetValue(5, r).GetValue<double>();
 			link.mbps = chunk->GetValue(6, r).GetValue<double>();
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
+			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
 			state.links[link.peer_id] = std::move(link);
 		}
 	}
@@ -558,16 +616,24 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 
 	state.revocations.clear();
 	state.revoked_pubkeys.clear();
-	auto rev_res =
-	    ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey FROM " + QualifiedMeshTable(state, "revocations"));
+	state.revocation_records.clear();
+	auto rev_res = ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey, epoch_ms(revoked_at), reason, issuer_id, "
+	                               "issuer_sig FROM " +
+	                                   QualifiedMeshTable(state, "revocations"));
 	while (auto chunk = rev_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
-			const string nid = chunk->GetValue(0, r).ToString();
-			const string pk = chunk->GetValue(1, r).ToString();
-			state.revocations[nid] = pk;
-			if (!pk.empty()) {
-				state.revoked_pubkeys.insert(pk);
+			quack_mesh::RevocationRecord rev;
+			rev.revoked_node_id = chunk->GetValue(0, r).ToString();
+			rev.revoked_pubkey = chunk->GetValue(1, r).ToString();
+			rev.revoked_at_ms = chunk->GetValue(2, r).GetValue<int64_t>();
+			rev.reason = chunk->GetValue(3, r).ToString();
+			rev.issuer_id = chunk->GetValue(4, r).ToString();
+			rev.issuer_sig = chunk->GetValue(5, r).ToString();
+			state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+			if (!rev.revoked_pubkey.empty()) {
+				state.revoked_pubkeys.insert(rev.revoked_pubkey);
 			}
+			state.revocation_records.push_back(std::move(rev));
 		}
 	}
 
@@ -575,8 +641,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	int64_t max_rx = 0;
 	auto lsa_res = ExecReadSql(
 	    db,
-	    "SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, epoch_ms(received_at), rx_seq "
-	    "FROM " +
+	    "SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, COALESCE(sig, ''), "
+	    "COALESCE(rotation_sig, ''), epoch_ms(received_at), rx_seq FROM " +
 	        QualifiedMeshTable(state, "lsa"));
 	while (auto chunk = lsa_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -588,8 +654,10 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.catalog_digest = chunk->GetValue(4, r).ToString();
 			rec.stats_digest = chunk->GetValue(5, r).ToString();
 			rec.pubkey = chunk->GetValue(6, r).ToString();
-			rec.received_at_ms = chunk->GetValue(7, r).GetValue<int64_t>();
-			rec.rx_seq = chunk->GetValue(8, r).GetValue<int64_t>();
+			rec.sig = chunk->GetValue(7, r).ToString();
+			rec.rotation_sig = chunk->GetValue(8, r).ToString();
+			rec.received_at_ms = chunk->GetValue(9, r).GetValue<int64_t>();
+			rec.rx_seq = chunk->GetValue(10, r).GetValue<int64_t>();
 			max_rx = std::max(max_rx, rec.rx_seq);
 			if (rec.node_id == state.node_id) {
 				state.lsa_seq = std::max(state.lsa_seq, rec.seq);
@@ -641,10 +709,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	state.initialized = true;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		RecomputeRoutingTableLocked(state);
-	}
+	RecomputeRoutingTableLocked(state);
 	return true;
 }
 
@@ -747,6 +812,13 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		self_lsa.links_json = links_arr.dump();
 		self_lsa.pubkey = state.identity_pubkey_b64;
 		self_lsa.prev_pubkey = state.prev_identity_pubkey_b64;
+		self_lsa.rotation_sig = state.key_rotation_sig;
+		if (state.identity_keys) {
+			string sign_err;
+			quack_mesh::SignLsaFields(self_lsa.node_id, self_lsa.epoch, self_lsa.seq, self_lsa.links_json,
+			                          self_lsa.catalog_digest, self_lsa.stats_digest, self_lsa.pubkey,
+			                          self_lsa.prev_pubkey, state.identity_keys->private_key, self_lsa.sig, sign_err);
+		}
 		self_lsa.received_at_ms = now_ms;
 		self_lsa.rx_seq = state.next_rx_seq++;
 		state.lsdb[self_lsa.node_id] = self_lsa;
@@ -777,6 +849,8 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 		item["stats_digest"] = r.stats_digest;
 		item["pubkey"] = r.pubkey;
 		item["prev_pubkey"] = r.prev_pubkey;
+		item["sig"] = r.sig;
+		item["rotation_sig"] = r.rotation_sig;
 		item["rx_seq"] = r.rx_seq;
 		lsas.push_back(std::move(item));
 	}
@@ -821,6 +895,7 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 	}
 
 	vector<MeshLsaRecord> to_persist;
+	vector<MeshPeerLink> rotated_links_to_persist;
 	vector<quack_mesh::RevocationRecord> revs_to_persist;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -840,19 +915,20 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 
 				if (!rev.revoked_node_id.empty() &&
 				    state.revocations.find(rev.revoked_node_id) == state.revocations.end()) {
-					// If signed, verify against known issuer pubkey; if unsigned legacy format, still honour direct peer sync.
-					if (!rev.issuer_id.empty() && !rev.issuer_sig.empty()) {
-						string issuer_pub;
-						if (rev.issuer_id == state.node_id) {
-							issuer_pub = state.identity_pubkey_b64;
-						} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
-							issuer_pub = lit->second.pubkey;
-						} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
-							issuer_pub = lsit->second.pubkey;
-						}
-						if (!issuer_pub.empty() && !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
-							continue;
-						}
+					// [CRIT-08] Fail closed: require non-empty issuer_id, issuer_sig, known issuer_pub, and valid sig.
+					if (rev.issuer_id.empty() || rev.issuer_sig.empty()) {
+						continue;
+					}
+					string issuer_pub;
+					if (rev.issuer_id == state.node_id) {
+						issuer_pub = state.identity_pubkey_b64;
+					} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
+						issuer_pub = lit->second.pubkey;
+					} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
+						issuer_pub = lsit->second.pubkey;
+					}
+					if (issuer_pub.empty() || !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
+						continue;
 					}
 					state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
 					if (!rev.revoked_pubkey.empty()) {
@@ -890,7 +966,10 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				rec.stats_digest = item.value("stats_digest", string());
 				rec.pubkey = item["pubkey"].get<string>();
 				rec.prev_pubkey = item.value("prev_pubkey", string());
-				if (rec.node_id.empty() || state.revocations.find(rec.node_id) != state.revocations.end() ||
+				rec.sig = item.value("sig", string());
+				rec.rotation_sig = item.value("rotation_sig", string());
+				if (rec.node_id.empty() || rec.node_id == state.node_id || rec.sig.empty() ||
+				    state.revocations.find(rec.node_id) != state.revocations.end() ||
 				    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
 					continue;
 				}
@@ -899,6 +978,29 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 					if (rec.epoch < cur_it->second.epoch ||
 					    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
 						continue;
+					}
+				}
+				// [CRIT-07] Verify LSA signature against rec.pubkey; if pubkey changed from known_pub,
+				// require valid rotation_sig signed by known_pub over "rotate|<node_id>|<new_pubkey>".
+				if (!quack_mesh::VerifyLsaFields(rec.node_id, rec.epoch, rec.seq, rec.links_json, rec.catalog_digest,
+				                                 rec.stats_digest, rec.pubkey, rec.prev_pubkey, rec.sig, rec.pubkey)) {
+					continue;
+				}
+				auto lit = state.links.find(rec.node_id);
+				string known_pub;
+				if (lit != state.links.end() && !lit->second.pubkey.empty()) {
+					known_pub = lit->second.pubkey;
+				} else if (cur_it != state.lsdb.end() && !cur_it->second.pubkey.empty()) {
+					known_pub = cur_it->second.pubkey;
+				}
+				if (!known_pub.empty() && rec.pubkey != known_pub) {
+					if (rec.prev_pubkey != known_pub || rec.rotation_sig.empty() ||
+					    !quack_mesh::VerifyLsaRotation(rec.node_id, rec.pubkey, rec.rotation_sig, known_pub)) {
+						continue;
+					}
+					if (lit != state.links.end()) {
+						lit->second.pubkey = rec.pubkey;
+						rotated_links_to_persist.push_back(lit->second);
 					}
 				}
 				rec.received_at_ms = now_ms;
@@ -917,6 +1019,9 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 	}
 	for (const auto &rec : to_persist) {
 		PersistLsaRow(db, state, rec);
+	}
+	for (const auto &link : rotated_links_to_persist) {
+		PersistLinkRow(db, state, link);
 	}
 }
 
@@ -1012,32 +1117,17 @@ bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &
 		prev_pubkey_out = state.prev_identity_pubkey_b64;
 		return !pubkey_out.empty();
 	}
-	auto lsit = state.lsdb.find(node_id);
-	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
-		pubkey_out = lsit->second.pubkey;
-		prev_pubkey_out = lsit->second.prev_pubkey;
-		return true;
-	}
+	// [CRIT-07] Prefer locally pinned state.links pubkeys BEFORE state.lsdb; no links_json fallback.
 	auto lit = state.links.find(node_id);
 	if (lit != state.links.end() && !lit->second.pubkey.empty()) {
 		pubkey_out = lit->second.pubkey;
 		return true;
 	}
-	// Also check links_json inside LSAs (for newly joined peers whose peer LSA hasn't arrived yet)
-	for (const auto &kv : state.lsdb) {
-		Json arr = Json::parse(kv.second.links_json, nullptr, false);
-		if (!arr.is_array()) {
-			continue;
-		}
-		for (const auto &el : arr) {
-			if (el.is_object() && el.value("peer_id", string()) == node_id) {
-				const string pk = el.value("pubkey", string());
-				if (!pk.empty()) {
-					pubkey_out = pk;
-					return true;
-				}
-			}
-		}
+	auto lsit = state.lsdb.find(node_id);
+	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
+		pubkey_out = lsit->second.pubkey;
+		prev_pubkey_out = lsit->second.prev_pubkey;
+		return true;
 	}
 	return false;
 }

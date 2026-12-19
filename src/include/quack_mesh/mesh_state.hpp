@@ -69,6 +69,8 @@ struct MeshLsaRecord {
 	string stats_digest;
 	string pubkey;
 	string prev_pubkey;
+	string sig;
+	string rotation_sig;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
 };
@@ -93,12 +95,15 @@ struct MeshLastQueryInfo {
 struct MeshInstanceState : public ObjectCacheEntry {
 	~MeshInstanceState() override;
 
-	std::mutex mu;
+	mutable std::mutex mu;
 	std::mutex db_write_mu;
+	std::mutex lifecycle_mu;
 
 	bool initialized = false;
 	bool serving = false;
 	bool disable_ssl = true;
+	string ssl_cert_file;
+	string ssl_key_file;
 	string ssl_ca_file;
 
 	string state_catalog;
@@ -116,9 +121,11 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	string auth_mode = "mesh_key";
 	string server_internal_token;
 
-	quack_mesh::Ed25519KeyPair identity_keys;
+	std::shared_ptr<const quack_mesh::Ed25519KeyPair> identity_keys;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
+	int64_t key_rotated_at_ms = 0;
+	string key_rotation_sig;
 	string identity_fingerprint;
 
 	std::unordered_map<string, MeshPeerLink> links;
@@ -160,6 +167,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 MeshInstanceState &GetMeshState(DatabaseInstance &db);
 MeshInstanceState &GetMeshState(ClientContext &context);
 
+/// Returns a thread-safe snapshot of the node's Ed25519 identity keypair under `state.mu`.
+inline std::shared_ptr<const quack_mesh::Ed25519KeyPair> SnapshotIdentityKeys(const MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	return state.identity_keys;
+}
+
 int64_t NowEpochMs();
 string FormatEpochMsUtc(int64_t ms);
 string SqlQuote(const string &val);
@@ -186,6 +199,7 @@ void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, cons
 /// SQL table persistence helpers (serialized via state.db_write_mu).
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms);
 void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
+void UpdateLinkMetricsRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
 void DeleteLinkRow(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
 void PersistInviteRow(DatabaseInstance &db, MeshInstanceState &state, const MeshInviteRecord &inv);
 void UpdateInviteRemainingUses(DatabaseInstance &db, MeshInstanceState &state, const string &token_id,

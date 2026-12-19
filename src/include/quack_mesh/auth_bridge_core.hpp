@@ -32,6 +32,9 @@ struct AuthzDecision {
 /// Allows `UPDATE ... SET ...` and ignores keywords inside string literals or comments.
 SqlGuardResult CheckRemoteMeshSqlAllowed(const std::string &sql);
 
+/// Returns true if a lower-cased function name is forbidden in remote `mesh_exec` queries.
+bool IsForbiddenRemoteMeshFunction(const std::string &lower_name);
+
 /// Builds `SELECT quack_oauth_check_token('<escaped_jwt>')` for owner-side token validation.
 bool BuildQuackOAuthVerifySql(const std::string &jwt, std::string &sql_out, std::string &err);
 

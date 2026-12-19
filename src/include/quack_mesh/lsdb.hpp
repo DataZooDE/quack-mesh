@@ -54,6 +54,32 @@ bool VerifyRevocationSignature(const RevocationRecord &rev,
                                const std::array<uint8_t, kEd25519PublicKeyBytes> &issuer_pubkey);
 bool VerifyRevocationSignature(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url);
 
+/// Canonical compact JSON over LSA fields (`node_id`, `epoch`, `seq`, `links_json`, `catalog_digest`,
+/// `stats_digest`, `pubkey`, `prev_pubkey`) for Ed25519 signing/verification.
+std::string LsaCanonicalBytes(const std::string &node_id, int64_t epoch, int64_t seq, const std::string &links_json,
+                              const std::string &catalog_digest, const std::string &stats_digest,
+                              const std::string &pubkey, const std::string &prev_pubkey);
+
+/// Signs canonical LSA bytes using the node's Ed25519 private key.
+bool SignLsaFields(const std::string &node_id, int64_t epoch, int64_t seq, const std::string &links_json,
+                   const std::string &catalog_digest, const std::string &stats_digest, const std::string &pubkey,
+                   const std::string &prev_pubkey, const std::array<uint8_t, kEd25519PrivateKeyBytes> &private_key,
+                   std::string &sig_out, std::string &err);
+
+/// Verifies an LSA signature against `pubkey_b64url`.
+bool VerifyLsaFields(const std::string &node_id, int64_t epoch, int64_t seq, const std::string &links_json,
+                     const std::string &catalog_digest, const std::string &stats_digest, const std::string &pubkey,
+                     const std::string &prev_pubkey, const std::string &sig_b64url,
+                     const std::string &verify_pubkey_b64url);
+
+/// Canonical payload `"rotate|<node_id>|<new_pubkey>"` signed by the old private key on `mesh_rotate_key()`.
+std::string LsaRotationCanonicalBytes(const std::string &node_id, const std::string &new_pubkey);
+bool SignLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                     const std::array<uint8_t, kEd25519PrivateKeyBytes> &old_private_key, std::string &sig_out,
+                     std::string &err);
+bool VerifyLsaRotation(const std::string &node_id, const std::string &new_pubkey,
+                       const std::string &rotation_sig_b64url, const std::string &old_pubkey_b64url);
+
 struct Lsa {
 	std::string node_id;
 	uint64_t epoch = 0;

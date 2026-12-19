@@ -84,6 +84,28 @@ TEST_CASE("Remote SQL guard blocks _quack_mesh access, control functions, and ad
 	REQUIRE_FALSE(CheckRemoteMeshSqlAllowed("SELECT /* unterminated").allowed);
 	REQUIRE_FALSE(CheckRemoteMeshSqlAllowed("SELECT * FROM \"unterminated").allowed);
 	REQUIRE_FALSE(CheckRemoteMeshSqlAllowed("SELECT 'x\\' ; ATTACH 'evil.db'").allowed);
+
+	// CRIT-09: Block file/external/meta/nested-query/setting/env functions
+	const std::vector<std::string> crit09_blocked = {
+	    "SELECT * FROM read_text('/etc/passwd')",
+	    "SELECT * FROM read_blob('/etc/passwd')",
+	    "SELECT * FROM read_csv_auto('/tmp/x.csv')",
+	    "SELECT * FROM read_json('/tmp/x.json')",
+	    "SELECT * FROM read_parquet('/tmp/x.parquet')",
+	    "SELECT * FROM parquet_scan('/tmp/x.parquet')",
+	    "SELECT * FROM glob('/etc/*')",
+	    "SELECT * FROM query('SELECT 1')",
+	    "SELECT * FROM query_table('main', 't')",
+	    "SELECT current_setting('mesh_principal_token')",
+	    "SELECT getenv('HOME')",
+	    "SELECT * FROM duckdb_secrets()",
+	    "SELECT * FROM duckdb_settings()",
+	};
+	for (const auto &sql : crit09_blocked) {
+		auto res = CheckRemoteMeshSqlAllowed(sql);
+		REQUIRE_FALSE(res.allowed);
+		REQUIRE(res.code == "MESH_AUTHZ_DENIED");
+	}
 }
 
 TEST_CASE("quack-oauth SQL builders and mesh_key fallback evaluation", "[auth_bridge][oauth]") {

@@ -6,6 +6,8 @@
 
 namespace quack_mesh {
 
+bool IsForbiddenRemoteMeshFunction(const std::string &lower_name);
+
 namespace {
 
 std::string ToLowerAscii(const std::string &s) {
@@ -29,35 +31,12 @@ bool IsForbiddenIdentifierAlways(const std::string &lower) {
 	if (lower == "_quack_mesh") {
 		return true;
 	}
-	if (lower.rfind("pragma_", 0) == 0) {
-		return true;
+	if (lower == "query") {
+		// Checked specifically as a function call in IsForbiddenRemoteMeshFunction / AST guard
+		// so legitimate column names like `SELECT query FROM ...` are not blocked.
+		return false;
 	}
-	static constexpr const char *kForbidden[] = {
-	    "mesh_up",
-	    "mesh_down",
-	    "mesh_invite",
-	    "mesh_join",
-	    "mesh_pending",
-	    "mesh_approve",
-	    "mesh_reject",
-	    "mesh_revoke",
-	    "mesh_rotate_key",
-	    "mesh_link_add",
-	    "mesh_link_drop",
-	    "mesh_doctor",
-	    "quack_serve",
-	    "quack_stop",
-	    "duckdb_secrets",
-	    "duckdb_settings",
-	    "quack_oauth_check_token",
-	    "quack_oauth_check_authorization",
-	};
-	for (const char *name : kForbidden) {
-		if (lower == name) {
-			return true;
-		}
-	}
-	return false;
+	return IsForbiddenRemoteMeshFunction(lower);
 }
 
 bool IsForbiddenStatementStarter(const std::string &lower) {
@@ -97,6 +76,31 @@ std::string EscapeSingleQuoted(const std::string &s) {
 }
 
 } // namespace
+
+bool IsForbiddenRemoteMeshFunction(const std::string &lower_name) {
+	if (lower_name == "mesh_bloom_contains") {
+		return false;
+	}
+	if (lower_name.rfind("pragma_", 0) == 0 || lower_name.rfind("mesh_", 0) == 0 ||
+	    lower_name.rfind("quack_", 0) == 0 || lower_name.rfind("read_csv", 0) == 0 ||
+	    lower_name.rfind("read_json", 0) == 0 || lower_name.rfind("read_ndjson", 0) == 0 ||
+	    lower_name.rfind("read_parquet", 0) == 0 || lower_name.rfind("read_text", 0) == 0 ||
+	    lower_name.rfind("read_blob", 0) == 0 || lower_name.rfind("duckdb_", 0) == 0) {
+		return true;
+	}
+	static constexpr const char *kForbidden[] = {
+	    "which_secret", "parquet_scan", "csv_scan", "json_scan", "ndjson_scan", "sqlite_scan",
+	    "sqlite_attach", "postgres_scan", "postgres_attach", "mysql_scan", "iceberg_scan", "delta_scan",
+	    "glob", "query", "query_table", "current_setting", "getenv", "sniff_csv",
+	    "http_get", "http_post", "http_put", "http_delete",
+	};
+	for (const char *name : kForbidden) {
+		if (lower_name == name) {
+			return true;
+		}
+	}
+	return false;
+}
 
 std::string AuthModeToString(AuthMode mode) {
 	return (mode == AuthMode::QUACK_OAUTH) ? "quack_oauth" : "mesh_key";
@@ -258,7 +262,12 @@ SqlGuardResult CheckRemoteMeshSqlAllowed(const std::string &sql) {
 				return {false, "MESH_AUTHZ_DENIED", "unterminated or empty quoted identifier in remote SQL"};
 			}
 			const std::string lower = ToLowerAscii(ident);
-			if (IsForbiddenIdentifierAlways(lower)) {
+			size_t look = i;
+			while (look < n && std::isspace(static_cast<unsigned char>(sql[look]))) {
+				++look;
+			}
+			const bool is_call = (look < n && sql[look] == '(');
+			if (IsForbiddenIdentifierAlways(lower) || (is_call && IsForbiddenRemoteMeshFunction(lower))) {
 				return {false, "MESH_AUTHZ_DENIED", "forbidden identifier in remote SQL: " + lower};
 			}
 			if (at_statement_start && IsForbiddenStatementStarter(lower)) {
@@ -277,7 +286,12 @@ SqlGuardResult CheckRemoteMeshSqlAllowed(const std::string &sql) {
 				++i;
 			}
 			const std::string lower = ToLowerAscii(sql.substr(start, i - start));
-			if (IsForbiddenIdentifierAlways(lower)) {
+			size_t look = i;
+			while (look < n && std::isspace(static_cast<unsigned char>(sql[look]))) {
+				++look;
+			}
+			const bool is_call = (look < n && sql[look] == '(');
+			if (IsForbiddenIdentifierAlways(lower) || (is_call && IsForbiddenRemoteMeshFunction(lower))) {
 				return {false, "MESH_AUTHZ_DENIED", "forbidden identifier in remote SQL: " + lower};
 			}
 			if (at_statement_start && IsForbiddenStatementStarter(lower)) {
