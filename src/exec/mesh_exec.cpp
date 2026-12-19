@@ -955,7 +955,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	// Streaming path (relay OR owner QUERY)
 	gs->stream_conn = make_uniq<Connection>(*context.db);
 	if (bind.is_relay) {
-		gs->stream_conn->Query("SET http_retries = 0; SET http_timeout = 10;");
+		gs->stream_conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
 	}
 	auto res = gs->stream_conn->Submit(bind.downstream_sql);
 	if (res->HasError()) {
@@ -1571,7 +1571,7 @@ SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const
                            const string &qid, int64_t batch, int64_t timeout_ms) {
 	const string exec_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
 	auto conn = make_uniq<Connection>(db);
-	conn->Query("SET http_retries = 0; SET http_timeout = 10;");
+	conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
 	auto res = conn->Submit(exec_sql);
 	if (res->HasError()) {
 		throw InvalidInputException("%s", res->GetError());
