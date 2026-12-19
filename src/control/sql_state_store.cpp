@@ -1364,18 +1364,22 @@ void StartMdnsService(MeshInstanceState &state) {
 		uint16_t parsed_port = 9494;
 		string parsed_host;
 		string perr;
-		if (!state.advertise.empty() && quack_mesh::ParseQuackHostPort(state.advertise, parsed_host, parsed_port, perr)) {
-			cfg.service_port = parsed_port;
-			if (!parsed_host.empty() && parsed_host != "0.0.0.0" && parsed_host != "127.0.0.1" &&
-			    parsed_host != "localhost") {
+		auto try_set_ipv4 = [&](const string &host) {
+			if (!host.empty() && host != "0.0.0.0" && host != "127.0.0.1" && host != "localhost") {
 				in_addr addr4{};
-				if (::inet_pton(AF_INET, parsed_host.c_str(), &addr4) == 1) {
-					cfg.ip_address = parsed_host;
+				if (::inet_pton(AF_INET, host.c_str(), &addr4) == 1) {
+					cfg.ip_address = host;
+					cfg.bind_interface = host;
 				}
 			}
+		};
+		if (!state.advertise.empty() && quack_mesh::ParseQuackHostPort(state.advertise, parsed_host, parsed_port, perr)) {
+			cfg.service_port = parsed_port;
+			try_set_ipv4(parsed_host);
 		} else if (!state.listen.empty() &&
 		           quack_mesh::ParseQuackHostPort(state.listen, parsed_host, parsed_port, perr)) {
 			cfg.service_port = parsed_port;
+			try_set_ipv4(parsed_host);
 		}
 		if (cfg.ip_address.empty()) {
 			cfg.ip_address = quack_mesh::MdnsService::DetectLocalIpv4();

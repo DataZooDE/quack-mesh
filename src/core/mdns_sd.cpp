@@ -468,7 +468,8 @@ std::string MdnsService::DetectLocalIpv4() {
 	if (getifaddrs(&ifaddr) != 0 || ifaddr == nullptr) {
 		return "127.0.0.1";
 	}
-	std::string best = "127.0.0.1";
+	std::string preferred;
+	std::string fallback;
 	for (ifaddrs *ifa = ifaddr; ifa != nullptr; ifa = ifa->ifa_next) {
 		if (ifa->ifa_addr == nullptr || ifa->ifa_addr->sa_family != AF_INET) {
 			continue;
@@ -478,13 +479,24 @@ std::string MdnsService::DetectLocalIpv4() {
 		}
 		const auto *a = reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
 		char buf[INET_ADDRSTRLEN] = {};
-		if (inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf)) != nullptr) {
-			best = std::string(buf);
+		if (inet_ntop(AF_INET, &a->sin_addr, buf, sizeof(buf)) == nullptr) {
+			continue;
+		}
+		const bool is_lan_mcast =
+		    (ifa->ifa_flags & IFF_MULTICAST) != 0 && (ifa->ifa_flags & IFF_POINTOPOINT) == 0;
+		if (is_lan_mcast) {
+			preferred = std::string(buf);
 			break;
+		}
+		if (fallback.empty()) {
+			fallback = std::string(buf);
 		}
 	}
 	freeifaddrs(ifaddr);
-	return best;
+	if (!preferred.empty()) {
+		return preferred;
+	}
+	return fallback.empty() ? "127.0.0.1" : fallback;
 }
 
 MdnsService::MdnsService(MdnsConfig config, ClockFn clock) : config_(std::move(config)), clock_(std::move(clock)) {
