@@ -1,0 +1,75 @@
+# name: test/sql/m2_routing_failover.test
+# description: QM-7/8/9 mesh_nodes, mesh_links, mesh_routes, mesh_trace, mesh_last_query_info, mesh_rotate_key
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 2 SECOND);
+
+# mesh_nodes() lists local node and reachable status
+query TT
+SELECT node, reachable FROM mesh_nodes() WHERE node = 'hub';
+----
+hub	true
+
+# Add two links and verify mesh_links() and mesh_routes()
+statement ok
+CALL mesh_link_add('region_south', 'quack:region_south:9502', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok_rs');
+
+query TT
+SELECT peer_id, state FROM mesh_links() WHERE peer_id = 'region_south';
+----
+region_south	UP
+
+query TIT
+SELECT dest, hops, reachable FROM mesh_routes() WHERE dest = 'region_south';
+----
+region_south	1	true
+
+# Self-query via attached mesh catalog populates mesh_last_query_info() and mesh_trace(qid)
+statement ok
+CREATE TABLE main.orders (id INTEGER, qty DOUBLE);
+
+statement ok
+INSERT INTO main.orders VALUES (1, 10.0), (2, 20.0);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_remote (TYPE mesh);
+
+query I
+SELECT count(*)::BIGINT FROM hub_remote.main.orders;
+----
+2
+
+query T
+SELECT count(*) >= 1 FROM mesh_last_query_info() WHERE rows >= 0;
+----
+true
+
+query T
+SELECT count(*) >= 1 FROM mesh_trace((SELECT qid FROM mesh_last_query_info() LIMIT 1));
+----
+true
+
+# mesh_rotate_key() rotates keypair while preserving prev_pubkey in _quack_mesh.config
+statement ok
+CREATE TEMP TABLE _before_key AS SELECT pubkey FROM _quack_mesh.config;
+
+statement ok
+CALL mesh_rotate_key();
+
+query T
+SELECT c.pubkey <> b.pubkey AND c.prev_pubkey = b.pubkey
+FROM _quack_mesh.config c, _before_key b;
+----
+true
+
+# Queries still work after key rotation
+query I
+SELECT count(*)::BIGINT FROM hub_remote.main.orders;
+----
+2
+
+statement ok
+CALL mesh_down();
