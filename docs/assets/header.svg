@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="210" viewBox="0 0 960 210" role="img" aria-label="quack_mesh connects Cloud Hub, Region Relay, and Plant 17 over Quack: SQL fragments flow right and reduced semi-join chunks stream back">
+  <title>quack_mesh: Multi-hop peer-to-peer DuckDB mesh over Quack</title>
+  <!-- DataZoo / erpl design system: warm cream, 2px black borders, 6px corners, gold highlights, teal links, dark terminal center -->
+  <rect x="1" y="1" width="958" height="208" rx="8" fill="#FFF8E1" stroke="#000000" stroke-width="2"/>
+  <g font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1A1A1A">
+    <!-- Cloud Hub (Coordinator) -->
+    <g stroke="#000000" stroke-width="2">
+      <rect x="20" y="24" width="176" height="162" rx="8" fill="#FFFDE7"/>
+      <rect x="20" y="24" width="176" height="32" rx="8" fill="#FDD835"/>
+      <rect x="20" y="46" width="176" height="10" fill="#FDD835" stroke="none"/>
+      <line x1="20" y1="56" x2="196" y2="56" stroke="#000000" stroke-width="2"/>
+    </g>
+    <text x="108" y="45" text-anchor="middle">Cloud Hub</text>
+    <g font-weight="500" font-size="11.5" fill="#333333">
+      <text x="108" y="78" text-anchor="middle">Coordinator</text>
+      <text x="108" y="98" text-anchor="middle" font-family="SF Mono, Consolas, Menlo, monospace">hub.sap.mara</text>
+      <text x="108" y="120" text-anchor="middle">Ed25519 + OAuth</text>
+      <text x="108" y="140" text-anchor="middle">Dijkstra + Coster</text>
+      <text x="108" y="162" text-anchor="middle" font-family="SF Mono, Consolas, Menlo, monospace" fill="#00695C">CALL mesh_up()</text>
+    </g>
+
+    <!-- Link 1: Hub <-> Region -->
+    <path d="M204 82 H276" stroke="#00897B" stroke-width="3" fill="none"/>
+    <path d="M274 75 L288 82 L274 89 Z" fill="#00897B"/>
+    <text x="246" y="70" text-anchor="middle" font-size="10.5" fill="#00695C" font-family="SF Mono, Consolas, Menlo, monospace">mesh_exec</text>
+    <path d="M288 128 H216" stroke="#E65100" stroke-width="2.5" stroke-dasharray="5,3" fill="none"/>
+    <path d="M218 121 L204 128 L218 135 Z" fill="#E65100"/>
+    <text x="246" y="148" text-anchor="middle" font-size="10.5" fill="#BF360C" font-family="SF Mono, Consolas, Menlo, monospace">chunks</text>
+
+    <!-- Center Terminal: SQL + Semi-join result -->
+    <rect x="296" y="24" width="368" height="162" rx="10" fill="#0D1117" stroke="#000000" stroke-width="2"/>
+    <rect x="297" y="25" width="366" height="24" rx="9" fill="#161B22"/>
+    <rect x="297" y="40" width="366" height="9" fill="#161B22"/>
+    <circle cx="312" cy="37" r="5" fill="#FF5F56"/><circle cx="328" cy="37" r="5" fill="#FFBD2E"/><circle cx="344" cy="37" r="5" fill="#27C93F"/>
+    <text x="480" y="41" text-anchor="middle" font-size="11" font-weight="600" fill="#8B949E" font-family="SF Mono, Consolas, Menlo, monospace">DuckDB SQL (2-hop federated join)</text>
+    <g font-family="SF Mono, Consolas, Menlo, monospace" font-size="11.5" font-weight="400">
+      <text x="310" y="68" fill="#7EE787">SELECT m.matnr, sum(o.qty)</text>
+      <text x="310" y="85" fill="#7EE787">FROM   plant_17.mes.orders o</text>
+      <text x="310" y="102" fill="#7EE787">JOIN   hub.sap.mara m USING (matnr)</text>
+      <text x="310" y="119" fill="#79C0FF">WHERE  m.mtart = 'FERT' GROUP BY ALL;</text>
+      <line x1="310" y1="130" x2="650" y2="130" stroke="#30363D" stroke-width="1"/>
+      <text x="310" y="148" fill="#FFF100" font-weight="700">Strategy: RUNTIME_IN_FILTER (20 keys)</text>
+      <text x="310" y="167" fill="#E6EDF3">4,000 / 100,000 rows · 80 KB · 2 hops</text>
+    </g>
+
+    <!-- Link 2: Region <-> Plant 17 -->
+    <path d="M672 82 H744" stroke="#00897B" stroke-width="3" fill="none"/>
+    <path d="M742 75 L756 82 L742 89 Z" fill="#00897B"/>
+    <text x="714" y="70" text-anchor="middle" font-size="10.5" fill="#00695C" font-family="SF Mono, Consolas, Menlo, monospace">relay</text>
+    <path d="M756 128 H684" stroke="#E65100" stroke-width="2.5" stroke-dasharray="5,3" fill="none"/>
+    <path d="M686 121 L672 128 L686 135 Z" fill="#E65100"/>
+    <text x="714" y="148" text-anchor="middle" font-size="10.5" fill="#BF360C" font-family="SF Mono, Consolas, Menlo, monospace">stream</text>
+
+    <!-- Region Relay + Plant 17 -->
+    <g stroke="#000000" stroke-width="2">
+      <rect x="764" y="24" width="176" height="68" rx="8" fill="#FFFDE7"/>
+      <rect x="764" y="24" width="176" height="26" rx="8" fill="#FDD835"/>
+      <rect x="764" y="42" width="176" height="8" fill="#FDD835" stroke="none"/>
+      <line x1="764" y1="50" x2="940" y2="50" stroke="#000000" stroke-width="2"/>
+    </g>
+    <text x="852" y="42" text-anchor="middle" font-size="12.5">Region Relay</text>
+    <text x="852" y="72" text-anchor="middle" font-size="11" font-weight="500" fill="#333333">Streaming hop · TLS / tunnel</text>
+
+    <g stroke="#000000" stroke-width="2">
+      <rect x="764" y="118" width="176" height="68" rx="8" fill="#FFFDE7"/>
+      <rect x="764" y="118" width="176" height="26" rx="8" fill="#FDD835"/>
+      <rect x="764" y="136" width="176" height="8" fill="#FDD835" stroke="none"/>
+      <line x1="764" y1="144" x2="940" y2="144" stroke="#000000" stroke-width="2"/>
+    </g>
+    <text x="852" y="136" text-anchor="middle" font-size="12.5">Plant 17 (Owner)</text>
+    <text x="852" y="166" text-anchor="middle" font-size="11" font-weight="500" fill="#333333" font-family="SF Mono, Consolas, Menlo, monospace">plant_17.mes.orders</text>
+
+    <!-- Relay -> Plant arrow -->
+    <path d="M852 94 V110" stroke="#00897B" stroke-width="2.5" fill="none"/>
+    <path d="M846 108 L852 118 L858 108 Z" fill="#00897B"/>
+  </g>
+</svg>
