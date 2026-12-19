@@ -63,6 +63,14 @@ TEST_CASE("Envelope JSON and base64url wire encode/decode roundtrip", "[envelope
 	REQUIRE(decoded_wire.qid == env.qid);
 	REQUIRE(decoded_wire.sig == env.sig);
 	REQUIRE(VerifyEnvelopeSignature(decoded_wire, kp.public_key));
+
+	EnvelopeKind pk1, pk2;
+	REQUIRE(ParseEnvelopeKind("PAIR_HELLO", pk1));
+	REQUIRE(pk1 == EnvelopeKind::PAIR_HELLO);
+	REQUIRE(EnvelopeKindToString(pk1) == "PAIR_HELLO");
+	REQUIRE(ParseEnvelopeKind("PAIR_STATUS", pk2));
+	REQUIRE(pk2 == EnvelopeKind::PAIR_STATUS);
+	REQUIRE(EnvelopeKindToString(pk2) == "PAIR_STATUS");
 }
 
 TEST_CASE("Envelope rejects malformed JSON and invalid fields", "[envelope][codec]") {

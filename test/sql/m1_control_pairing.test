@@ -1,0 +1,93 @@
+# name: test/sql/m1_control_pairing.test
+# description: QM-2 SQL-first control plane state, secrets, invites, links, and revocations
+# group: [quack_mesh]
+
+require quack_mesh
+
+# Bootstrap local node without TCP listener (offline sqllogictest)
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
+
+# Verify _quack_mesh.config
+query TTTIT
+SELECT node_id, listen, advertise, epoch, length(pubkey) > 20 FROM _quack_mesh.config;
+----
+hub		quack:hub:9500	1	true
+
+# All 8 _quack_mesh tables exist
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = '_quack_mesh';
+----
+8
+
+# Ed25519 private key is in duckdb_secrets() and redacted
+query TT
+SELECT type, CASE WHEN secret_string LIKE '%redacted%' THEN 'REDACTED' ELSE 'EXPOSED' END
+FROM duckdb_secrets()
+WHERE type = 'quack_mesh_identity' AND name = 'quack_mesh_identity';
+----
+quack_mesh_identity	REDACTED
+
+# Mint invite token and verify _quack_mesh.invites
+statement ok
+CREATE TEMP TABLE _inv AS
+SELECT token, expires_at, token_id
+FROM mesh_invite(ttl := INTERVAL 15 MINUTE, reusable := false, ephemeral := false, auto_approve := false, tags := ['plant']);
+
+query T
+SELECT CASE WHEN token LIKE 'qmesh-join-v1-%' THEN 'OK' ELSE 'BAD' END FROM _inv;
+----
+OK
+
+query I
+SELECT count(*) FROM _quack_mesh.invites;
+----
+1
+
+# Status and doctor views
+query TT
+SELECT node_id, state FROM mesh_status();
+----
+hub	UP
+
+query I
+SELECT count(*) > 0 FROM mesh_doctor() WHERE status = 'OK';
+----
+true
+
+# Link add and revocation
+statement ok
+CALL mesh_link_add('plant_1', 'quack:plant_1:9501', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok_plant_1_secret');
+
+query TT
+SELECT peer_id, state FROM _quack_mesh.links;
+----
+plant_1	UP
+
+statement ok
+CALL mesh_revoke('plant_1', reason := 'decommissioned');
+
+query I
+SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'plant_1';
+----
+0
+
+query TT
+SELECT revoked_node_id, reason FROM _quack_mesh.revocations;
+----
+plant_1	decommissioned
+
+# Clean shutdown and zero-arg recovery
+statement ok
+CALL mesh_down();
+
+statement ok
+CALL mesh_up();
+
+query TT
+SELECT node_id, state FROM mesh_status();
+----
+hub	UP
+
+statement ok
+CALL mesh_down();

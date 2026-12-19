@@ -1,0 +1,30 @@
+# name: test/sql/m1_mesh_exec.test
+# description: QM-3 mesh_exec error taxonomy, local execution, and mesh_ping
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
+
+# Malformed wire envelope fails cleanly with MESH_MALFORMED
+statement error
+FROM mesh_exec('not-valid-wire-payload!');
+----
+MESH_MALFORMED
+
+# Unreachable peer ping fails with MESH_OWNER_UNREACHABLE
+statement error
+FROM mesh_ping('missing_node');
+----
+MESH_OWNER_UNREACHABLE
+
+# Self-ping works
+query TI
+SELECT responder, hop FROM mesh_ping('hub', count := 2);
+----
+hub	0
+hub	0
+
+statement ok
+CALL mesh_down();
