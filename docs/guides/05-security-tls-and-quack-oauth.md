@@ -49,19 +49,19 @@ CALL mesh_up(
 LOAD quack_oauth;
 LOAD quack_mesh;
 
-CREATE TABLE main.quack_oauth_policies (
+CREATE TABLE IF NOT EXISTS main.quack_oauth_policies (
+    priority       INTEGER NOT NULL,
     subject        VARCHAR,
-    scope          VARCHAR,
-    action         VARCHAR,
+    any_scope      VARCHAR[],
+    actions        VARCHAR[],
     object_pattern VARCHAR,
-    column_pattern VARCHAR,
-    effect         VARCHAR
+    allow          BOOLEAN NOT NULL
 );
 
--- Allow alice to read mes.*, deny hr.salaries:
+-- Allow alice to read mes.*, deny hr.salaries (lowest priority number wins first):
 INSERT INTO main.quack_oauth_policies VALUES
-    ('alice', '', 'Scan', 'mes.*', '*', 'allow'),
-    ('alice', '', 'Scan', 'hr.salaries', '*', 'deny');
+    (1, 'alice', [], ['Scan', 'Update', 'Delete', 'Insert'], 'hr.salaries', false),
+    (5, 'alice', [], ['Scan'], 'mes.*', true);
 
 CREATE PERSISTENT SECRET oauth_srv (
     TYPE                 quack_oauth_server,
