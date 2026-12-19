@@ -1,0 +1,10 @@
+# name: test/sql/quack_mesh.test
+# description: Smoke test that quack_mesh loads and exposes quack_mesh_version()
+# group: [quack_mesh]
+
+require quack_mesh
+
+query I
+SELECT length(quack_mesh_version()) > 0;
+----
+true

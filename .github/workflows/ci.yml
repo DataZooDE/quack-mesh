@@ -1,0 +1,51 @@
+# Minimal CI: single Linux amd64 build + Catch2 unit tests + sqllogictests
+# on PRs to main (and manual dispatch) only. No push triggers, no platform
+# matrix, and no Docker E2E in CI at the start (all TDD/E2E runs locally).
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**/*.md', 'LICENSE']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-build-and-unit:
+    name: Linux amd64 build & unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      GEN: ninja
+      VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build ccache
+
+      - uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        with:
+          vcpkgGitCommitId: 84bab45d415d22042bd0b9081aea57f362da3f35
+
+      - uses: hendrikmuhs/ccache-action@c8eb9d11a6190c4bad1cf7dbe822b648672895ae # v1.2.27
+        with:
+          key: quack-mesh-${{ runner.os }}
+
+      - name: Build release extension & unit tests
+        run: make release
+
+      - name: Run Catch2 pure-logic unit tests
+        run: make unit_test
+
+      - name: Run sqllogictests
+        run: make test

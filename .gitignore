@@ -1,0 +1,17 @@
+build/
+vcpkg/
+vcpkg_installed/
+.cache/
+duckdb_unittest_tempdir/
+*.duckdb
+*.duckdb.wal
+*.tmp
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+.env
+.env.*
+!.env.example
+compile_commands.json

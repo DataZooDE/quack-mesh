@@ -1,0 +1,55 @@
+cmake_minimum_required(VERSION 3.16)
+
+set(TARGET_NAME quack_mesh)
+
+find_package(OpenSSL REQUIRED)
+
+set(EXTENSION_NAME ${TARGET_NAME}_extension)
+set(LOADABLE_EXTENSION_NAME ${TARGET_NAME}_loadable_extension)
+
+project(${TARGET_NAME})
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+include_directories(BEFORE "${CMAKE_CURRENT_LIST_DIR}/src/include")
+
+# Pure-logic C++17 sources (no DuckDB headers) compiled into both the extension
+# and the fast Catch2 unit-test binary.
+set(PURE_SOURCES
+    src/mesh_version.cpp
+)
+
+# DuckDB-integrated extension sources.
+set(EXTENSION_SOURCES
+    ${PURE_SOURCES}
+    src/quack_mesh_extension.cpp
+)
+
+build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
+build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})
+
+target_link_libraries(${EXTENSION_NAME} OpenSSL::Crypto)
+target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::Crypto)
+
+install(
+    TARGETS ${EXTENSION_NAME}
+    EXPORT "${DUCKDB_EXPORT_SET}"
+    LIBRARY DESTINATION "${INSTALL_LIB_DIR}"
+    ARCHIVE DESTINATION "${INSTALL_LIB_DIR}"
+)
+
+# Pure-logic Catch2 unit tests (fast red/green TDD loop).
+find_package(Catch2 3 CONFIG QUIET)
+if(Catch2_FOUND)
+    add_executable(quack_mesh_unit_tests
+        ${PURE_SOURCES}
+        test/unit/test_smoke.cpp
+    )
+    target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
+    target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
+    target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto)
+    set_target_properties(quack_mesh_unit_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
+    )
+endif()
