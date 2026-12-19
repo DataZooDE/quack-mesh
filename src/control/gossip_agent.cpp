@@ -35,7 +35,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 
 	vector<LinkSnapshot> links_snap;
 	string self_id;
-	quack_mesh::Ed25519KeyPair keys_copy;
+	std::shared_ptr<const quack_mesh::Ed25519KeyPair> keys_copy;
 	bool disable_ssl = true;
 	int64_t last_originated = 0;
 	{
@@ -73,7 +73,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		env.sql = std::to_string(ls.rx_cursor);
 
 		string err;
-		if (!quack_mesh::SignEnvelope(env, keys_copy.private_key, err)) {
+		if (!keys_copy || !quack_mesh::SignEnvelope(env, keys_copy->private_key, err)) {
 			continue;
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);

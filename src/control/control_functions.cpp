@@ -319,7 +319,8 @@ PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceStat
 	env.sql = payload_json.dump();
 
 	string err;
-	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+	auto keys = SnapshotIdentityKeys(state);
+	if (!keys || !quack_mesh::SignEnvelope(env, keys->private_key, err)) {
 		throw InternalException("mesh_join: failed to sign pairing envelope: %s", err);
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
@@ -593,7 +594,9 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			if (!req_advertise.empty()) {
 				state.advertise = req_advertise;
 			}
-			state.auth_mode = canonical_auth_mode;
+			if (has_auth_mode_param) {
+				state.auth_mode = canonical_auth_mode;
+			}
 			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
 			if (loaded && state.node_id != req_node_id) {
@@ -602,7 +605,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			}
 			EnsureMeshSchema(*context.db, state);
 			string err;
-			if (!quack_mesh::GenerateEd25519KeyPair(state.identity_keys, err)) {
+			auto gen_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
+			if (!quack_mesh::GenerateEd25519KeyPair(*gen_keys, err)) {
 				throw InternalException("mesh_up: Ed25519 keygen failed: %s", err);
 			}
 			state.node_id = req_node_id;
@@ -611,9 +615,10 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			state.epoch = 1;
 			state.lsa_seq = 0;
 			state.auth_mode = canonical_auth_mode;
-			state.identity_pubkey_b64 = quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(),
-			                                                        state.identity_keys.public_key.size());
-			state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+			state.identity_pubkey_b64 =
+			    quack_mesh::Base64UrlEncode(gen_keys->public_key.data(), gen_keys->public_key.size());
+			state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(gen_keys->public_key);
+			state.identity_keys = std::move(gen_keys);
 
 			PersistIdentitySecret(context, state);
 			PersistConfigRow(*context.db, state, NowEpochMs());
@@ -732,7 +737,8 @@ unique_ptr<GlobalTableFunctionState> MeshInviteInit(ClientContext &context, Tabl
 
 	string encoded;
 	string err;
-	if (!quack_mesh::MintInviteToken(tok, state.identity_keys, encoded, err)) {
+	auto keys = SnapshotIdentityKeys(state);
+	if (!keys || !quack_mesh::MintInviteToken(tok, *keys, encoded, err)) {
 		throw InternalException("mesh_invite: failed to mint invite token: %s", err);
 	}
 
@@ -1019,7 +1025,8 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	rev.issuer_id = state.node_id;
 
 	string err;
-	if (!quack_mesh::SignRevocation(rev, state.identity_keys.private_key, err)) {
+	auto keys = SnapshotIdentityKeys(state);
+	if (!keys || !quack_mesh::SignRevocation(rev, keys->private_key, err)) {
 		throw InternalException("mesh_revoke: failed to sign revocation: %s", err);
 	}
 
@@ -1261,19 +1268,19 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	if (!state.initialized) {
 		throw InvalidInputException("mesh_rotate_key: node is not initialized");
 	}
-	quack_mesh::Ed25519KeyPair next_keys;
+	auto next_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 	string err;
-	if (!quack_mesh::GenerateEd25519KeyPair(next_keys, err)) {
+	if (!quack_mesh::GenerateEd25519KeyPair(*next_keys, err)) {
 		throw InternalException("mesh_rotate_key: Ed25519 keygen failed: %s", err);
 	}
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
 		state.key_rotated_at_ms = NowEpochMs();
-		state.identity_keys = std::move(next_keys);
 		state.identity_pubkey_b64 =
-		    quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(), state.identity_keys.public_key.size());
-		state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+		    quack_mesh::Base64UrlEncode(next_keys->public_key.data(), next_keys->public_key.size());
+		state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(next_keys->public_key);
+		state.identity_keys = std::move(next_keys);
 	}
 	PersistIdentitySecret(context, state);
 	PersistConfigRow(*context.db, state, NowEpochMs());

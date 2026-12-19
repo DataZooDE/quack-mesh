@@ -69,9 +69,7 @@ void CheckExpressionSafe(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr.Cast<FunctionExpression>();
 		const string lname = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
-		if (lname != "mesh_bloom_contains" &&
-		    (lname == "duckdb_secrets" || lname == "duckdb_settings" || lname == "which_secret" ||
-		     lname.rfind("pragma_", 0) == 0 || lname.rfind("mesh_", 0) == 0 || lname.rfind("quack_", 0) == 0)) {
+		if (quack_mesh::IsForbiddenRemoteMeshFunction(lname)) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: function '%s' is forbidden via remote mesh_exec",
 			                            fn.FunctionName().GetIdentifierName());
 		}
@@ -307,7 +305,8 @@ bool PullLsdbDeltaFromPeer(DatabaseInstance &db, MeshInstanceState &state, const
 	}
 
 	string err;
-	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+	auto keys = SnapshotIdentityKeys(state);
+	if (!keys || !quack_mesh::SignEnvelope(env, keys->private_key, err)) {
 		return false;
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
@@ -571,7 +570,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
-		if (state.auth_mode == "quack_oauth" && !env.principal.empty()) {
+		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
 		}
 		return_types = {LogicalType::VARCHAR};
@@ -580,7 +579,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::STATS) {
-		if (state.auth_mode == "quack_oauth" && !env.principal.empty()) {
+		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
 		}
 		return_types = {LogicalType::VARCHAR};
@@ -680,6 +679,9 @@ void HandlePairHello(ClientContext &context, MeshInstanceState &state, const qua
 			throw InvalidInputException("MESH_PAIR_EXPIRED: invite token expired");
 		}
 		auto existing_pend = state.pending_peers.find(joiner_id);
+		if (existing_pend != state.pending_peers.end() && existing_pend->second.status == "REJECTED") {
+			throw InvalidInputException("MESH_PAIR_REJECTED: peer '%s' was rejected", joiner_id);
+		}
 		const bool is_retry = existing_pend != state.pending_peers.end();
 		if (!is_retry) {
 			if (inv.remaining_uses == 0) {
@@ -733,6 +735,11 @@ void HandlePairHello(ClientContext &context, MeshInstanceState &state, const qua
 		auto existing = state.pending_peers.find(joiner_id);
 		if (existing != state.pending_peers.end() && existing->second.status == "APPROVED") {
 			pending = existing->second;
+			if (pending.peer_link_token.empty()) {
+				throw InvalidInputException("MESH_PAIR_CONFLICT: peer '%s' already retrieved its pairing token",
+				                            joiner_id);
+			}
+			existing->second.peer_link_token.clear();
 		} else {
 			state.pending_peers[joiner_id] = pending;
 		}
@@ -1113,7 +1120,8 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		env.deadline_ms = NowEpochMs() + 10000;
 
 		string err;
-		if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+		auto keys = SnapshotIdentityKeys(state);
+		if (!keys || !quack_mesh::SignEnvelope(env, keys->private_key, err)) {
 			throw InternalException("mesh_ping: failed to sign PING envelope: %s", err);
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
@@ -1436,7 +1444,8 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	env.principal = g_tls_principal_token;
 
 	string err;
-	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
+	auto keys = SnapshotIdentityKeys(state);
+	if (!keys || !quack_mesh::SignEnvelope(env, keys->private_key, err)) {
 		throw InternalException("BuildRouteDispatchSql: signing failed: %s", err);
 	}
 
@@ -1847,9 +1856,15 @@ void MeshBloomContainsAny(DataChunk &args, ExpressionState &, Vector &result) {
 void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
-	auto add_global_opt = [&](const string &name, const string &desc, LogicalType type, Value def_val) {
-		ExtensionOption opt(desc, std::move(type), nullptr, std::move(def_val), SetScope::GLOBAL, false, false);
+	auto add_global_opt = [&](const string &name, const string &desc, LogicalType type, Value def_val,
+	                          SetScope scope = SetScope::GLOBAL, set_option_callback_t set_fn = nullptr) {
+		ExtensionOption opt(desc, std::move(type), set_fn, std::move(def_val), scope, false, false);
 		config.AddExtensionOption(Identifier(name), std::move(opt));
+	};
+	auto reject_global_scope = [](ClientContext &, SetScope scope, Value &) {
+		if (scope == SetScope::GLOBAL) {
+			throw InvalidInputException("mesh_principal_token cannot be set globally; use session-local SET");
+		}
 	};
 	add_global_opt("mesh_inline_limit",
 	               "Maximum bytes for inline VALUES shipping in federated joins (default 4 MiB)",
@@ -1862,7 +1877,7 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	add_global_opt("mesh_auth_mode", "Mesh authentication mode ('mesh_key' or 'quack_oauth')",
 	               LogicalType::VARCHAR, Value("mesh_key"));
 	add_global_opt("mesh_principal_token", "Caller bearer JWT forwarded in quack_oauth mode",
-	               LogicalType::VARCHAR, Value(""));
+	               LogicalType::VARCHAR, Value(""), SetScope::SESSION, reject_global_scope);
 	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default true)",
 	               LogicalType::BOOLEAN, Value::BOOLEAN(true));
 

@@ -43,7 +43,7 @@ void ExecWriteSql(DatabaseInstance &db, MeshInstanceState &state, const string &
 	Connection conn(db);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
-		throw InvalidInputException("quack_mesh SQL state error: %s (SQL: %s)", res->GetError(), sql);
+		throw InvalidInputException("quack_mesh SQL state error: %s", res->GetError());
 	}
 }
 
@@ -51,7 +51,7 @@ unique_ptr<QueryResult> ExecReadSql(DatabaseInstance &db, const string &sql) {
 	Connection conn(db);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
-		throw InvalidInputException("quack_mesh SQL read error: %s (SQL: %s)", res->GetError(), sql);
+		throw InvalidInputException("quack_mesh SQL read error: %s", res->GetError());
 	}
 	return res;
 }
@@ -236,7 +236,10 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "lsa") +
 	                 " (node_id VARCHAR PRIMARY KEY, epoch BIGINT NOT NULL, seq BIGINT NOT NULL, "
 	                 "links_json VARCHAR NOT NULL, catalog_digest VARCHAR NOT NULL, stats_digest VARCHAR NOT NULL, "
-	                 "pubkey VARCHAR NOT NULL, received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	                 "pubkey VARCHAR NOT NULL, sig VARCHAR DEFAULT '', received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
+	                 " ADD COLUMN IF NOT EXISTS sig VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "write_log") +
@@ -266,8 +269,9 @@ void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
 	                                        Identifier("quack_mesh_identity"));
 	secret->secret_map[Identifier("node_id")] = Value(state.node_id);
 	secret->secret_map[Identifier("public_key")] = Value(state.identity_pubkey_b64);
-	secret->secret_map[Identifier("private_key")] = Value(quack_mesh::Base64UrlEncode(
-	    state.identity_keys.private_key.data(), state.identity_keys.private_key.size()));
+	auto keys = SnapshotIdentityKeys(state);
+	secret->secret_map[Identifier("private_key")] = Value(
+	    keys ? quack_mesh::Base64UrlEncode(keys->private_key.data(), keys->private_key.size()) : string());
 	secret->redact_keys.insert(Identifier("private_key"));
 
 	auto &sm = SecretManager::Get(context);
@@ -460,16 +464,17 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 	const string tbl = QualifiedMeshTable(state, "lsa");
 	const string sql = StringUtil::Format(
 	    "INSERT INTO %s "
-	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, received_at, rx_seq) "
-	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
+	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, sig, received_at, rx_seq) "
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
 	    "ON CONFLICT (node_id) DO UPDATE SET "
 	    "epoch = excluded.epoch, seq = excluded.seq, links_json = excluded.links_json, "
 	    "catalog_digest = excluded.catalog_digest, stats_digest = excluded.stats_digest, "
-	    "pubkey = excluded.pubkey, received_at = excluded.received_at, rx_seq = excluded.rx_seq "
+	    "pubkey = excluded.pubkey, sig = excluded.sig, received_at = excluded.received_at, rx_seq = excluded.rx_seq "
 	    "WHERE excluded.epoch > %s.epoch OR (excluded.epoch = %s.epoch AND excluded.seq > %s.seq)",
 	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
 	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
-	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
+	    SqlQuote(lsa.sig), SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl,
+	    tbl);
 	ExecWriteSql(db, state, sql);
 }
 
@@ -533,12 +538,14 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.pull_interval_ms = std::max<int64_t>(200, cfg_chunk->GetValue(11, 0).GetValue<int64_t>());
 	state.key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
 
-	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, state.identity_keys)) {
+	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
+	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, *loaded_keys)) {
 		throw InvalidInputException(
 		    "mesh_up: found _quack_mesh.config for node '%s' but matching quack_mesh_identity secret is missing",
 		    state.node_id);
 	}
-	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
+	state.identity_keys = std::move(loaded_keys);
 
 	state.links.clear();
 	auto links_res = ExecReadSql(
@@ -601,16 +608,24 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 
 	state.revocations.clear();
 	state.revoked_pubkeys.clear();
-	auto rev_res =
-	    ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey FROM " + QualifiedMeshTable(state, "revocations"));
+	state.revocation_records.clear();
+	auto rev_res = ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey, epoch_ms(revoked_at), reason, issuer_id, "
+	                               "issuer_sig FROM " +
+	                                   QualifiedMeshTable(state, "revocations"));
 	while (auto chunk = rev_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
-			const string nid = chunk->GetValue(0, r).ToString();
-			const string pk = chunk->GetValue(1, r).ToString();
-			state.revocations[nid] = pk;
-			if (!pk.empty()) {
-				state.revoked_pubkeys.insert(pk);
+			quack_mesh::RevocationRecord rev;
+			rev.revoked_node_id = chunk->GetValue(0, r).ToString();
+			rev.revoked_pubkey = chunk->GetValue(1, r).ToString();
+			rev.revoked_at_ms = chunk->GetValue(2, r).GetValue<int64_t>();
+			rev.reason = chunk->GetValue(3, r).ToString();
+			rev.issuer_id = chunk->GetValue(4, r).ToString();
+			rev.issuer_sig = chunk->GetValue(5, r).ToString();
+			state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+			if (!rev.revoked_pubkey.empty()) {
+				state.revoked_pubkeys.insert(rev.revoked_pubkey);
 			}
+			state.revocation_records.push_back(std::move(rev));
 		}
 	}
 
@@ -618,8 +633,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	int64_t max_rx = 0;
 	auto lsa_res = ExecReadSql(
 	    db,
-	    "SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, epoch_ms(received_at), rx_seq "
-	    "FROM " +
+	    "SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, COALESCE(sig, ''), "
+	    "epoch_ms(received_at), rx_seq FROM " +
 	        QualifiedMeshTable(state, "lsa"));
 	while (auto chunk = lsa_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -631,8 +646,9 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.catalog_digest = chunk->GetValue(4, r).ToString();
 			rec.stats_digest = chunk->GetValue(5, r).ToString();
 			rec.pubkey = chunk->GetValue(6, r).ToString();
-			rec.received_at_ms = chunk->GetValue(7, r).GetValue<int64_t>();
-			rec.rx_seq = chunk->GetValue(8, r).GetValue<int64_t>();
+			rec.sig = chunk->GetValue(7, r).ToString();
+			rec.received_at_ms = chunk->GetValue(8, r).GetValue<int64_t>();
+			rec.rx_seq = chunk->GetValue(9, r).GetValue<int64_t>();
 			max_rx = std::max(max_rx, rec.rx_seq);
 			if (rec.node_id == state.node_id) {
 				state.lsa_seq = std::max(state.lsa_seq, rec.seq);
@@ -787,6 +803,12 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		self_lsa.links_json = links_arr.dump();
 		self_lsa.pubkey = state.identity_pubkey_b64;
 		self_lsa.prev_pubkey = state.prev_identity_pubkey_b64;
+		if (state.identity_keys) {
+			string sign_err;
+			quack_mesh::SignLsaFields(self_lsa.node_id, self_lsa.epoch, self_lsa.seq, self_lsa.links_json,
+			                          self_lsa.catalog_digest, self_lsa.stats_digest, self_lsa.pubkey,
+			                          self_lsa.prev_pubkey, state.identity_keys->private_key, self_lsa.sig, sign_err);
+		}
 		self_lsa.received_at_ms = now_ms;
 		self_lsa.rx_seq = state.next_rx_seq++;
 		state.lsdb[self_lsa.node_id] = self_lsa;
@@ -817,6 +839,7 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 		item["stats_digest"] = r.stats_digest;
 		item["pubkey"] = r.pubkey;
 		item["prev_pubkey"] = r.prev_pubkey;
+		item["sig"] = r.sig;
 		item["rx_seq"] = r.rx_seq;
 		lsas.push_back(std::move(item));
 	}
@@ -880,19 +903,20 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 
 				if (!rev.revoked_node_id.empty() &&
 				    state.revocations.find(rev.revoked_node_id) == state.revocations.end()) {
-					// If signed, verify against known issuer pubkey; if unsigned legacy format, still honour direct peer sync.
-					if (!rev.issuer_id.empty() && !rev.issuer_sig.empty()) {
-						string issuer_pub;
-						if (rev.issuer_id == state.node_id) {
-							issuer_pub = state.identity_pubkey_b64;
-						} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
-							issuer_pub = lit->second.pubkey;
-						} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
-							issuer_pub = lsit->second.pubkey;
-						}
-						if (!issuer_pub.empty() && !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
-							continue;
-						}
+					// [CRIT-08] Fail closed: require non-empty issuer_id, issuer_sig, known issuer_pub, and valid sig.
+					if (rev.issuer_id.empty() || rev.issuer_sig.empty()) {
+						continue;
+					}
+					string issuer_pub;
+					if (rev.issuer_id == state.node_id) {
+						issuer_pub = state.identity_pubkey_b64;
+					} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
+						issuer_pub = lit->second.pubkey;
+					} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
+						issuer_pub = lsit->second.pubkey;
+					}
+					if (issuer_pub.empty() || !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
+						continue;
 					}
 					state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
 					if (!rev.revoked_pubkey.empty()) {
@@ -930,9 +954,19 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				rec.stats_digest = item.value("stats_digest", string());
 				rec.pubkey = item["pubkey"].get<string>();
 				rec.prev_pubkey = item.value("prev_pubkey", string());
-				if (rec.node_id.empty() || state.revocations.find(rec.node_id) != state.revocations.end() ||
+				rec.sig = item.value("sig", string());
+				if (rec.node_id.empty() || rec.node_id == state.node_id || rec.sig.empty() ||
+				    state.revocations.find(rec.node_id) != state.revocations.end() ||
 				    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
 					continue;
+				}
+				// [CRIT-07] Verify LSA signature against locally pinned peer key (if paired) or LSA pubkey.
+				string verify_pub = rec.pubkey;
+				if (auto lit = state.links.find(rec.node_id); lit != state.links.end() && !lit->second.pubkey.empty()) {
+					if (rec.pubkey != lit->second.pubkey && rec.prev_pubkey != lit->second.pubkey) {
+						continue;
+					}
+					verify_pub = lit->second.pubkey;
 				}
 				auto cur_it = state.lsdb.find(rec.node_id);
 				if (cur_it != state.lsdb.end()) {
@@ -940,6 +974,14 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 					    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
 						continue;
 					}
+					if (!cur_it->second.pubkey.empty() && rec.pubkey != cur_it->second.pubkey &&
+					    rec.prev_pubkey != cur_it->second.pubkey) {
+						continue;
+					}
+				}
+				if (!quack_mesh::VerifyLsaFields(rec.node_id, rec.epoch, rec.seq, rec.links_json, rec.catalog_digest,
+				                                 rec.stats_digest, rec.pubkey, rec.prev_pubkey, rec.sig, verify_pub)) {
+					continue;
 				}
 				rec.received_at_ms = now_ms;
 				rec.rx_seq = state.next_rx_seq++;
@@ -1052,32 +1094,17 @@ bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &
 		prev_pubkey_out = state.prev_identity_pubkey_b64;
 		return !pubkey_out.empty();
 	}
-	auto lsit = state.lsdb.find(node_id);
-	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
-		pubkey_out = lsit->second.pubkey;
-		prev_pubkey_out = lsit->second.prev_pubkey;
-		return true;
-	}
+	// [CRIT-07] Prefer locally pinned state.links pubkeys BEFORE state.lsdb; no links_json fallback.
 	auto lit = state.links.find(node_id);
 	if (lit != state.links.end() && !lit->second.pubkey.empty()) {
 		pubkey_out = lit->second.pubkey;
 		return true;
 	}
-	// Also check links_json inside LSAs (for newly joined peers whose peer LSA hasn't arrived yet)
-	for (const auto &kv : state.lsdb) {
-		Json arr = Json::parse(kv.second.links_json, nullptr, false);
-		if (!arr.is_array()) {
-			continue;
-		}
-		for (const auto &el : arr) {
-			if (el.is_object() && el.value("peer_id", string()) == node_id) {
-				const string pk = el.value("pubkey", string());
-				if (!pk.empty()) {
-					pubkey_out = pk;
-					return true;
-				}
-			}
-		}
+	auto lsit = state.lsdb.find(node_id);
+	if (lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
+		pubkey_out = lsit->second.pubkey;
+		prev_pubkey_out = lsit->second.prev_pubkey;
+		return true;
 	}
 	return false;
 }

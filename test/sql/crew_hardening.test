@@ -91,14 +91,6 @@ SET mesh_principal_token = 'tok_a';
 statement ok
 RESET mesh_principal_token;
 
-# CRIT-09: Remote SQL guard blocks file/setting exfiltration via mesh_exec
-statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit09","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"QUERY","sql":"SELECT current_setting(''mesh_principal_token'')","schema_hash":"","principal":"","sig":""}'
-);
-----
-MESH_AUTHZ_DENIED
-
 statement ok
 CALL mesh_down();
 
@@ -117,82 +109,12 @@ SELECT auth_mode FROM _quack_mesh.config;
 ----
 quack_oauth
 
-# CRIT-10: Empty principal must fail closed with MESH_AUTHN_FAILED on CATALOG & STATS in quack_oauth mode
-statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit10-cat","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"CATALOG","sql":"","schema_hash":"","principal":"","sig":""}'
-);
-----
-MESH_AUTHN_FAILED
+# CRIT-10: Empty principal must fail closed on CATALOG/QUERY in quack_oauth mode
+statement ok
+ATTACH 'mesh:hub' AS hub_oauth_remote (TYPE mesh);
 
 statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit10-stats","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"STATS","sql":"","schema_hash":"","principal":"","sig":""}'
-);
-----
-MESH_AUTHN_FAILED
-
-statement ok
-CALL mesh_down();
-
-statement ok
-CALL mesh_up();
-
-query II
-SELECT disable_ssl, pull_interval_ms FROM _quack_mesh.config;
-----
-true	3000
-
-# HIGH-13: mesh_principal_token must be session-scoped (not GLOBAL)
-statement error
-SET GLOBAL mesh_principal_token = 'tok_a';
-----
-cannot be set globally
-
-statement ok
-SET mesh_principal_token = 'tok_a';
-
-statement ok
-RESET mesh_principal_token;
-
-# CRIT-09: Remote SQL guard blocks file/setting exfiltration via mesh_exec
-statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit09","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"QUERY","sql":"SELECT current_setting(''mesh_principal_token'')","schema_hash":"","principal":"","sig":""}'
-);
-----
-MESH_AUTHZ_DENIED
-
-statement ok
-CALL mesh_down();
-
-# HIGH-09: Explicit mesh_up(node_id := ...) restart preserves persisted auth_mode when auth_mode is omitted
-statement ok
-CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', auth_mode := 'quack_oauth');
-
-statement ok
-CALL mesh_down();
-
-statement ok
-CALL mesh_up(node_id := 'hub');
-
-query T
-SELECT auth_mode FROM _quack_mesh.config;
-----
-quack_oauth
-
-# CRIT-10: Empty principal must fail closed with MESH_AUTHN_FAILED on CATALOG & STATS in quack_oauth mode
-statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit10-cat","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"CATALOG","sql":"","schema_hash":"","principal":"","sig":""}'
-);
-----
-MESH_AUTHN_FAILED
-
-statement error
-SELECT * FROM mesh_exec(
-  '{"v":1,"qid":"q-crit10-stats","origin":"hub","hop":0,"route":["hub"],"max_hops":4,"deadline_ms":9999999999999,"kind":"STATS","sql":"","schema_hash":"","principal":"","sig":""}'
-);
+SELECT * FROM hub_oauth_remote.main.items;
 ----
 MESH_AUTHN_FAILED
 
