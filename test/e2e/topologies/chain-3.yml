@@ -12,9 +12,13 @@ services:
       LISTEN_URI: quack:0.0.0.0:9501
       QUACK_TOKEN: tok_a_1234
       DUCKDB_SETTINGS_JSON: ${NODE_A_SETTINGS_JSON:-}
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/node_a.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
-    command: ["python3", "/app/scripts/serve_node.py"]
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - node_a_data:/data
+    command: ["sh", "-c", "python3 ${NODE_SCRIPT:-/app/scripts/serve_node.py}"]
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 0.5s
@@ -43,9 +47,13 @@ services:
       UPSTREAM_URI: quack:node_a:9501
       UPSTREAM_TOKEN: tok_a_1234
       DUCKDB_SETTINGS_JSON: ${NODE_B_SETTINGS_JSON:-}
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/node_b.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
-    command: ["python3", "/app/scripts/serve_node.py"]
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - node_b_data:/data
+    command: ["sh", "-c", "python3 ${NODE_SCRIPT:-/app/scripts/serve_node.py}"]
     healthcheck:
       test: ["CMD", "test", "-f", "/tmp/ready"]
       interval: 0.5s
@@ -66,11 +74,22 @@ services:
     depends_on:
       node_b:
         condition: service_healthy
+    environment:
+      NODE_ROLE: node_c
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/node_c.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
-    command: ["sleep", "infinity"]
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - node_c_data:/data
+    command: ["sh", "-c", "${NODE_C_CMD:-sleep infinity}"]
     networks:
       - net_cb
+
+volumes:
+  node_a_data:
+  node_b_data:
+  node_c_data:
 
 networks:
   net_cb:
