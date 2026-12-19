@@ -1633,20 +1633,23 @@ vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &sta
 	if (route.empty()) {
 		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", dest_node, dest_node);
 	}
-	// Auto-heal dead or uninitialized managed via_tunnel import tunnel before dispatching.
+	// Open uninitialized persisted via_tunnel import tunnel lazily (avoid nested Connection(db)
+	// queries against duckdb_functions()/tunnels() on every STATS/QUERY call while the tunnel is already live).
 	if (route.size() >= 2) {
 		string next_hop = route[1];
 		string via_tunnel;
 		string remote_uri;
+		int64_t existing_tid = -1;
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
 			auto it = state.links.find(next_hop);
 			if (it != state.links.end() && !it->second.via_tunnel.empty() && !it->second.remote_uri.empty()) {
 				via_tunnel = it->second.via_tunnel;
 				remote_uri = it->second.remote_uri;
+				existing_tid = it->second.tunnel_id;
 			}
 		}
-		if (!via_tunnel.empty()) {
+		if (!via_tunnel.empty() && existing_tid < 0) {
 			string rhost;
 			uint16_t rport = 0;
 			string perr;
@@ -1749,6 +1752,49 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 		const string msg = ex.what();
 		if (!IsRetryableMeshTransportError(msg) || route.size() < 2) {
 			throw;
+		}
+		// Auto-heal a dropped managed via_tunnel import tunnel once before failing over.
+		{
+			string next_hop = route[1];
+			string via_tunnel;
+			string remote_uri;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				auto it = state.links.find(next_hop);
+				if (it != state.links.end() && !it->second.via_tunnel.empty() && !it->second.remote_uri.empty()) {
+					via_tunnel = it->second.via_tunnel;
+					remote_uri = it->second.remote_uri;
+				}
+			}
+			if (!via_tunnel.empty()) {
+				string rhost;
+				uint16_t rport = 0;
+				string perr;
+				if (quack_mesh::ParseQuackHostPort(remote_uri, rhost, rport, perr)) {
+					try {
+						auto imp = EnsureImportTunnel(db, state, next_hop, via_tunnel, rhost, rport);
+						{
+							std::lock_guard<std::mutex> guard(state.mu);
+							auto it = state.links.find(next_hop);
+							if (it != state.links.end()) {
+								it->second.uri = imp.local_uri;
+								it->second.tunnel_id = imp.tunnel_id;
+								it->second.disable_ssl = true;
+								it->second.has_disable_ssl_override = true;
+							}
+						}
+						const string healed_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash,
+						                                                       effective_qid, batch, timeout_ms);
+						Connection heal_conn(db);
+						auto heal_res = heal_conn.Query(healed_sql);
+						if (!heal_res->HasError()) {
+							return heal_res;
+						}
+					} catch (...) {
+						// Fall through to standard failover path.
+					}
+				}
+			}
 		}
 		MarkLinkSuspect(db, state, route[1]);
 		const vector<string> alt = FindAlternativeRoute(state, dest_node, route);
