@@ -45,13 +45,24 @@ bool ExtractJwtClaims(const string &jwt, string &sub_out, std::unordered_set<str
 	if (claims.contains("sub") && claims["sub"].is_string()) {
 		sub_out = claims["sub"].get<string>();
 	}
-	if (claims.contains("scope") && claims["scope"].is_string()) {
-		std::istringstream iss(claims["scope"].get<string>());
-		string tok;
-		while (iss >> tok) {
-			scopes_out.insert(tok);
+	auto add_space_list = [&](const char *key) {
+		if (claims.contains(key) && claims[key].is_string()) {
+			std::istringstream iss(claims[key].get<string>());
+			string tok;
+			while (iss >> tok) {
+				scopes_out.insert(tok);
+			}
+		} else if (claims.contains(key) && claims[key].is_array()) {
+			for (const auto &el : claims[key]) {
+				if (el.is_string()) {
+					scopes_out.insert(el.get<string>());
+				}
+			}
 		}
-	}
+	};
+	add_space_list("scope");
+	add_space_list("scp");
+	add_space_list("roles");
 	return true;
 }
 
@@ -114,8 +125,8 @@ string ResolvePolicyTable(Connection &conn) {
 
 } // namespace
 
-void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env,
-                                     bool verify_sql_policy) {
+void QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &state,
+                                     const quack_mesh::Envelope &env, bool verify_sql_policy) const {
 	if (env.principal.empty()) {
 		throw InvalidInputException("MESH_AUTHN_FAILED: missing principal bearer token in quack_oauth mode");
 	}
@@ -307,6 +318,12 @@ void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &st
 			                            sub);
 		}
 	}
+}
+
+void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env,
+                                     bool verify_sql_policy) {
+	static const QuackOAuthAuthorizer kAuthorizer;
+	kAuthorizer.Authorize(db, state, env, verify_sql_policy);
 }
 
 } // namespace duckdb
