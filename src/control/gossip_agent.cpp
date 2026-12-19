@@ -191,7 +191,8 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 	if (state.gossip_thread.joinable()) {
 		state.gossip_thread.join();
 	}
-	if (state.listen.empty()) {
+	if (state.listen.empty() || state.pull_interval_ms <= 0) {
+		// Disabled idle gossip (pull_interval_ms == 0) in pure flat-DNS mode -> 0 bytes/sec idle traffic.
 		return;
 	}
 	state.owner_db = &db;

@@ -1,3 +1,4 @@
+#include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
 
@@ -574,41 +575,39 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 		return false;
 	}
 
-	std::lock_guard<std::mutex> state_guard(state.mu);
-	state.node_id = cfg_chunk->GetValue(0, 0).ToString();
-	state.listen = cfg_chunk->GetValue(1, 0).ToString();
-	state.advertise = cfg_chunk->GetValue(2, 0).ToString();
-	state.epoch = cfg_chunk->GetValue(3, 0).GetValue<int64_t>();
-	state.identity_pubkey_b64 = cfg_chunk->GetValue(4, 0).ToString();
-	state.prev_identity_pubkey_b64 = cfg_chunk->GetValue(5, 0).IsNull() ? "" : cfg_chunk->GetValue(5, 0).ToString();
-	state.auth_mode = cfg_chunk->GetValue(6, 0).ToString();
-	state.disable_ssl = cfg_chunk->GetValue(7, 0).GetValue<bool>();
-	state.ssl_cert_file = cfg_chunk->GetValue(8, 0).IsNull() ? "" : cfg_chunk->GetValue(8, 0).ToString();
-	state.ssl_key_file = cfg_chunk->GetValue(9, 0).IsNull() ? "" : cfg_chunk->GetValue(9, 0).ToString();
-	state.ssl_ca_file = cfg_chunk->GetValue(10, 0).IsNull() ? "" : cfg_chunk->GetValue(10, 0).ToString();
+	// Read all SQL tables WITHOUT holding state.mu (avoids lock inversion with pre_bind/catalog hooks).
+	string l_node_id = cfg_chunk->GetValue(0, 0).ToString();
+	string l_listen = cfg_chunk->GetValue(1, 0).ToString();
+	string l_advertise = cfg_chunk->GetValue(2, 0).ToString();
+	int64_t l_epoch = cfg_chunk->GetValue(3, 0).GetValue<int64_t>();
+	string l_pubkey = cfg_chunk->GetValue(4, 0).ToString();
+	string l_prev_pubkey = cfg_chunk->GetValue(5, 0).IsNull() ? "" : cfg_chunk->GetValue(5, 0).ToString();
+	string l_auth_mode = cfg_chunk->GetValue(6, 0).ToString();
+	bool l_disable_ssl = cfg_chunk->GetValue(7, 0).GetValue<bool>();
+	string l_ssl_cert_file = cfg_chunk->GetValue(8, 0).IsNull() ? "" : cfg_chunk->GetValue(8, 0).ToString();
+	string l_ssl_key_file = cfg_chunk->GetValue(9, 0).IsNull() ? "" : cfg_chunk->GetValue(9, 0).ToString();
+	string l_ssl_ca_file = cfg_chunk->GetValue(10, 0).IsNull() ? "" : cfg_chunk->GetValue(10, 0).ToString();
 	const int64_t raw_pull_ms = cfg_chunk->GetValue(11, 0).GetValue<int64_t>();
-	// Preserve 0 (disabled idle gossip in flat-DNS mode); clamp positive intervals to >= 200ms.
-	state.pull_interval_ms = raw_pull_ms <= 0 ? 0 : std::max<int64_t>(200, raw_pull_ms);
-	state.key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
-	state.key_rotation_sig = cfg_chunk->GetValue(13, 0).IsNull() ? "" : cfg_chunk->GetValue(13, 0).ToString();
-	state.dns_domain = cfg_chunk->GetValue(14, 0).IsNull() ? "" : cfg_chunk->GetValue(14, 0).ToString();
+	int64_t l_pull_interval_ms = raw_pull_ms <= 0 ? 0 : std::max<int64_t>(200, raw_pull_ms);
+	int64_t l_key_rotated_at_ms = cfg_chunk->GetValue(12, 0).GetValue<int64_t>();
+	string l_key_rotation_sig = cfg_chunk->GetValue(13, 0).IsNull() ? "" : cfg_chunk->GetValue(13, 0).ToString();
+	string l_dns_domain = cfg_chunk->GetValue(14, 0).IsNull() ? "" : cfg_chunk->GetValue(14, 0).ToString();
 	const int32_t raw_dns_port = cfg_chunk->GetValue(15, 0).GetValue<int32_t>();
-	state.dns_port = (raw_dns_port > 0 && raw_dns_port <= 65535) ? static_cast<uint16_t>(raw_dns_port) : 9494;
-	state.dns_trust = cfg_chunk->GetValue(16, 0).IsNull() ? "auto" : cfg_chunk->GetValue(16, 0).ToString();
-	state.dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
-	state.dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
-	state.cluster_token.clear();
+	uint16_t l_dns_port = (raw_dns_port > 0 && raw_dns_port <= 65535) ? static_cast<uint16_t>(raw_dns_port) : 9494;
+	string l_dns_trust = cfg_chunk->GetValue(16, 0).IsNull() ? "auto" : cfg_chunk->GetValue(16, 0).ToString();
+	bool l_dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
+	string l_dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
+	string l_cluster_token;
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
-	if (!LoadIdentitySecret(context, state.identity_pubkey_b64, *loaded_keys)) {
+	if (!LoadIdentitySecret(context, l_pubkey, *loaded_keys)) {
 		throw InvalidInputException(
 		    "mesh_up: found _quack_mesh.config for node '%s' but matching quack_mesh_identity secret is missing",
-		    state.node_id);
+		    l_node_id);
 	}
-	state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
-	state.identity_keys = std::move(loaded_keys);
+	string l_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
 
-	state.links.clear();
+	std::unordered_map<string, MeshPeerLink> l_links;
 	auto links_res = ExecReadSql(
 	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
 	        "COALESCE(source, 'paired') FROM " +
@@ -626,11 +625,11 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
 			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
 			link.source = chunk->GetValue(9, r).IsNull() ? "paired" : chunk->GetValue(9, r).ToString();
-			state.links[link.peer_id] = std::move(link);
+			l_links[link.peer_id] = std::move(link);
 		}
 	}
 
-	state.invites.clear();
+	std::unordered_map<string, MeshInviteRecord> l_invites;
 	auto inv_res = ExecReadSql(
 	    db, "SELECT token_id, epoch_ms(expires_at), reusable, remaining_uses, ephemeral, auto_approve, tags FROM " +
 	            QualifiedMeshTable(state, "invites"));
@@ -649,11 +648,11 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 					inv.tags.push_back(el.ToString());
 				}
 			}
-			state.invites[inv.token_id] = std::move(inv);
+			l_invites[inv.token_id] = std::move(inv);
 		}
 	}
 
-	state.pending_peers.clear();
+	std::unordered_map<string, MeshPendingPeer> l_pending_peers;
 	auto pend_res = ExecReadSql(db, "SELECT node_id, pubkey, advertise_uri, epoch_ms(requested_at), status FROM " +
 	                                    QualifiedMeshTable(state, "pending_peers"));
 	while (auto chunk = pend_res->Fetch()) {
@@ -664,13 +663,13 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			p.advertise_uri = chunk->GetValue(2, r).ToString();
 			p.requested_at_ms = chunk->GetValue(3, r).GetValue<int64_t>();
 			p.status = chunk->GetValue(4, r).ToString();
-			state.pending_peers[p.node_id] = std::move(p);
+			l_pending_peers[p.node_id] = std::move(p);
 		}
 	}
 
-	state.revocations.clear();
-	state.revoked_pubkeys.clear();
-	state.revocation_records.clear();
+	std::unordered_map<string, string> l_revocations;
+	std::unordered_set<string> l_revoked_pubkeys;
+	std::vector<quack_mesh::RevocationRecord> l_revocation_records;
 	auto rev_res = ExecReadSql(db, "SELECT revoked_node_id, revoked_pubkey, epoch_ms(revoked_at), reason, issuer_id, "
 	                               "issuer_sig FROM " +
 	                                   QualifiedMeshTable(state, "revocations"));
@@ -683,15 +682,16 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rev.reason = chunk->GetValue(3, r).ToString();
 			rev.issuer_id = chunk->GetValue(4, r).ToString();
 			rev.issuer_sig = chunk->GetValue(5, r).ToString();
-			state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+			l_revocations[rev.revoked_node_id] = rev.revoked_pubkey;
 			if (!rev.revoked_pubkey.empty()) {
-				state.revoked_pubkeys.insert(rev.revoked_pubkey);
+				l_revoked_pubkeys.insert(rev.revoked_pubkey);
 			}
-			state.revocation_records.push_back(std::move(rev));
+			l_revocation_records.push_back(std::move(rev));
 		}
 	}
 
-	state.lsdb.clear();
+	std::unordered_map<string, MeshLsaRecord> l_lsdb;
+	int64_t l_lsa_seq = 0;
 	int64_t max_rx = 0;
 	auto lsa_res = ExecReadSql(
 	    db,
@@ -713,13 +713,12 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.received_at_ms = chunk->GetValue(9, r).GetValue<int64_t>();
 			rec.rx_seq = chunk->GetValue(10, r).GetValue<int64_t>();
 			max_rx = std::max(max_rx, rec.rx_seq);
-			if (rec.node_id == state.node_id) {
-				state.lsa_seq = std::max(state.lsa_seq, rec.seq);
+			if (rec.node_id == l_node_id) {
+				l_lsa_seq = std::max(l_lsa_seq, rec.seq);
 			}
-			state.lsdb[rec.node_id] = std::move(rec);
+			l_lsdb[rec.node_id] = std::move(rec);
 		}
 	}
-	state.next_rx_seq = max_rx + 1;
 
 	// Restore peer inbound/outbound tokens and invite nonces from SecretManager
 	auto &sm = SecretManager::Get(context);
@@ -733,30 +732,30 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			const string kind = GetKvField(*kv, "kind");
 			if (kind == "peer_link") {
 				const string pid = GetKvField(*kv, "peer_id");
-				auto it = state.links.find(pid);
-				if (it != state.links.end()) {
+				auto it = l_links.find(pid);
+				if (it != l_links.end()) {
 					it->second.inbound_token = GetKvField(*kv, "inbound_token");
 					it->second.outbound_token = GetKvField(*kv, "outbound_token");
 				}
 			} else if (kind == "invite") {
 				const string tid = GetKvField(*kv, "token_id");
-				auto it = state.invites.find(tid);
-				if (it != state.invites.end()) {
+				auto it = l_invites.find(tid);
+				if (it != l_invites.end()) {
 					it->second.secret_nonce = GetKvField(*kv, "secret_nonce");
 				}
 			} else if (kind == "pending") {
 				const string nid = GetKvField(*kv, "node_id");
-				auto it = state.pending_peers.find(nid);
-				if (it != state.pending_peers.end()) {
+				auto it = l_pending_peers.find(nid);
+				if (it != l_pending_peers.end()) {
 					it->second.reverse_link_token = GetKvField(*kv, "reverse_link_token");
 					it->second.peer_link_token = GetKvField(*kv, "peer_link_token");
 				}
 			} else if (kind == "cluster_token") {
-				state.cluster_token = GetKvField(*kv, "cluster_token");
+				l_cluster_token = GetKvField(*kv, "cluster_token");
 			}
 		} else if (kv->GetType() == "quack") {
 			const string tok = GetKvField(*kv, "token");
-			for (auto &pair : state.links) {
+			for (auto &pair : l_links) {
 				if (pair.second.secret_name == kv->GetName().GetIdentifierName() && pair.second.outbound_token.empty()) {
 					pair.second.outbound_token = tok;
 				}
@@ -764,6 +763,39 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 		}
 	}
 
+	std::lock_guard<std::mutex> state_guard(state.mu);
+	state.node_id = std::move(l_node_id);
+	state.listen = std::move(l_listen);
+	state.advertise = std::move(l_advertise);
+	state.epoch = l_epoch;
+	state.identity_pubkey_b64 = std::move(l_pubkey);
+	state.prev_identity_pubkey_b64 = std::move(l_prev_pubkey);
+	state.auth_mode = std::move(l_auth_mode);
+	state.disable_ssl = l_disable_ssl;
+	state.ssl_cert_file = std::move(l_ssl_cert_file);
+	state.ssl_key_file = std::move(l_ssl_key_file);
+	state.ssl_ca_file = std::move(l_ssl_ca_file);
+	state.pull_interval_ms = l_pull_interval_ms;
+	state.key_rotated_at_ms = l_key_rotated_at_ms;
+	state.key_rotation_sig = std::move(l_key_rotation_sig);
+	state.dns_domain = std::move(l_dns_domain);
+	state.has_dns_domain.store(!state.dns_domain.empty(), std::memory_order_release);
+	state.dns_port = l_dns_port;
+	state.dns_trust = std::move(l_dns_trust);
+	state.dns_srv = l_dns_srv;
+	state.dns_srv_name = std::move(l_dns_srv_name);
+	state.cluster_token = std::move(l_cluster_token);
+	state.identity_fingerprint = std::move(l_fingerprint);
+	state.identity_keys = std::move(loaded_keys);
+	state.links = std::move(l_links);
+	state.invites = std::move(l_invites);
+	state.pending_peers = std::move(l_pending_peers);
+	state.revocations = std::move(l_revocations);
+	state.revoked_pubkeys = std::move(l_revoked_pubkeys);
+	state.revocation_records = std::move(l_revocation_records);
+	state.lsdb = std::move(l_lsdb);
+	state.lsa_seq = std::max(state.lsa_seq, l_lsa_seq);
+	state.next_rx_seq = max_rx + 1;
 	state.initialized = true;
 	RecomputeRoutingTableLocked(state);
 	return true;
@@ -1186,6 +1218,89 @@ bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &
 		return true;
 	}
 	return false;
+}
+
+std::shared_ptr<quack_mesh::CachingDnsResolver> GetOrCreateDnsResolver(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (!state.dns_resolver) {
+		state.dns_resolver = std::make_shared<quack_mesh::CachingDnsResolver>(
+		    std::make_shared<quack_mesh::SystemDnsResolver>());
+	}
+	return state.dns_resolver;
+}
+
+void ClearDnsCache(MeshInstanceState &state) {
+	std::shared_ptr<quack_mesh::CachingDnsResolver> resolver;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		resolver = state.dns_resolver;
+	}
+	if (resolver) {
+		resolver->Clear();
+	}
+}
+
+bool ResolveAndRegisterDnsPeer(MeshInstanceState &state, const string &node_id, string &fqdn_out, string &err_out) {
+	fqdn_out.clear();
+	err_out.clear();
+
+	string dns_domain;
+	string self_id;
+	uint16_t dns_port = 9494;
+	string cluster_token;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || state.dns_domain.empty()) {
+			err_out = "dns_domain is not configured";
+			return false;
+		}
+		if (node_id == state.node_id) {
+			err_out = "cannot resolve self as remote DNS peer";
+			return false;
+		}
+		if (state.revocations.find(node_id) != state.revocations.end()) {
+			err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+			return false;
+		}
+		dns_domain = state.dns_domain;
+		self_id = state.node_id;
+		dns_port = state.dns_port;
+		cluster_token = state.cluster_token;
+	}
+	(void)self_id;
+
+	if (!quack_mesh::BuildDnsFqdnForNode(node_id, dns_domain, fqdn_out, err_out)) {
+		return false;
+	}
+
+	auto resolver = GetOrCreateDnsResolver(state);
+	const auto host_res = resolver->ResolveHost(fqdn_out);
+	if (!host_res.found) {
+		err_out = host_res.error.empty() ? ("NXDOMAIN for '" + fqdn_out + "'") : host_res.error;
+		return false;
+	}
+
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (state.revocations.find(node_id) != state.revocations.end()) {
+		err_out = "MESH_REVOKED: node '" + node_id + "' has been revoked";
+		return false;
+	}
+	// Never overwrite an existing paired link or pinned pubkey.
+	auto existing = state.links.find(node_id);
+	if (existing != state.links.end()) {
+		return true;
+	}
+	MeshPeerLink link;
+	link.peer_id = node_id;
+	link.uri = quack_mesh::BuildDnsPeerUri(fqdn_out, dns_port);
+	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(node_id);
+	link.state = "UP";
+	link.source = "dns";
+	link.outbound_token = cluster_token;
+	link.last_ok_ms = NowEpochMs();
+	state.links[node_id] = std::move(link);
+	RecomputeRoutingTableLocked(state);
+	return true;
 }
 
 } // namespace duckdb

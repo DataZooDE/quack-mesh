@@ -40,7 +40,7 @@ CALL mesh_up(
 );
 
 # Config persists flat-DNS columns (and NEVER stores plaintext cluster_token)
-query TITBTI
+query TITTTI
 SELECT dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, pull_interval_ms
 FROM _quack_mesh.config;
 ----
@@ -93,7 +93,7 @@ WHERE peer_id IN ('plant-17', 'plant_17');
 statement ok
 CALL mesh_down();
 
-load __TEST_DIR__/dns_flat_restart.db
+load {TEST_DIR}/dns_flat_restart.db
 
 statement ok
 CALL mesh_up(
@@ -115,7 +115,7 @@ restart
 statement ok
 CALL mesh_up();
 
-query TITBTI
+query TITTTI
 SELECT dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, pull_interval_ms
 FROM _quack_mesh.config;
 ----
@@ -132,3 +132,85 @@ query TIT
 SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
 ----
 mesh.local	9502	tofu
+
+# Explicit opt-in network trust works without cluster_token
+statement ok
+CALL mesh_down();
+
+load {TEST_DIR}/dns_flat_net.db
+
+statement ok
+CALL mesh_up(
+    node_id := 'hub-net',
+    listen := '',
+    advertise := 'quack:hub-net.mesh.local:9501',
+    dns_domain := 'mesh.local',
+    dns_port := 9501,
+    dns_trust := 'network'
+);
+
+query TIT
+SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
+----
+mesh.local	9501	network
+
+# dns_txt trust mode works without cluster_token
+statement ok
+CALL mesh_down();
+
+load {TEST_DIR}/dns_flat_txt.db
+
+statement ok
+CALL mesh_up(
+    node_id := 'hub-txt',
+    listen := '',
+    advertise := 'quack:hub-txt.mesh.local:9501',
+    dns_domain := 'mesh.local',
+    dns_port := 9501,
+    dns_trust := 'dns_txt'
+);
+
+query TIT
+SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
+----
+mesh.local	9501	dns_txt
+
+# Explicit oauth trust requires auth_mode := 'quack_oauth'
+statement ok
+CALL mesh_down();
+
+load {TEST_DIR}/dns_flat_oauth.db
+
+statement error
+CALL mesh_up(
+    node_id := 'hub-bad-oauth',
+    listen := '',
+    advertise := 'quack:hub-bad-oauth.mesh.local:9501',
+    dns_domain := 'mesh.local',
+    dns_trust := 'oauth'
+);
+----
+MESH_DNS_AUTH_REQUIRED
+
+# auth_mode := 'quack_oauth' auto-selects dns_trust := 'oauth'
+statement ok
+CALL mesh_up(
+    node_id := 'hub-oauth',
+    listen := '',
+    advertise := 'quack:hub-oauth.mesh.local:9501',
+    dns_domain := 'mesh.local',
+    dns_port := 9501,
+    auth_mode := 'quack_oauth'
+);
+
+query TIT
+SELECT dns_domain, dns_port, dns_trust FROM mesh_status();
+----
+mesh.local	9501	oauth
+
+# Invalid underscore catalog is cleanly ignored by pre_bind (exact match only)
+statement error
+SELECT * FROM bad_underscore_node.main.t;
+----
+bad_underscore_node.main
+

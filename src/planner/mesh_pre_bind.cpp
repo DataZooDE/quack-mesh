@@ -1,4 +1,5 @@
 #include "quack_mesh/mesh_pre_bind.hpp"
+#include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
@@ -439,17 +440,11 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 		return;
 	}
 
-	// Step 0 spike gate: opt-in until flat-DNS dns_domain mode is wired in Phase 2.
-	bool spike_enabled = false;
-	Value spike_val;
-	if (context.TryGetCurrentSetting(Identifier("mesh_pre_bind_spike"), spike_val) && !spike_val.IsNull()) {
-		spike_enabled = spike_val.GetValue<bool>();
-	}
-	if (!spike_enabled) {
+	auto &state = GetMeshState(context);
+	// Lock-free O(1) fast path: zero mutex contention on uninitialized, paired-only, or internal queries.
+	if (!state.has_dns_domain.load(std::memory_order_acquire)) {
 		return;
 	}
-
-	auto &state = GetMeshState(context);
 	bool initialized = false;
 	string self_node_id;
 	string state_catalog;
@@ -461,8 +456,7 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 		state_catalog = state.state_catalog;
 		dns_domain = state.dns_domain;
 	}
-	(void)dns_domain;
-	if (!initialized) {
+	if (!initialized || dns_domain.empty()) {
 		return;
 	}
 
@@ -477,6 +471,16 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 			continue;
 		}
 		if (db_mgr.GetDatabase(Identifier(name))) {
+			continue;
+		}
+		// Exact match only: skip non-RFC-1123 labels (e.g. underscores) without network lookup.
+		if (!quack_mesh::IsValidDnsLabel(name)) {
+			continue;
+		}
+		string fqdn;
+		string err;
+		if (!ResolveAndRegisterDnsPeer(state, name, fqdn, err)) {
+			// NXDOMAIN is negative-cached (10s); let DuckDB emit standard Catalog does not exist error.
 			continue;
 		}
 		Connection conn(*context.db);
@@ -497,10 +501,6 @@ std::vector<std::string> CollectReferencedCatalogNames(const SQLStatement &state
 void RegisterMeshPreBind(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
-
-	ExtensionOption spike_opt("Internal Step 0 spike: lazy-attach unattached catalogs as TYPE mesh in pre_bind",
-	                          LogicalType::BOOLEAN, nullptr, Value::BOOLEAN(false), SetScope::SESSION, false, false);
-	config.AddExtensionOption(Identifier("mesh_pre_bind_spike"), std::move(spike_opt));
 
 	PlannerExtension ext;
 	ext.pre_bind_function = MeshPreBindFun;

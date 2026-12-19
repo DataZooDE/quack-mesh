@@ -7,6 +7,7 @@
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/dns_resolver.hpp"
 #include "quack_mesh/lsdb.hpp"
 #include "quack_mesh/router.hpp"
 
@@ -77,7 +78,7 @@ struct MeshLsaRecord {
 };
 
 struct MeshAuthSession {
-	enum class Kind { LINK, INVITE };
+	enum class Kind { LINK, INVITE, CLUSTER };
 	Kind kind = Kind::LINK;
 	string id;
 };
@@ -129,6 +130,8 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	bool dns_srv = false;
 	string dns_srv_name;
 	string cluster_token; // stored redacted in DuckDB SecretManager (quack_mesh_peer)
+	std::atomic<bool> has_dns_domain{false};
+	std::shared_ptr<quack_mesh::CachingDnsResolver> dns_resolver;
 
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> identity_keys;
 	string identity_pubkey_b64;
@@ -243,6 +246,11 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 /// Looks up a node's public key(s) in `state.links`, `state.lsdb`, or self.
 bool LookupNodePubkey(MeshInstanceState &state, const string &node_id, string &pubkey_out);
 bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &pubkey_out, string &prev_pubkey_out);
+
+/// Flat-mesh DNS resolver & peer registration helpers.
+std::shared_ptr<quack_mesh::CachingDnsResolver> GetOrCreateDnsResolver(MeshInstanceState &state);
+void ClearDnsCache(MeshInstanceState &state);
+bool ResolveAndRegisterDnsPeer(MeshInstanceState &state, const string &node_id, string &fqdn_out, string &err_out);
 
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);
