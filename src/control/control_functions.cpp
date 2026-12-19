@@ -247,6 +247,12 @@ void StartQuackListener(ClientContext &context, MeshInstanceState &state, const 
 	EnsureQuackExtensionLoaded(*context.db);
 
 	Connection conn(*context.db);
+	if (!state.ssl_ca_file.empty()) {
+		conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
+		           "; SET GLOBAL enable_server_cert_verification = true;");
+		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
+		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
+	}
 	auto set_res = conn.Query("SET GLOBAL quack_authentication_function = 'quack_mesh_check_token'; "
 	                          "SET GLOBAL quack_authorization_function = 'quack_mesh_check_authorization';");
 	if (set_res->HasError()) {
@@ -502,11 +508,13 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const string req_auth_mode = GetStringParam(input, "auth_mode", "mesh_key");
 	const string ssl_cert = GetStringParam(input, "ssl_cert_file");
 	const string ssl_key = GetStringParam(input, "ssl_key_file");
+	const string ssl_ca = GetStringParam(input, "ssl_ca_file");
 	const bool default_disable_ssl = ssl_cert.empty() && ssl_key.empty();
 	const bool req_disable_ssl = GetBoolParam(input, "disable_ssl", default_disable_ssl);
 
 	ResolveStateCatalog(context, state, req_catalog);
 	state.disable_ssl = req_disable_ssl;
+	state.ssl_ca_file = ssl_ca;
 	state.started_at_ms = NowEpochMs();
 	auto pi_it = input.named_parameters.find(Identifier("pull_interval"));
 	if (pi_it != input.named_parameters.end() && !pi_it->second.IsNull()) {
@@ -533,10 +541,16 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	} else {
 		if (loaded && state.node_id == req_node_id) {
 			if (!req_listen.empty()) {
+				if (state.serving && (req_listen != state.listen || !ssl_cert.empty())) {
+					StopQuackListener(*context.db, state);
+				}
 				state.listen = req_listen;
 			}
 			if (!req_advertise.empty()) {
 				state.advertise = req_advertise;
+			}
+			if (input.named_parameters.find(Identifier("auth_mode")) != input.named_parameters.end()) {
+				state.auth_mode = req_auth_mode;
 			}
 			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
@@ -1367,6 +1381,7 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("disable_ssl"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		sig.AddKeywordOnly(Identifier("ssl_cert_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("ssl_key_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("ssl_ca_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("pull_interval"), LogicalType::INTERVAL, Value(LogicalType::INTERVAL));
 		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);
 		loader.RegisterFunction(fn);

@@ -26,8 +26,22 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 /// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv}}`).
 string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Reads a uint64_t extension setting (with fallback default).
+/// Reads a uint64_t / string / bool extension setting (with fallback default).
 uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_t default_val);
+string GetMeshConfigString(ClientContext &context, const string &name, const string &default_val);
+bool GetMeshConfigBool(ClientContext &context, const string &name, bool default_val);
+
+/// RAII thread-local scope for forwarding `mesh_principal_token` into envelope builders.
+class ScopedMeshPrincipalToken {
+public:
+	explicit ScopedMeshPrincipalToken(const string &token);
+	~ScopedMeshPrincipalToken();
+	ScopedMeshPrincipalToken(const ScopedMeshPrincipalToken &) = delete;
+	ScopedMeshPrincipalToken &operator=(const ScopedMeshPrincipalToken &) = delete;
+
+private:
+	string prev_;
+};
 
 /// RAII concurrency guard bounded by `mesh_max_inflight`.
 class MeshInflightGuard {

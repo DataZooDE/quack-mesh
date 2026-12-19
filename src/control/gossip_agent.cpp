@@ -201,8 +201,12 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 				std::lock_guard<std::mutex> guard(state.mu);
 				interval_ms = std::max<int64_t>(200, state.pull_interval_ms);
 			}
+			// +/- 15% deterministic/fast jitter to prevent 20-node gossip herd synchronization
+			const int64_t jitter_span = std::max<int64_t>(interval_ms / 7, 1);
+			const int64_t jitter = (NowEpochMs() % (2 * jitter_span + 1)) - jitter_span;
+			const int64_t wait_ms = std::max<int64_t>(200, interval_ms + jitter);
 			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
-			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(interval_ms),
+			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
 			                         [&]() { return state.stop_gossip.load(); });
 		}
 	});

@@ -1,10 +1,12 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
+#include "quack_mesh/auth_bridge_core.hpp"
 #include "quack_mesh/bloom.hpp"
 #include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
+#include "quack_mesh/mesh_auth_bridge.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
@@ -146,6 +148,10 @@ void CheckQueryNodeSafe(QueryNode &node, const string &allowed_mesh_tmp_table) {
 }
 
 void ValidateRemoteQuerySql(const string &sql) {
+	const auto guard_res = quack_mesh::CheckRemoteMeshSqlAllowed(sql);
+	if (!guard_res.allowed) {
+		throw InvalidInputException("%s: %s", guard_res.code, guard_res.reason);
+	}
 	Parser parser(Parser::GetBuiltinParser());
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
@@ -547,12 +553,18 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
+		if (state.auth_mode == "quack_oauth" && !env.principal.empty()) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"catalog_json"};
 		return std::move(bind_data);
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::STATS) {
+		if (state.auth_mode == "quack_oauth" && !env.principal.empty()) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"stats_json"};
 		return std::move(bind_data);
@@ -560,6 +572,9 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
 		ValidateRemoteQuerySql(env.sql);
+		if (state.auth_mode == "quack_oauth") {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+		}
 		if (!env.schema_hash.empty()) {
 			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
 		}
@@ -583,6 +598,19 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 			throw InvalidInputException("MESH_MALFORMED: write envelope missing qid");
 		}
 		ValidateRemoteWriteSql(env.sql, env.kind, env.qid);
+		if (state.auth_mode == "quack_oauth") {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+		} else {
+			Value aw_val;
+			bool allow_writes = true;
+			if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
+				allow_writes = aw_val.GetValue<bool>();
+			}
+			const auto dec = quack_mesh::EvaluateMeshKeyFallback(true, allow_writes, true);
+			if (!dec.allowed) {
+				throw InvalidInputException("%s: %s", dec.code, dec.reason);
+			}
+		}
 		if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
 		    !env.schema_hash.empty()) {
 			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
@@ -1356,6 +1384,8 @@ void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t tt
 
 namespace {
 
+thread_local string g_tls_principal_token;
+
 string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<string> &route,
                                     quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
                                     const string &qid, int64_t batch, int64_t timeout_ms) {
@@ -1375,6 +1405,7 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	env.sql = sql;
 	env.schema_hash = schema_hash;
 	env.batch = batch;
+	env.principal = g_tls_principal_token;
 
 	string err;
 	if (!quack_mesh::SignEnvelope(env, state.identity_keys.private_key, err)) {
@@ -1670,6 +1701,34 @@ uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_
 	return default_val;
 }
 
+string GetMeshConfigString(ClientContext &context, const string &name, const string &default_val) {
+	Value val;
+	if (context.TryGetCurrentSetting(Identifier(name), val) && !val.IsNull()) {
+		return val.ToString();
+	}
+	return default_val;
+}
+
+bool GetMeshConfigBool(ClientContext &context, const string &name, bool default_val) {
+	Value val;
+	if (context.TryGetCurrentSetting(Identifier(name), val) && !val.IsNull()) {
+		try {
+			return val.GetValue<bool>();
+		} catch (...) {
+			return default_val;
+		}
+	}
+	return default_val;
+}
+
+ScopedMeshPrincipalToken::ScopedMeshPrincipalToken(const string &token) : prev_(g_tls_principal_token) {
+	g_tls_principal_token = token;
+}
+
+ScopedMeshPrincipalToken::~ScopedMeshPrincipalToken() {
+	g_tls_principal_token = prev_;
+}
+
 MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight) : state_(&state) {
 	const uint64_t cap = std::max<uint64_t>(max_inflight, 1);
 	std::unique_lock<std::mutex> lock(state_->inflight_mu);
@@ -1761,14 +1820,24 @@ void MeshBloomContainsAny(DataChunk &args, ExpressionState &, Vector &result) {
 void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
-	config.AddExtensionOption("mesh_inline_limit",
-	                          "Maximum bytes for inline VALUES shipping in federated joins (default 4 MiB)",
-	                          LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInlineLimitBytes));
-	config.AddExtensionOption("mesh_in_list_max",
-	                          "Maximum distinct keys for runtime IN-list semi-join before switching to Bloom filter",
-	                          LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInListMax));
-	config.AddExtensionOption("mesh_max_inflight", "Maximum concurrent remote mesh fragment executions",
-	                          LogicalType::UBIGINT, Value::UBIGINT(16));
+	auto add_global_opt = [&](const string &name, const string &desc, LogicalType type, Value def_val) {
+		ExtensionOption opt(desc, std::move(type), nullptr, std::move(def_val), SetScope::GLOBAL, false, false);
+		config.AddExtensionOption(Identifier(name), std::move(opt));
+	};
+	add_global_opt("mesh_inline_limit",
+	               "Maximum bytes for inline VALUES shipping in federated joins (default 4 MiB)",
+	               LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInlineLimitBytes));
+	add_global_opt("mesh_in_list_max",
+	               "Maximum distinct keys for runtime IN-list semi-join before switching to Bloom filter",
+	               LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInListMax));
+	add_global_opt("mesh_max_inflight", "Maximum concurrent remote mesh fragment executions",
+	               LogicalType::UBIGINT, Value::UBIGINT(16));
+	add_global_opt("mesh_auth_mode", "Mesh authentication mode ('mesh_key' or 'quack_oauth')",
+	               LogicalType::VARCHAR, Value("mesh_key"));
+	add_global_opt("mesh_principal_token", "Caller bearer JWT forwarded in quack_oauth mode",
+	               LogicalType::VARCHAR, Value(""));
+	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default true)",
+	               LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
 	{
 		ScalarFunctionSet bloom_set("mesh_bloom_contains");
