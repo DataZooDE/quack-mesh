@@ -1,0 +1,191 @@
+# name: test/sql/mesh_visualize_and_reconcile.test
+# description: Stage 1 tests for mesh_topology_nodes(), mesh_topology_edges(), mesh_visualize*(), and mesh_reconcile()
+# group: [quack_mesh]
+
+require quack_mesh
+
+load {TEST_DIR}/viz_stage1.db
+
+statement ok
+CALL mesh_up(
+    node_id   := 'hub',
+    listen    := '',
+    advertise := 'quack:hub.internal:19501'
+);
+
+# ---------------------------------------------------------------------------
+# 1. Seed links, LSDB (multi-hop hub -> region -> plant_17), pending peer,
+#    revoked node, and local trace_local rows, then restart to load into state.
+# ---------------------------------------------------------------------------
+statement ok
+INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, source, via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override)
+VALUES
+    ('region', 'quack:region.internal:19502', 'pk_region', 'quack_mesh_link_region', 'UP', 12.4, 250.0, 0, 'paired', '', '', false, false),
+    ('bastion_peer', 'quack:127.0.0.1:19599', 'pk_bastion', 'quack_mesh_link_bastion_peer', 'UP', 45.0, 50.0, 0, 'tunnel', 'ssh_prod', 'quack:bastion.internal:19509', true, true);
+
+statement ok
+INSERT INTO _quack_mesh.lsa (node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, sig, rotation_sig, received_at, rx_seq)
+VALUES
+    ('region', 1, 2, '[{"peer_id":"hub","uri":"quack:hub.internal:19501","state":"UP","rtt_ms":12.4,"mbps":250.0},{"peer_id":"plant_17","uri":"quack:plant17.internal:19503","state":"UP","rtt_ms":8.2,"mbps":100.0}]', 'cat', 'stats', 'pk_region', '', '', TIMESTAMP '2026-12-19 10:00:00', 1),
+    ('plant_17', 1, 1, '[{"peer_id":"region","uri":"quack:region.internal:19502","state":"UP","rtt_ms":8.2,"mbps":100.0}]', 'cat', 'stats', 'pk_plant17', '', '', TIMESTAMP '2026-12-19 10:00:00', 2);
+
+statement ok
+INSERT INTO _quack_mesh.pending_peers (node_id, pubkey, advertise_uri, requested_at, status)
+VALUES ('plant_18', 'pk_plant18', 'quack:plant18.internal:19504', TIMESTAMP '2026-12-19 10:01:00', 'PENDING');
+
+statement ok
+INSERT INTO _quack_mesh.revocations (revoked_node_id, revoked_pubkey, revoked_at, reason, issuer_id, issuer_sig)
+VALUES ('old_node', 'pk_old', TIMESTAMP '2026-12-19 09:00:00', 'decommissioned', 'hub', 'sig_rev');
+
+statement ok
+INSERT INTO _quack_mesh.trace_local (qid, attempt, hop, node_id, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, error)
+VALUES ('q-trace-1', 1, 0, 'hub', 'coordinator', '', 'region', 1000, 1010, 1050, 4000, 80000, '');
+
+statement ok
+CALL mesh_up();
+
+# ---------------------------------------------------------------------------
+# 2. mesh_topology_nodes() graph contract
+# ---------------------------------------------------------------------------
+query TTTTIT
+SELECT id, status, "group", lane, hops, source
+FROM mesh_topology_nodes()
+ORDER BY id;
+----
+bastion_peer	ok	tunnel	Leaf	1	tunnel
+hub	ok	self	Coordinator	0	self
+old_node	bad	revoked	Revoked	-1	revoked
+plant_17	ok	lsdb	Leaf	2	lsdb
+plant_18	warn	pending	Pending	-1	pending
+region	ok	paired	Relay	1	paired
+
+# ---------------------------------------------------------------------------
+# 3. mesh_topology_edges() and include_trace := true overlay
+# ---------------------------------------------------------------------------
+query TTTTR
+SELECT source, target, style, status, round(value, 1)
+FROM mesh_topology_edges()
+ORDER BY source, target, style;
+----
+hub	bastion_peer	dashed	ok	50.0
+hub	region	solid	ok	250.0
+plant_17	region	solid	ok	100.0
+region	hub	solid	ok	250.0
+region	plant_17	solid	ok	100.0
+
+query TTTR
+SELECT source, target, style, round(value, 1)
+FROM mesh_topology_edges(include_trace := true)
+WHERE style = 'flow'
+ORDER BY source, target;
+----
+hub	region	flow	80000.0
+
+# ---------------------------------------------------------------------------
+# 4. mesh_visualize*() validation and MESH_VIZ_EXTENSION_MISSING
+# ---------------------------------------------------------------------------
+statement error
+CALL mesh_visualize(port := 0, open_browser := false);
+----
+port
+
+statement error
+CALL mesh_visualize(port := 70000, open_browser := false);
+----
+port
+
+statement error
+CALL mesh_visualize(mode := 'invalid', open_browser := false);
+----
+mode
+
+statement error
+CALL mesh_visualize(refresh_s := -1, open_browser := false);
+----
+refresh_s
+
+statement error
+CALL mesh_visualize(port := 18095, open_browser := false);
+----
+MESH_VIZ_EXTENSION_MISSING
+
+# ---------------------------------------------------------------------------
+# 5. mesh_visualize*() happy path via lightweight SQL macro stubs
+# ---------------------------------------------------------------------------
+statement ok
+CREATE MACRO anofox_serve_dashboards(dir, port, opts) AS (
+    dir || '|' || CAST(port AS VARCHAR) || '|' || opts
+);
+
+statement ok
+CREATE MACRO anofox_serve_refresh(port) AS (
+    'refreshed:' || CAST(port AS VARCHAR)
+);
+
+statement ok
+CREATE MACRO anofox_serve_stop(port) AS (
+    'stopped:' || CAST(port AS VARCHAR)
+);
+
+query TTTT
+SELECT url, mode, plugin, status
+FROM mesh_visualize(
+    port         := 18095,
+    mode         := 'dashboard',
+    plugin_path  := '/tmp/quack_mesh_plugin.wasm',
+    open_browser := false,
+    refresh_s    := 7
+);
+----
+http://127.0.0.1:18095/d/mesh_console	dashboard	/tmp/quack_mesh_plugin.wasm	STARTED
+
+query T
+SELECT status FROM mesh_visualize_refresh(port := 18095);
+----
+refreshed:18095
+
+query T
+SELECT status FROM mesh_visualize_stop(port := 18095);
+----
+stopped:18095
+
+# Verify custom dashboard_dir is respected and writeback JSON is validated
+statement error
+CALL mesh_visualize(port := 18096, writeback := '{not-json', open_browser := false);
+----
+writeback
+
+statement ok
+SELECT * FROM mesh_visualize(
+    port         := 18096,
+    mode         := 'dashboard',
+    open_browser := false,
+    writeback    := '{"dir":"/tmp/wb"}'
+);
+
+query T
+SELECT status FROM mesh_visualize_stop(port := 18096);
+----
+stopped:18096
+
+# ---------------------------------------------------------------------------
+# 6. mesh_reconcile() contract (pending Stage 2 merge of feat/viz-reconcile-core)
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE desired_links (peer_id VARCHAR, uri VARCHAR, pubkey VARCHAR, via_tunnel VARCHAR);
+
+statement ok
+CREATE TABLE desired_decisions (node_id VARCHAR, action VARCHAR, reason VARCHAR, stamped_by VARCHAR);
+
+statement ok
+INSERT INTO desired_decisions VALUES ('plant_18', 'approve', 'verified rack 4', 'ops@example.com');
+
+query TTT
+SELECT action, target, status
+FROM mesh_reconcile(
+    desired_links := 'desired_links',
+    decisions     := 'desired_decisions',
+    dry_run       := true
+);
+----
+APPROVE	plant_18	PLANNED

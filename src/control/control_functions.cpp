@@ -1917,6 +1917,311 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 	return std::move(gs);
 }
 
+// ---------------------------------------------------------------------------
+// Graph-contract views for anofox-visualization:
+//   mesh_topology_nodes(), mesh_topology_edges(include_trace := false)
+// ---------------------------------------------------------------------------
+
+string MapLinkStateToBadge(const string &link_state) {
+	const string up = StringUtil::Upper(link_state);
+	if (up == "DOWN" || up == "REVOKED") {
+		return "bad";
+	}
+	if (up == "SUSPECT" || up == "PENDING") {
+		return "warn";
+	}
+	return "ok";
+}
+
+unique_ptr<FunctionData> MeshTopologyNodesBind(ClientContext &, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE,
+	                LogicalType::INTEGER, LogicalType::VARCHAR};
+	names = {"id", "title", "mainstat", "status", "group", "lane", "story", "rtt_ms", "hops", "source"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (!state.initialized) {
+		return std::move(gs);
+	}
+	RecomputeRoutingTableLocked(state);
+
+	// Classify relays: any node sitting as an intermediate hop in a reachable route,
+	// or advertising > 1 distinct peer in its LSDB links_json.
+	std::unordered_set<string> relay_nodes;
+	for (const auto &rt : state.routing_table.AllRoutes()) {
+		if (rt.reachable && rt.path.size() >= 3) {
+			for (size_t i = 1; i + 1 < rt.path.size(); ++i) {
+				relay_nodes.insert(rt.path[i]);
+			}
+		}
+	}
+	for (const auto &kv : state.lsdb) {
+		if (kv.first == state.node_id) {
+			continue;
+		}
+		auto arr = nlohmann::json::parse(kv.second.links_json, nullptr, false);
+		if (!arr.is_array()) {
+			continue;
+		}
+		std::unordered_set<string> peers;
+		for (const auto &elem : arr) {
+			if (!elem.is_object()) {
+				continue;
+			}
+			const auto st_it = elem.find("state");
+			if (st_it != elem.end() && st_it->is_string() && StringUtil::Upper(st_it->get<string>()) == "DOWN") {
+				continue;
+			}
+			const auto pid_it = elem.find("peer_id");
+			if (pid_it != elem.end() && pid_it->is_string() && !pid_it->get<string>().empty()) {
+				peers.insert(pid_it->get<string>());
+			}
+		}
+		if (peers.size() > 1) {
+			relay_nodes.insert(kv.first);
+		}
+	}
+
+	std::unordered_map<string, size_t> emitted_idx;
+	auto upsert_node = [&](const string &id, const string &title, const string &mainstat, const string &status,
+	                       const string &group, const string &lane, const string &story, double rtt_ms, int32_t hops,
+	                       const string &source) {
+		vector<Value> row = {Value(id),     Value(title),  Value(mainstat),     Value(status),
+		                     Value(group),  Value(lane),   Value(story),        Value::DOUBLE(rtt_ms),
+		                     Value::INTEGER(hops), Value(source)};
+		auto it = emitted_idx.find(id);
+		if (it != emitted_idx.end()) {
+			gs->rows[it->second] = std::move(row);
+		} else {
+			emitted_idx[id] = gs->rows.size();
+			gs->rows.push_back(std::move(row));
+		}
+	};
+
+	// 1. Self (Coordinator)
+	const string self_stat = state.listen.empty() ? "client" : state.listen;
+	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", "Coordinator",
+	            "Local node (" + state.auth_mode + ")", 0.0, 0, "self");
+
+	// 2. Direct links
+	for (const auto &kv : state.links) {
+		const auto &l = kv.second;
+		if (l.peer_id == state.node_id) {
+			continue;
+		}
+		const string src = l.source.empty() ? "paired" : l.source;
+		const string status = MapLinkStateToBadge(l.state);
+		const string lane = relay_nodes.count(l.peer_id) ? "Relay" : "Leaf";
+		int32_t hops = 1;
+		if (auto rt = state.routing_table.GetRoute(l.peer_id); rt && rt->reachable && rt->path.size() > 1) {
+			hops = static_cast<int32_t>(rt->path.size() - 1);
+		}
+		const string mainstat =
+		    l.rtt_ms > 0.0 ? StringUtil::Format("%.1f ms", l.rtt_ms) : (l.state.empty() ? "UP" : l.state);
+		string story = l.uri;
+		if (!l.via_tunnel.empty()) {
+			story += " via " + l.via_tunnel;
+		}
+		upsert_node(l.peer_id, l.peer_id, mainstat, status, src, lane, story, l.rtt_ms, hops, src);
+	}
+
+	// 3. Multi-hop LSDB peers not directly linked
+	for (const auto &kv : state.lsdb) {
+		const string &nid = kv.first;
+		if (nid == state.node_id || emitted_idx.count(nid) != 0) {
+			continue;
+		}
+		bool reachable = false;
+		int32_t hops = -1;
+		double cost = 0.0;
+		string path_str;
+		if (auto rt = state.routing_table.GetRoute(nid); rt) {
+			reachable = rt->reachable;
+			if (reachable && rt->path.size() > 1) {
+				hops = static_cast<int32_t>(rt->path.size() - 1);
+				cost = rt->cost;
+				for (size_t i = 0; i < rt->path.size(); ++i) {
+					if (i > 0) {
+						path_str += " -> ";
+					}
+					path_str += rt->path[i];
+				}
+			}
+		}
+		const string status = reachable ? "ok" : "bad";
+		const string lane = relay_nodes.count(nid) ? "Relay" : "Leaf";
+		const string mainstat = reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
+		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
+		upsert_node(nid, nid, mainstat, status, "lsdb", lane, story, cost, hops, "lsdb");
+	}
+
+	// 4. Pending peers awaiting approval
+	for (const auto &kv : state.pending_peers) {
+		const auto &p = kv.second;
+		if (p.node_id == state.node_id || emitted_idx.count(p.node_id) != 0) {
+			continue;
+		}
+		upsert_node(p.node_id, p.node_id, p.status, "warn", "pending", "Pending",
+		            p.advertise_uri.empty() ? "Awaiting approval" : p.advertise_uri, 0.0, -1, "pending");
+	}
+
+	// 5. Revoked nodes (always override status to 'bad')
+	for (const auto &kv : state.revocations) {
+		const string &nid = kv.first;
+		if (nid == state.node_id) {
+			continue;
+		}
+		const string reason = kv.second.empty() ? "revoked" : kv.second;
+		upsert_node(nid, nid, "REVOKED", "bad", "revoked", "Revoked", reason, 0.0, -1, "revoked");
+	}
+
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshTopologyEdgesBind(ClientContext &, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"source", "target", "value", "label", "style", "status", "tip"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &context,
+                                                           TableFunctionInitInput &init_input) {
+	const auto &args = init_input.bind_data->Cast<CallArgsBindData>();
+	const bool include_trace = GetBoolParam(args, "include_trace", false);
+
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+
+	string self_id;
+	string state_catalog;
+	string trace_qid;
+	bool initialized = false;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		initialized = state.initialized;
+		if (!initialized) {
+			return std::move(gs);
+		}
+		self_id = state.node_id;
+		state_catalog = state.state_catalog;
+		trace_qid = state.last_query_info.qid;
+
+		// 1. Direct outbound links from self
+		for (const auto &kv : state.links) {
+			const auto &l = kv.second;
+			const double val = l.mbps > 0.0 ? l.mbps : 1.0;
+			const string src = l.source.empty() ? "paired" : l.source;
+			const string style = (!l.via_tunnel.empty() || src == "tunnel") ? "dashed" : "solid";
+			const string status = MapLinkStateToBadge(l.state);
+			const string label =
+			    l.rtt_ms > 0.0 ? StringUtil::Format("%.1f ms · %s", l.rtt_ms, src) : src;
+			string tip = l.uri;
+			if (!l.via_tunnel.empty()) {
+				tip += " (via " + l.via_tunnel + ")";
+			}
+			if (l.failures > 0) {
+				tip += StringUtil::Format(" · failures=%d", l.failures);
+			}
+			gs->rows.push_back({Value(self_id), Value(l.peer_id), Value::DOUBLE(val), Value(label),
+			                    Value(style), Value(status), Value(tip)});
+		}
+
+		// 2. Peer-advertised links from LSDB
+		for (const auto &kv : state.lsdb) {
+			if (kv.first == self_id) {
+				continue;
+			}
+			auto arr = nlohmann::json::parse(kv.second.links_json, nullptr, false);
+			if (!arr.is_array()) {
+				continue;
+			}
+			for (const auto &elem : arr) {
+				if (!elem.is_object()) {
+					continue;
+				}
+				const auto pid_it = elem.find("peer_id");
+				if (pid_it == elem.end() || !pid_it->is_string() || pid_it->get<string>().empty()) {
+					continue;
+				}
+				const string target = pid_it->get<string>();
+				const double rtt_ms = (elem.contains("rtt_ms") && elem["rtt_ms"].is_number())
+				                          ? elem["rtt_ms"].get<double>()
+				                          : 0.0;
+				const double mbps = (elem.contains("mbps") && elem["mbps"].is_number())
+				                        ? elem["mbps"].get<double>()
+				                        : 0.0;
+				const string st = (elem.contains("state") && elem["state"].is_string())
+				                      ? elem["state"].get<string>()
+				                      : "UP";
+				const string uri = (elem.contains("uri") && elem["uri"].is_string())
+				                       ? elem["uri"].get<string>()
+				                       : "";
+				const double val = mbps > 0.0 ? mbps : 1.0;
+				const string status = MapLinkStateToBadge(st);
+				const string label = rtt_ms > 0.0 ? StringUtil::Format("%.1f ms · lsdb", rtt_ms) : "lsdb";
+				gs->rows.push_back({Value(kv.first), Value(target), Value::DOUBLE(val), Value(label),
+				                    Value("solid"), Value(status), Value(uri)});
+			}
+		}
+	}
+
+	// 3. Optional trace flow overlay from _quack_mesh.trace_local
+	if (include_trace) {
+		const string tbl = QuoteMeshSqlIdentifier(state_catalog) + "._quack_mesh.trace_local";
+		Connection conn(*context.db);
+		if (trace_qid.empty()) {
+			auto qres = conn.Query(StringUtil::Format("SELECT qid FROM %s ORDER BY t0 DESC LIMIT 1", tbl));
+			if (!qres->HasError()) {
+				if (auto chunk = qres->Fetch(); chunk && chunk->size() > 0 && !chunk->GetValue(0, 0).IsNull()) {
+					trace_qid = chunk->GetValue(0, 0).ToString();
+				}
+			}
+		}
+		if (!trace_qid.empty()) {
+			auto res = conn.Query(StringUtil::Format(
+			    "SELECT node_id, coalesce(peer_out, ''), rows, bytes, coalesce(error, '') "
+			    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
+			    tbl, SqlQuote(trace_qid)));
+			if (!res->HasError()) {
+				while (auto chunk = res->Fetch()) {
+					for (idx_t r = 0; r < chunk->size(); ++r) {
+						const string src = chunk->GetValue(0, r).IsNull() ? "" : chunk->GetValue(0, r).ToString();
+						const string dst = chunk->GetValue(1, r).IsNull() ? "" : chunk->GetValue(1, r).ToString();
+						if (src.empty() || dst.empty()) {
+							continue;
+						}
+						const int64_t rows = chunk->GetValue(2, r).IsNull() ? 0 : chunk->GetValue(2, r).GetValue<int64_t>();
+						const int64_t bytes =
+						    chunk->GetValue(3, r).IsNull() ? 0 : chunk->GetValue(3, r).GetValue<int64_t>();
+						const string err = chunk->GetValue(4, r).IsNull() ? "" : chunk->GetValue(4, r).ToString();
+						const string label = StringUtil::Format("%lld rows · %lld B", static_cast<long long>(rows),
+						                                        static_cast<long long>(bytes));
+						const string status = err.empty() ? "ok" : "bad";
+						const string tip = err.empty() ? ("qid=" + trace_qid) : ("qid=" + trace_qid + " err=" + err);
+						gs->rows.push_back({Value(src), Value(dst), Value::DOUBLE(static_cast<double>(bytes)),
+						                    Value(label), Value("flow"), Value(status), Value(tip)});
+					}
+				}
+			}
+		}
+	}
+
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_rotate_key()
+// ---------------------------------------------------------------------------
+
 unique_ptr<FunctionData> MeshRotateKeyBind(ClientContext &, TableFunctionBindInput &input,
                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -2331,6 +2636,21 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		trace_set.AddFunction(
 		    TableFunction({LogicalType::VARCHAR}, ScanVectorRows, MeshTraceBind, MeshTraceInit));
 		loader.RegisterFunction(trace_set);
+	}
+
+	// mesh_topology_nodes()
+	{
+		TableFunction fn("mesh_topology_nodes", {}, ScanVectorRows, MeshTopologyNodesBind, MeshTopologyNodesInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_topology_edges(include_trace := false)
+	{
+		FunctionSignature sig;
+		sig.AddKeywordOnly(Identifier("include_trace"), LogicalType::BOOLEAN, Value::BOOLEAN(false));
+		TableFunction fn("mesh_topology_edges", std::move(sig), ScanVectorRows, MeshTopologyEdgesBind,
+		                 MeshTopologyEdgesInit);
+		loader.RegisterFunction(fn);
 	}
 
 	// mesh_rotate_key()

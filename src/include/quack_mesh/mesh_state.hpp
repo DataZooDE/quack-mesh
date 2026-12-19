@@ -175,6 +175,9 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::vector<quack_mesh::RevocationRecord> revocation_records;
 	MeshLastQueryInfo last_query_info;
 
+	// Managed temporary dashboard directories created by mesh_visualize(), keyed by port.
+	std::unordered_map<int32_t, string> managed_viz_dirs;
+
 	// Background gossip & probe agent
 	DatabaseInstance *owner_db = nullptr;
 	std::thread gossip_thread;
