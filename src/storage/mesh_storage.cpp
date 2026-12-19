@@ -1381,16 +1381,24 @@ void SyncAttachedPeerCatalogs(DatabaseInstance &db, MeshInstanceState &state) {
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		std::unordered_set<string> seen;
-		for (const auto &kv : state.links) {
-			if (kv.first != state.node_id && state.revocations.find(kv.first) == state.revocations.end() &&
-			    seen.insert(kv.first).second) {
-				peers_to_attach.push_back(kv.first);
+		auto add_candidate = [&](const string &pid) {
+			if (!pid.empty() && pid != state.node_id && state.revocations.find(pid) == state.revocations.end() &&
+			    seen.insert(pid).second) {
+				peers_to_attach.push_back(pid);
 			}
+		};
+		for (const auto &kv : state.links) {
+			add_candidate(kv.first);
 		}
 		for (const auto &kv : state.lsdb) {
-			if (kv.first != state.node_id && state.revocations.find(kv.first) == state.revocations.end() &&
-			    seen.insert(kv.first).second) {
-				peers_to_attach.push_back(kv.first);
+			add_candidate(kv.first);
+			Json edges = Json::parse(kv.second.links_json, nullptr, false);
+			if (edges.is_array()) {
+				for (const auto &e : edges) {
+					if (e.is_object() && e.contains("peer_id") && e["peer_id"].is_string()) {
+						add_candidate(e["peer_id"].get<string>());
+					}
+				}
 			}
 		}
 	}
