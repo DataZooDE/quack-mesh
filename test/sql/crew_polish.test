@@ -1,0 +1,87 @@
+# name: test/sql/crew_polish.test
+# description: Crew-review polish & remaining findings regression tests (HIGH-11/17, MED-04/09/10/13/14, LOW-01)
+# group: [quack_mesh]
+
+require quack_mesh
+
+# HIGH-11: mesh_allow_writes defaults to false (deny-by-default)
+query T
+SELECT value FROM duckdb_settings() WHERE name = 'mesh_allow_writes';
+----
+false
+
+# MED-09: mesh_query_timeout setting exists and defaults to 60000 ms
+query T
+SELECT value FROM duckdb_settings() WHERE name = 'mesh_query_timeout';
+----
+60000
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
+
+statement ok
+CREATE TABLE main.items (id INTEGER PRIMARY KEY, val VARCHAR, payload BLOB);
+
+statement ok
+INSERT INTO main.items VALUES (1, 'init', '\xAA\xBB'::BLOB);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_remote (TYPE mesh);
+
+# HIGH-11: Remote write in mesh_key mode is denied by default with MESH_WRITE_DENIED naming owner & opt-in
+statement error
+INSERT INTO hub_remote.main.items VALUES (2, 'blocked', '\x00'::BLOB);
+----
+MESH_WRITE_DENIED
+
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+# MED-04: BLOB literals with NUL / non-UTF8 bytes round-trip intact via from_hex()
+statement ok
+INSERT INTO hub_remote.main.items VALUES (2, 'bin', '\x00\x01\xFF'::BLOB);
+
+query IT
+SELECT octet_length(payload)::BIGINT, hex(payload) FROM main.items WHERE id = 2;
+----
+3	0001FF
+
+# HIGH-17: RETURNING and MERGE fail with typed MESH_UNSUPPORTED_* errors
+statement error
+INSERT INTO hub_remote.main.items VALUES (3, 'ret', '\x01'::BLOB) RETURNING *;
+----
+MESH_UNSUPPORTED_RETURNING
+
+statement error
+MERGE INTO hub_remote.main.items t USING (SELECT 1 AS id, 'm' AS val, '\x02'::BLOB AS payload) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val;
+----
+MESH_UNSUPPORTED_MERGE
+
+# MED-10: Zero-arg mesh_trace() works
+query I
+SELECT count(*) >= 0 FROM mesh_trace();
+----
+true
+
+# MED-13: Validate max_uses and reject unknown-node mesh_revoke unless force := true
+statement error
+SELECT token FROM mesh_invite(ttl := INTERVAL 10 MINUTE, max_uses := 0);
+----
+max_uses
+
+statement error
+CALL mesh_revoke('unknown_node');
+----
+MESH_UNKNOWN_NODE
+
+statement ok
+CALL mesh_revoke('unknown_node', force := true);
+
+# LOW-01: mesh_ping count > 100 rejected
+statement error
+SELECT * FROM mesh_ping('hub', count := 101);
+----
+100
+
+statement ok
+CALL mesh_down();
