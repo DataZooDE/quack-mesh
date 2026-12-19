@@ -15,4 +15,4 @@ Run standalone:
 python3 examples/08_mdns_local_discovery/run.py
 ```
 
-See [Guide 08: `erpl-tunnel` & Local mDNS Discovery](../../docs/guides/08-erpl-tunnel-and-mdns.md).
+See [Guide 08: `quack-tunnel` & Local mDNS Discovery](../../docs/guides/08-quack-tunnel-and-mdns.md).

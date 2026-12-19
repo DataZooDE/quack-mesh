@@ -947,7 +947,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const string req_cluster_token = has_cluster_token_param ? GetStringParam(input, "cluster_token") : "";
 	const string req_tunnel_secret = has_tunnel_secret_param ? GetStringParam(input, "tunnel_secret") : "";
 	const string req_tunnel_tag =
-	    has_tunnel_tag_param ? quack_mesh::NormalizeTunnelTag(GetStringParam(input, "tunnel_tag")) : "tag:erpl-tunnel";
+	    has_tunnel_tag_param ? quack_mesh::NormalizeTunnelTag(GetStringParam(input, "tunnel_tag")) : "tag:quack-tunnel";
 	int64_t req_tunnel_port = 0;
 	if (has_tunnel_port_param) {
 		req_tunnel_port = input.named_parameters.at(Identifier("tunnel_port")).GetValue<int64_t>();
@@ -991,7 +991,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	bool eff_dns_srv = has_dns_srv_param ? req_dns_srv : (loaded ? state.dns_srv : false);
 	string eff_dns_srv_name = has_dns_srv_name_param ? req_dns_srv_name : (loaded ? state.dns_srv_name : "");
 	string eff_tunnel_secret = has_tunnel_secret_param ? req_tunnel_secret : (loaded ? state.tunnel_secret : "");
-	string eff_tunnel_tag = has_tunnel_tag_param ? req_tunnel_tag : (loaded ? state.tunnel_tag : "tag:erpl-tunnel");
+	string eff_tunnel_tag = has_tunnel_tag_param ? req_tunnel_tag : (loaded ? state.tunnel_tag : "tag:quack-tunnel");
 	uint16_t eff_tunnel_port = loaded ? state.tunnel_port : 9494;
 	if (has_tunnel_port_param) {
 		eff_tunnel_port = static_cast<uint16_t>(req_tunnel_port);

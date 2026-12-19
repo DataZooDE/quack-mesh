@@ -2,7 +2,7 @@
 
 > **What this essay covers:** Before a DuckDB instance can ship a single SQL fragment to another node, it has to answer a deceptively simple question: *where is that peer, what port is it listening on, and how do I know it is actually the peer I meant?* This guide walks through the four discovery planes supported by `quack_mesh`, why there is no single "one-size-fits-all" discovery mechanism, and why custom gossip is deliberately turned **off** everywhere a better plane already exists.
 
-If you are looking for step-by-step setup recipes, start with the operational guides: [Getting Started](../guides/01-getting-started.md), [Flat-Mesh DNS (Tailscale & Kubernetes)](../guides/07-dns-flat-mesh-tailscale-k8s.md), and [`erpl-tunnel` & mDNS](../guides/08-erpl-tunnel-and-mdns.md). For cryptographic identity, TOFU, and `quack-oauth`, read [Security & Trust Principles](./02-security-and-trust-principles.md).
+If you are looking for step-by-step setup recipes, start with the operational guides: [Getting Started](../guides/01-getting-started.md), [Flat-Mesh DNS (Tailscale & Kubernetes)](../guides/07-dns-flat-mesh-tailscale-k8s.md), and [`quack-tunnel` & mDNS](../guides/08-quack-tunnel-and-mdns.md). For cryptographic identity, TOFU, and `quack-oauth`, read [Security & Trust Principles](./02-security-and-trust-principles.md).
 
 ---
 
@@ -20,7 +20,7 @@ A central registry becomes a single point of failure, another daemon to operate,
 Instead, discovery is decomposed into four distinct planes matched to the **network reality** you already have:
 
 1. **Flat DNS (`dns_domain`)** — when a DNS plane (Tailscale MagicDNS, Kubernetes CoreDNS) already maps names to reachable IPs.
-2. **Tunnel Provider (`erpl-tunnel`: `tunnel_secret` / `via_tunnel`)** — when an overlay VPN or SSH bastion already solves reachability and encryption.
+2. **Tunnel Provider (`quack-tunnel`: `tunnel_secret` / `via_tunnel`)** — when an overlay VPN or SSH bastion already solves reachability and encryption.
 3. **Local LAN mDNS / DNS-SD (`mdns := true`)** — when peers share a single L2 broadcast domain with no DNS server at all.
 4. **Multi-Hop Paired Relays (`mesh_invite` / `mesh_join` + LSDB gossip)** — when firewalled nodes genuinely cannot establish direct L3 connections and must route across intermediate relays.
 
@@ -74,11 +74,11 @@ To query `SRV` and `TXT` records (POSIX `getaddrinfo` only resolves `A`/`AAAA`),
 
 ---
 
-## 3. Mode 2: Tunnel-Provider Mode (`erpl-tunnel`)
+## 3. Mode 2: Tunnel-Provider Mode (`quack-tunnel`)
 
 ### The mental model
 
-Sometimes you have no OS-level VPN daemon (`tailscaled`), no root privileges, or no direct IP route to a plant behind an SSH bastion. The companion [`erpl-tunnel`](https://github.com/DataZooDE/erpl-tunnel) DuckDB extension embeds three transports inside DuckDB itself:
+Sometimes you have no OS-level VPN daemon (`tailscaled`), no root privileges, or no direct IP route to a plant behind an SSH bastion. The companion [`quack-tunnel`](https://github.com/DataZooDE/quack-tunnel) DuckDB extension embeds three transports inside DuckDB itself:
 
 - **Tailscale / Headscale (`tsnet`)** — userspace WireGuard with node tags and peer maps.
 - **NetBird (`client/embed`)** — userspace WireGuard mesh via setup keys.
@@ -86,11 +86,11 @@ Sometimes you have no OS-level VPN daemon (`tailscaled`), no root privileges, or
 
 ### Why integrate over SQL instead of linking C++ / Go / `libssh2`?
 
-Linking `erpl-tunnel` at compile time would pull a Go runtime, `tsnet`, NetBird's embedded client, and `libssh2` into every `quack_mesh` binary — even for users who only run plain Quack or Kubernetes CoreDNS.
+Linking `quack-tunnel` at compile time would pull a Go runtime, `tsnet`, NetBird's embedded client, and `libssh2` into every `quack_mesh` binary — even for users who only run plain Quack or Kubernetes CoreDNS.
 
-Instead, `quack_mesh` talks to `erpl_tunnel` **strictly through DuckDB SQL** (`src/control/tunnel_bridge.cpp`):
+Instead, `quack_mesh` talks to `quack_tunnel` **strictly through DuckDB SQL** (`src/control/tunnel_bridge.cpp`):
 
-- `EnsureErplTunnelLoaded` inspects `duckdb_functions()` for `tunnel_import`, `tunnel_export`, and `tunnels`, raising an actionable `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD erpl_tunnel;`) if absent.
+- `EnsureErplTunnelLoaded` inspects `duckdb_functions()` for `tunnel_import`, `tunnel_export`, and `tunnels`, raising an actionable `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD quack_tunnel;`) if absent.
 - `PRAGMA tunnel_export(...)`, `PRAGMA tunnel_import(...)`, `PRAGMA tunnel_close(...)`, `tunnel_self(secret = ...)`, `tunnel_peers(secret = ...)`, and `tunnels()` are invoked dynamically.
 - **Zero shared-library coupling:** `quack_mesh.duckdb_extension` remains pure C++17 linked only against standard OS libraries (`libc`, `libstdc++`, `libm`, `libgcc_s`).
 - **Strict ownership:** `quack_mesh` records the exact `tunnel_id`s it creates in `state.managed_tunnels` and closes *only* those IDs on `mesh_link_drop()`, `mesh_revoke()`, and `mesh_down()`. User-created tunnels are never touched.
@@ -99,9 +99,9 @@ Instead, `quack_mesh` talks to `erpl_tunnel` **strictly through DuckDB SQL** (`s
 
 | Provider | What `tunnel_peers()` returns today | Discovery pattern | Key operational caveat |
 |---|---|---|---|
-| **Tailscale / Headscale** | Full peer map (`host_name`, `dns_name`, overlay IP, `tags`, `online`) | Tag-filtered zero-gossip discovery (default `tunnel_tag := 'tag:erpl-tunnel'`; pass `''` to disable) | Tags are granted by the **auth key / `tagOwners` ACL**, not by self-assertion. `erpl_tunnel` permits one Go mesh per process. |
+| **Tailscale / Headscale** | Full peer map (`host_name`, `dns_name`, overlay IP, `tags`, `online`) | Tag-filtered zero-gossip discovery (default `tunnel_tag := 'tag:quack-tunnel'`; pass `''` to disable) | Tags are granted by the **auth key / `tagOwners` ACL**, not by self-assertion. `quack_tunnel` permits one Go mesh per process. |
 | **NetBird** | Currently `[]` (NetBird's `client/embed` Go API does not expose a peer-list accessor yet) | `tunnel_export` + `tunnel_self()` work; dial peers via `via_tunnel` or NetBird DNS (`dns_domain`) | Default-deny ACL policies; kernels without `ip_set_hash_net` may need `NB_FORCE_USERSPACE_FIREWALL=true`. |
-| **OpenSSH Bastion** | Not a mesh secret (no directory or tags) | Explicit links: **Pattern 1** (`ssh -R` export on owner via `mesh_up(tunnel_secret := 'bastion')`) or **Pattern 2** (`ssh -L` import on caller via `mesh_link_add(..., via_tunnel := 'bastion')`) | Keep `pull_interval = 0` on SSH links and avoid double-chaining `ssh -L` into `ssh -R` on the same bastion (`erpl-tunnel`'s `libssh2` session is not safe under concurrent multi-threaded forwarding). |
+| **OpenSSH Bastion** | Not a mesh secret (no directory or tags) | Explicit links: **Pattern 1** (`ssh -R` export on owner via `mesh_up(tunnel_secret := 'bastion')`) or **Pattern 2** (`ssh -L` import on caller via `mesh_link_add(..., via_tunnel := 'bastion')`) | Keep `pull_interval = 0` on SSH links and avoid double-chaining `ssh -L` into `ssh -R` on the same bastion (`quack-tunnel`'s `libssh2` session is not safe under concurrent multi-threaded forwarding). |
 
 ### Per-link `disable_ssl`: why global TLS is the wrong abstraction
 
@@ -137,7 +137,7 @@ Because it speaks standard DNS-SD, standard OS tools (`avahi-browse`, `dns-sd`) 
 
 ## 5. Mode 4: Multi-Hop Paired Relays & LSDB Gossip
 
-If flat DNS, `erpl-tunnel`, and mDNS all run with zero custom gossip, **why does LSDB gossip still exist?**
+If flat DNS, `quack-tunnel`, and mDNS all run with zero custom gossip, **why does LSDB gossip still exist?**
 
 Consider a classic manufacturing OT/IT topology:
 
@@ -166,16 +166,16 @@ flowchart TD
     Q1 -- "Yes" --> Q2{"Is there a DNS plane<br/>(MagicDNS / CoreDNS)?"}
     Q2 -- "Yes" --> M1["Mode 1: Flat DNS<br/>dns_domain := '...' (0 B/s gossip)"]
     Q2 -- "No" --> Q3{"Do you need encrypted overlay<br/>or SSH bastion traversal?"}
-    Q3 -- "Yes" --> M2["Mode 2: erpl-tunnel<br/>tunnel_secret / via_tunnel (0 B/s gossip)"]
+    Q3 -- "Yes" --> M2["Mode 2: quack-tunnel<br/>tunnel_secret / via_tunnel (0 B/s gossip)"]
     Q3 -- "No (single L2 / LAN / dev)" --> M3["Mode 3: Local mDNS / DNS-SD<br/>mdns := true (0 B/s gossip)"]
 ```
 
 ### Side-by-side comparison
 
-| Dimension | Flat DNS (`dns_domain`) | Tunnel (`erpl-tunnel`) | Local mDNS (`mdns := true`) | Paired Relays (`mesh_invite`/`join`) |
+| Dimension | Flat DNS (`dns_domain`) | Tunnel (`quack-tunnel`) | Local mDNS (`mdns := true`) | Paired Relays (`mesh_invite`/`join`) |
 |---|---|---|---|---|
 | **Hops** | 1 hop | 1 hop | 1 hop (same L2 subnet) | 1..8 hops (`kDefaultMaxHops = 8`) |
-| **External daemon / infra** | OS MagicDNS / CoreDNS | Optional `erpl_tunnel` ext | None | None |
+| **External daemon / infra** | OS MagicDNS / CoreDNS | Optional `quack_tunnel` ext | None | None |
 | **Custom gossip traffic** | `0 B/s` default | `0 B/s` default | `0 B/s` default | Pull every `5s` (±15% jitter) |
 | **Lazy `pre_bind` attach** | Yes (`A`/`AAAA`) | Yes (Tailscale `tunnel_peers`) | Yes (`SRV`+`TXT`+`A`) | No (explicit/LSDB-synced) |
 | **`CALL mesh_discover()`** | DNS `SRV` (`source='srv'`) | Tag-filtered peers (`source='tunnel'`) | `_quack-mesh._tcp.local` (`source='mdns'`) | N/A (use `mesh_nodes()`) |
@@ -197,5 +197,5 @@ This guarantees that curated cryptographic relationships always beat opportunist
 
 - **Multi-hop paired mesh:** [Guide 01 — Getting Started](../guides/01-getting-started.md) and [Guide 04 — Operations, Routing & Failover](../guides/04-operations-routing-and-failover.md)
 - **Tailscale MagicDNS & Kubernetes CoreDNS:** [Guide 07 — Flat-Mesh DNS](../guides/07-dns-flat-mesh-tailscale-k8s.md)
-- **Embedded Tailscale/Headscale, NetBird, SSH Bastion & LAN mDNS:** [Guide 08 — `erpl-tunnel` & mDNS](../guides/08-erpl-tunnel-and-mdns.md)
+- **Embedded Tailscale/Headscale, NetBird, SSH Bastion & LAN mDNS:** [Guide 08 — `quack-tunnel` & mDNS](../guides/08-quack-tunnel-and-mdns.md)
 - **Next background essay:** [Security & Trust Principles](./02-security-and-trust-principles.md) and [Routing, Federated Execution & Failure Semantics](./03-routing-federation-and-failure-semantics.md)

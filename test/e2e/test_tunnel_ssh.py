@@ -25,16 +25,16 @@ import pytest
 from conftest import Chain3Cluster, E2E_DIR
 
 TUNNEL_SSH_YML = E2E_DIR / "topologies" / "tunnel-ssh.yml"
-DEFAULT_ERPL_TUNNEL_EXT = Path(
-    "/home/jr/.cache/quack-mesh-root/wt-erpl-tunnel-201/build/release/extension/erpl_tunnel/erpl_tunnel.duckdb_extension"
+DEFAULT_QUACK_TUNNEL_EXT = Path(
+    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
 )
 
 
-def resolve_erpl_tunnel_ext() -> Path:
-    env = os.environ.get("ERPL_TUNNEL_EXT_PATH", "").strip()
-    p = Path(env).expanduser().resolve() if env else DEFAULT_ERPL_TUNNEL_EXT
+def resolve_quack_tunnel_ext() -> Path:
+    env = (os.environ.get("QUACK_TUNNEL_EXT_PATH", "") or os.environ.get("ERPL_TUNNEL_EXT_PATH", "")).strip()
+    p = Path(env).expanduser().resolve() if env else DEFAULT_QUACK_TUNNEL_EXT
     if not p.is_file():
-        pytest.fail(f"ERPL_TUNNEL_EXT_PATH not found: {p}")
+        pytest.fail(f"QUACK_TUNNEL_EXT_PATH not found: {p}")
     return p
 
 
@@ -59,7 +59,7 @@ raise RuntimeError("SSH bastion did not respond")
 
 @pytest.fixture(scope="module")
 def ssh_cluster(tmp_path_factory: pytest.TempPathFactory) -> tuple[Chain3Cluster, dict]:
-    ext_path = resolve_erpl_tunnel_ext()
+    ext_path = resolve_quack_tunnel_ext()
     keys_dir = tmp_path_factory.mktemp("ssh_keys")
     keys_dir.chmod(0o755)
     key_priv = keys_dir / "id_ed25519"
@@ -80,8 +80,8 @@ def ssh_cluster(tmp_path_factory: pytest.TempPathFactory) -> tuple[Chain3Cluster
     cluster.up(
         mode="mesh",
         extra_env={
-            "ERPL_TUNNEL_EXT_DIR": str(ext_path.parent),
-            "ERPL_TUNNEL_EXT_FILE": ext_path.name,
+            "QUACK_TUNNEL_EXT_DIR": str(ext_path.parent),
+            "QUACK_TUNNEL_EXT_FILE": ext_path.name,
             "SSH_KEYS_DIR": str(keys_dir),
         },
         build=True,

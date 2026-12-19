@@ -10,7 +10,7 @@
 
 | Layer | Mechanism | Guarantees |
 |---|---|---|
-| **Transport** | Link TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `disable_ssl := false`) or `erpl-tunnel` | Encrypts hop-to-hop traffic and rejects untrusted/rogue server CAs. |
+| **Transport** | Link TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `disable_ssl := false`) or `quack-tunnel` | Encrypts hop-to-hop traffic and rejects untrusted/rogue server CAs. |
 | **Link Admission** | Per-peer `quack` token (`quack_mesh_check_token`) + AST callback (`quack_mesh_check_authorization`) | Peer credentials may call `FROM mesh_exec('<literal>')` **only** (never ad-hoc SQL) and must satisfy `route[hop-1] == session.id`. |
 | **Envelope & LSDB Integrity** | Ed25519 signatures on envelopes (excluding `hop`/`sig`), LSAs, `key_rotation_sig`, and `RevocationRecord` | Relays cannot tamper with SQL, routes, or `principal`; unsigned/unknown-issuer revocations fail closed. |
 | **Remote SQL Guard** | `CheckRemoteMeshSqlAllowed` + DuckDB AST inspector | Blocks `_quack_mesh.*`, `mesh_tmp` (outside `WRITE_STAGE`), control/secret functions (`mesh_up`, `duckdb_secrets`, `duckdb_settings`, `pragma_*`), external/file readers (`read_text`, `read_csv_auto`, `read_parquet`, `glob`), `current_setting`/`getenv`, and admin statements (`PRAGMA`, `SET`, `ATTACH`, `COPY`). |

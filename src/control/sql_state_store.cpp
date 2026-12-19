@@ -254,7 +254,7 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv_name VARCHAR DEFAULT ''");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_secret VARCHAR DEFAULT ''");
 	ExecWriteSql(db, state,
-	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_tag VARCHAR DEFAULT 'tag:erpl-tunnel'");
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_tag VARCHAR DEFAULT 'tag:quack-tunnel'");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_port INTEGER DEFAULT 9494");
 	ExecWriteSql(db, state,
 	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_remote_port INTEGER DEFAULT -1");
@@ -605,7 +605,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, ''), "
 	        "COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), COALESCE(dns_trust, 'auto'), "
 	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
-	        "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:erpl-tunnel'), "
+	        "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:quack-tunnel'), "
 	        "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false) FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
@@ -636,7 +636,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	bool l_dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
 	string l_dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
 	string l_tunnel_secret = cfg_chunk->GetValue(19, 0).IsNull() ? "" : cfg_chunk->GetValue(19, 0).ToString();
-	string l_tunnel_tag = cfg_chunk->GetValue(20, 0).IsNull() ? "tag:erpl-tunnel" : cfg_chunk->GetValue(20, 0).ToString();
+	string l_tunnel_tag = cfg_chunk->GetValue(20, 0).IsNull() ? "tag:quack-tunnel" : cfg_chunk->GetValue(20, 0).ToString();
 	const int32_t raw_tunnel_port = cfg_chunk->GetValue(21, 0).GetValue<int32_t>();
 	uint16_t l_tunnel_port =
 	    (raw_tunnel_port > 0 && raw_tunnel_port <= 65535) ? static_cast<uint16_t>(raw_tunnel_port) : 9494;

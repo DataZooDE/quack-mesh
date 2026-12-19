@@ -55,7 +55,7 @@ TEST_CASE("NormalizeTunnelTag trims, lowercases, and ensures tag: prefix", "[tun
 	REQUIRE(NormalizeTunnelTag("   \t  ") == "");
 	REQUIRE(NormalizeTunnelTag("quack-mesh") == "tag:quack-mesh");
 	REQUIRE(NormalizeTunnelTag("  Quack-Mesh  ") == "tag:quack-mesh");
-	REQUIRE(NormalizeTunnelTag("tag:erpl-tunnel") == "tag:erpl-tunnel");
+	REQUIRE(NormalizeTunnelTag("tag:quack-tunnel") == "tag:quack-tunnel");
 	REQUIRE(NormalizeTunnelTag("TAG:Quack-Mesh") == "tag:quack-mesh");
 }
 
@@ -68,10 +68,10 @@ TEST_CASE("MatchesTunnelPeerFilter enforces online, self-exclusion, tags, node_i
 	good.host_name = "plant-17";
 	good.dns_name = "plant-17.tail12345.ts.net.";
 	good.mesh_ip = "100.64.0.17";
-	good.tags = {"tag:erpl-tunnel", "tag:prod"};
+	good.tags = {"tag:quack-tunnel", "tag:prod"};
 	good.online = true;
 
-	REQUIRE(MatchesTunnelPeerFilter(good, "tag:erpl-tunnel", "hub", "100.64.0.1", target));
+	REQUIRE(MatchesTunnelPeerFilter(good, "tag:quack-tunnel", "hub", "100.64.0.1", target));
 	REQUIRE(target == "100.64.0.17"); // mesh_ip preferred over dns_name
 
 	// Unprefixed tag matches normalized tag
@@ -86,17 +86,17 @@ TEST_CASE("MatchesTunnelPeerFilter enforces online, self-exclusion, tags, node_i
 	// Falls back to dns_name (trailing dot stripped) when mesh_ip empty
 	TunnelPeerCandidate dns_only = good;
 	dns_only.mesh_ip.clear();
-	REQUIRE(MatchesTunnelPeerFilter(dns_only, "tag:erpl-tunnel", "hub", "100.64.0.1", target));
+	REQUIRE(MatchesTunnelPeerFilter(dns_only, "tag:quack-tunnel", "hub", "100.64.0.1", target));
 	REQUIRE(target == "plant-17.tail12345.ts.net");
 
 	// Offline rejected
 	TunnelPeerCandidate offline = good;
 	offline.online = false;
-	REQUIRE_FALSE(MatchesTunnelPeerFilter(offline, "tag:erpl-tunnel", "hub", "100.64.0.1", target));
+	REQUIRE_FALSE(MatchesTunnelPeerFilter(offline, "tag:quack-tunnel", "hub", "100.64.0.1", target));
 
 	// Self excluded by host_name (case-insensitive) or mesh_ip
-	REQUIRE_FALSE(MatchesTunnelPeerFilter(good, "tag:erpl-tunnel", "PLANT-17", "100.64.0.99", target));
-	REQUIRE_FALSE(MatchesTunnelPeerFilter(good, "tag:erpl-tunnel", "other", "100.64.0.17", target));
+	REQUIRE_FALSE(MatchesTunnelPeerFilter(good, "tag:quack-tunnel", "PLANT-17", "100.64.0.99", target));
+	REQUIRE_FALSE(MatchesTunnelPeerFilter(good, "tag:quack-tunnel", "other", "100.64.0.17", target));
 
 	// Invalid host_name / missing dial target rejected
 	TunnelPeerCandidate empty_host = good;

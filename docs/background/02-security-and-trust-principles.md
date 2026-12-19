@@ -2,7 +2,7 @@
 
 > **What this essay covers:** When a DuckDB instance executes SQL arriving over a network from a peer two hops away, *what actually stops an attacker from reading the bytes, impersonating `hub`, sneaking past a relay, hijacking a first-contact node, abusing a relay's privileges, or running `read_csv('/etc/passwd')`?* This guide builds the `quack-mesh` security model from first principles as **five orthogonal layers**, explaining why each layer exists, what it stops, what it deliberately does *not* stop, and when to tighten it.
 
-If you are looking for step-by-step configuration commands, pair this essay with [Security, TLS & `quack-oauth`](../guides/05-security-tls-and-quack-oauth.md), [Flat-Mesh DNS (Tailscale & K8s)](../guides/07-dns-flat-mesh-tailscale-k8s.md), [`erpl-tunnel` & mDNS](../guides/08-erpl-tunnel-and-mdns.md), and the [Errors & Troubleshooting](../guides/06-errors-and-troubleshooting.md) catalog. For how peers find each other and route queries across hops, read [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md) and [Routing, Federated Execution & Failure Semantics](./03-routing-federation-and-failure-semantics.md).
+If you are looking for step-by-step configuration commands, pair this essay with [Security, TLS & `quack-oauth`](../guides/05-security-tls-and-quack-oauth.md), [Flat-Mesh DNS (Tailscale & K8s)](../guides/07-dns-flat-mesh-tailscale-k8s.md), [`quack-tunnel` & mDNS](../guides/08-quack-tunnel-and-mdns.md), and the [Errors & Troubleshooting](../guides/06-errors-and-troubleshooting.md) catalog. For how peers find each other and route queries across hops, read [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md) and [Routing, Federated Execution & Failure Semantics](./03-routing-federation-and-failure-semantics.md).
 
 ---
 
@@ -56,7 +56,7 @@ Quack runs over HTTP/TCP. Without an encrypted channel, every query string, stre
 There are two valid ways to encrypt a link in `quack-mesh`, and both enforce **server identity verification** on the transport rather than blindly trusting whoever answers on TCP port `19495`:
 
 1. **Direct Link TLS (for WAN / routed LAN links):** Configured via `ssl_cert_file`, `ssl_key_file`, and `ssl_ca_file` on `CALL mesh_up(...)` with `disable_ssl := false`. When `ssl_ca_file` is set, `quack-mesh` executes `SET GLOBAL ca_cert_file = '<path>'; SET GLOBAL enable_server_cert_verification = true;` and exports `SSL_CERT_FILE` / `CURL_CA_BUNDLE` in-process. A peer presenting a certificate signed by a rogue or unknown CA fails the TLS handshake before a single envelope byte is parsed.
-2. **Overlay Tunnel Transport (WireGuard / SSH via `erpl-tunnel`):** When a link traverses a managed tunnel (`via_tunnel`), the remote peer's listener is bound to an encrypted overlay (`tsnet` WireGuard, NetBird, or OpenSSH `-L`/`-R`), and the local DuckDB client connects strictly to a **loopback forward** on `127.0.0.1:<ephemeral_port>`.
+2. **Overlay Tunnel Transport (WireGuard / SSH via `quack-tunnel`):** When a link traverses a managed tunnel (`via_tunnel`), the remote peer's listener is bound to an encrypted overlay (`tsnet` WireGuard, NetBird, or OpenSSH `-L`/`-R`), and the local DuckDB client connects strictly to a **loopback forward** on `127.0.0.1:<ephemeral_port>`.
 
 ### Why per-link `disable_ssl` is safe for tunnels — and dangerous otherwise
 
@@ -366,7 +366,7 @@ Private keys and tokens are **never** stored in `_quack_mesh.*` SQL tables. `src
 
 - **TLS, CA verification & `quack-oauth` walkthrough:** [05 Security, TLS & `quack-oauth`](../guides/05-security-tls-and-quack-oauth.md)
 - **Flat-DNS trust modes (`oauth`, `tofu`, `dns_txt`, `network`):** [07 Flat-Mesh DNS Mode (Tailscale & K8s)](../guides/07-dns-flat-mesh-tailscale-k8s.md)
-- **Per-link tunnel TLS & mDNS trust:** [08 `erpl-tunnel` & Local mDNS Discovery](../guides/08-erpl-tunnel-and-mdns.md)
+- **Per-link tunnel TLS & mDNS trust:** [08 `quack-tunnel` & Local mDNS Discovery](../guides/08-quack-tunnel-and-mdns.md)
 - **Remote write opt-in & single-owner rules:** [03 Writes & Idempotency](../guides/03-writes-and-idempotency.md)
 - **Exact `MESH_*` error codes & fixes:** [06 Errors & Troubleshooting](../guides/06-errors-and-troubleshooting.md)
 - **Companion background essays:** [01 Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md) · [03 Routing, Federated Execution & Failure Semantics](./03-routing-federation-and-failure-semantics.md)

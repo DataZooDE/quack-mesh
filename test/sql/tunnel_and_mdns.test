@@ -55,7 +55,7 @@ query TITI
 SELECT mdns_enabled, pull_interval_ms, tunnel_tag, tunnel_port
 FROM _quack_mesh.config;
 ----
-true	0	tag:erpl-tunnel	9494
+true	0	tag:quack-tunnel	9494
 
 query I
 SELECT count(*) FROM mesh_doctor() WHERE check_name = 'mdns_sd';
@@ -93,7 +93,7 @@ query TITT
 SELECT mdns_enabled, pull_interval_ms, tunnel_port, tunnel_tag
 FROM _quack_mesh.config;
 ----
-true	0	9494	tag:erpl-tunnel
+true	0	9494	tag:quack-tunnel
 
 query TT
 SELECT type, CASE WHEN secret_string LIKE '%redacted%' AND secret_string NOT LIKE '%dev-mdns-tok%' THEN 'REDACTED' ELSE 'EXPOSED' END

@@ -24,12 +24,12 @@ services:
     environment:
       NODE_ROLE: hub
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
-      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      QUACK_TUNNEL_EXT_FILE: ${QUACK_TUNNEL_EXT_FILE:-}
       DB_PATH: /data/hub.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
-      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - ${QUACK_TUNNEL_EXT_DIR:-../topologies}:/opt/quack_tunnel:ro
       - hub_hs_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]
     healthcheck:
@@ -54,12 +54,12 @@ services:
     environment:
       NODE_ROLE: hub
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
-      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      QUACK_TUNNEL_EXT_FILE: ${QUACK_TUNNEL_EXT_FILE:-}
       DB_PATH: /data/hub-lazy.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
-      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - ${QUACK_TUNNEL_EXT_DIR:-../topologies}:/opt/quack_tunnel:ro
       - hub_lazy_hs_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]
     healthcheck:
@@ -84,12 +84,12 @@ services:
     environment:
       NODE_ROLE: plant_17
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
-      ERPL_TUNNEL_EXT_FILE: ${ERPL_TUNNEL_EXT_FILE:-}
+      QUACK_TUNNEL_EXT_FILE: ${QUACK_TUNNEL_EXT_FILE:-}
       DB_PATH: /data/plant-17.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
-      - ${ERPL_TUNNEL_EXT_DIR:-../topologies}:/opt/erpl_tunnel:ro
+      - ${QUACK_TUNNEL_EXT_DIR:-../topologies}:/opt/quack_tunnel:ro
       - plant17_hs_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]
     healthcheck:
@@ -101,7 +101,7 @@ services:
       net_headscale:
         ipv4_address: 10.239.54.17
 
-  # Untagged real Tailscale decoy node — must be ignored by default tunnel_tag := 'tag:erpl-tunnel'
+  # Untagged real Tailscale decoy node — must be ignored by default tunnel_tag := 'tag:quack-tunnel'
   decoy:
     image: tailscale/tailscale:stable
     hostname: decoy
