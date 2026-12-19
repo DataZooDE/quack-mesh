@@ -1,0 +1,233 @@
+#include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_storage.hpp"
+#include "quack_mesh/envelope.hpp"
+#include "quack_mesh/lsdb.hpp"
+#include "quack_mesh/router.hpp"
+
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <vector>
+
+namespace duckdb {
+
+namespace {
+
+using Json = nlohmann::json;
+
+void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
+	struct LinkSnapshot {
+		string peer_id;
+		string uri;
+		string outbound_token;
+		uint64_t rx_cursor = 0;
+		string prev_state;
+	};
+
+	vector<LinkSnapshot> links_snap;
+	string self_id;
+	quack_mesh::Ed25519KeyPair keys_copy;
+	bool disable_ssl = true;
+	int64_t last_originated = 0;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || state.stop_gossip.load()) {
+			return;
+		}
+		self_id = state.node_id;
+		keys_copy = state.identity_keys;
+		disable_ssl = state.disable_ssl;
+		last_originated = state.last_lsa_originated_ms;
+		for (const auto &kv : state.links) {
+			if (kv.second.uri.empty() || state.revocations.find(kv.first) != state.revocations.end()) {
+				continue;
+			}
+			links_snap.push_back(
+			    {kv.first, kv.second.uri, kv.second.outbound_token, kv.second.peer_rx_cursor, kv.second.state});
+		}
+	}
+
+	bool lsa_dirty = false;
+	for (const auto &ls : links_snap) {
+		if (state.stop_gossip.load()) {
+			return;
+		}
+
+		quack_mesh::Envelope env;
+		env.v = quack_mesh::kEnvelopeVersion;
+		env.qid = GenerateQid();
+		env.kind = quack_mesh::EnvelopeKind::LSDB_DELTA;
+		env.origin = self_id;
+		env.route = {self_id, ls.peer_id};
+		env.hop = 1;
+		env.deadline_ms = NowEpochMs() + 4000;
+		env.sql = std::to_string(ls.rx_cursor);
+
+		string err;
+		if (!quack_mesh::SignEnvelope(env, keys_copy.private_key, err)) {
+			continue;
+		}
+		const string wire = quack_mesh::EncodeEnvelopeWire(env);
+		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+		string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(ls.uri), SqlQuote(inner),
+		                              disable_ssl ? "true" : "false");
+		if (!ls.outbound_token.empty()) {
+			q += ", token=" + SqlQuote(ls.outbound_token);
+		}
+		q += ")";
+
+		const auto t0 = std::chrono::steady_clock::now();
+		bool ok = false;
+		string sync_json;
+		try {
+			Connection conn(db);
+			auto res = conn.Query(q);
+			if (!res->HasError()) {
+				if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
+					sync_json = chunk->GetValue(0, 0).ToString();
+					ok = true;
+				}
+			}
+		} catch (...) {
+			ok = false;
+		}
+		const double rtt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+		const int64_t now_ms = NowEpochMs();
+
+		MeshPeerLink updated_link;
+		bool have_link = false;
+		if (ok) {
+			uint64_t remote_head = ls.rx_cursor;
+			Json parsed = Json::parse(sync_json, nullptr, false);
+			if (parsed.is_object() && parsed.contains("head_rx_seq") && parsed["head_rx_seq"].is_number_unsigned()) {
+				remote_head = parsed["head_rx_seq"].get<uint64_t>();
+			}
+
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				auto it = state.links.find(ls.peer_id);
+				if (it != state.links.end()) {
+					quack_mesh::LinkMetrics lm{it->second.rtt_ms, it->second.mbps, it->second.metrics_initialized};
+					quack_mesh::UpdateLinkMetricsEwma(lm, rtt_ms, 100.0);
+					it->second.rtt_ms = lm.rtt_ms;
+					it->second.mbps = lm.mbps;
+					it->second.metrics_initialized = true;
+					it->second.failures = 0;
+					if (it->second.state != "UP") {
+						it->second.state = "UP";
+						lsa_dirty = true;
+					}
+					it->second.suspect_until_ms = 0;
+					it->second.last_ok_ms = now_ms;
+					it->second.peer_rx_cursor = std::max(it->second.peer_rx_cursor, remote_head);
+					updated_link = it->second;
+					have_link = true;
+				}
+			}
+			MergeLsdbSyncJson(db, state, sync_json);
+			SyncAttachedPeerCatalogs(db, state);
+		} else {
+			std::lock_guard<std::mutex> guard(state.mu);
+			auto it = state.links.find(ls.peer_id);
+			if (it != state.links.end()) {
+				++it->second.failures;
+				if (it->second.failures >= 3 && it->second.state != "DOWN") {
+					it->second.state = "DOWN";
+					lsa_dirty = true;
+				}
+				updated_link = it->second;
+				have_link = true;
+			}
+		}
+
+		if (have_link) {
+			try {
+				PersistLinkRow(db, state, updated_link);
+			} catch (...) {
+			}
+		}
+	}
+
+	// Prune expired remote LSAs (> 120s) and detach revoked peer catalogs
+	vector<string> revoked_ids;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		const int64_t now_ms = NowEpochMs();
+		for (auto it = state.lsdb.begin(); it != state.lsdb.end();) {
+			if (it->first != state.node_id && it->second.received_at_ms > 0 &&
+			    now_ms - it->second.received_at_ms > quack_mesh::kDefaultLsaTtlMs) {
+				it = state.lsdb.erase(it);
+				lsa_dirty = true;
+			} else {
+				++it;
+			}
+		}
+		for (const auto &kv : state.revocations) {
+			revoked_ids.push_back(kv.first);
+		}
+		RecomputeRoutingTableLocked(state);
+	}
+
+	for (const auto &rid : revoked_ids) {
+		if (DatabaseManager::Get(db).GetDatabase(Identifier(rid))) {
+			try {
+				Connection conn(db);
+				conn.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(rid));
+			} catch (...) {
+			}
+		}
+	}
+
+	const int64_t now_ms = NowEpochMs();
+	if (lsa_dirty || (now_ms - last_originated >= 30000)) {
+		try {
+			PublishSelfLsa(db, state);
+		} catch (...) {
+		}
+	}
+}
+
+} // namespace
+
+void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) {
+	StopBackgroundGossipAgent(state);
+	if (state.listen.empty()) {
+		return;
+	}
+	state.owner_db = &db;
+	state.stop_gossip.store(false);
+	state.gossip_thread = std::thread([&db, &state]() {
+		// Short initial delay so newly joined nodes discover multi-hop topology quickly.
+		{
+			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
+			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return state.stop_gossip.load(); });
+		}
+		while (!state.stop_gossip.load()) {
+			GossipTick(db, state);
+			int64_t interval_ms = 5000;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				interval_ms = std::max<int64_t>(200, state.pull_interval_ms);
+			}
+			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
+			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(interval_ms),
+			                         [&]() { return state.stop_gossip.load(); });
+		}
+	});
+}
+
+void StopBackgroundGossipAgent(MeshInstanceState &state) {
+	state.stop_gossip.store(true);
+	state.gossip_cv.notify_all();
+	if (state.gossip_thread.joinable()) {
+		state.gossip_thread.join();
+	}
+}
+
+} // namespace duckdb

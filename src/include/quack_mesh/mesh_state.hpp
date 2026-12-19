@@ -7,10 +7,15 @@
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/lsdb.hpp"
+#include "quack_mesh/router.hpp"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -27,8 +32,11 @@ struct MeshPeerLink {
 	string outbound_token;
 	double rtt_ms = 0.0;
 	double mbps = 0.0;
+	bool metrics_initialized = false;
 	int32_t failures = 0;
 	int64_t last_ok_ms = 0;
+	uint64_t peer_rx_cursor = 0;
+	int64_t suspect_until_ms = 0;
 };
 
 struct MeshInviteRecord {
@@ -60,6 +68,7 @@ struct MeshLsaRecord {
 	string catalog_digest;
 	string stats_digest;
 	string pubkey;
+	string prev_pubkey;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
 };
@@ -70,7 +79,20 @@ struct MeshAuthSession {
 	string id;
 };
 
+struct MeshLastQueryInfo {
+	string qid;
+	string dest;
+	vector<string> route;
+	int32_t attempts = 0;
+	int64_t rows = 0;
+	int64_t bytes = 0;
+	int64_t elapsed_ms = 0;
+	string error;
+};
+
 struct MeshInstanceState : public ObjectCacheEntry {
+	~MeshInstanceState() override;
+
 	std::mutex mu;
 	std::mutex db_write_mu;
 
@@ -87,11 +109,15 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	int64_t epoch = 1;
 	int64_t lsa_seq = 0;
 	int64_t next_rx_seq = 1;
+	int64_t started_at_ms = 0;
+	int64_t pull_interval_ms = 5000;
+	int64_t last_lsa_originated_ms = 0;
 	string auth_mode = "mesh_key";
 	string server_internal_token;
 
 	quack_mesh::Ed25519KeyPair identity_keys;
 	string identity_pubkey_b64;
+	string prev_identity_pubkey_b64;
 	string identity_fingerprint;
 
 	std::unordered_map<string, MeshPeerLink> links;
@@ -101,6 +127,18 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::unordered_set<string> revoked_pubkeys;
 	std::unordered_map<string, MeshLsaRecord> lsdb;
 	std::unordered_map<string, MeshAuthSession> auth_sessions;
+
+	quack_mesh::Lsdb pure_lsdb;
+	quack_mesh::RoutingTable routing_table;
+	std::vector<quack_mesh::RevocationRecord> revocation_records;
+	MeshLastQueryInfo last_query_info;
+
+	// Background gossip & probe agent
+	DatabaseInstance *owner_db = nullptr;
+	std::thread gossip_thread;
+	std::atomic<bool> stop_gossip{false};
+	std::mutex gossip_cv_mu;
+	std::condition_variable gossip_cv;
 
 	static string ObjectType() {
 		return "quack_mesh_state";
@@ -153,22 +191,31 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa);
 void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
-                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error);
+                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt = 1,
+                      int32_t hop = 0, const string &node_id_override = "");
 
 /// Restores all `_quack_mesh.*` tables + secrets into `state`. Returns false if `_quack_mesh.config` is missing/empty.
 bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state);
 
-/// Updates self LSA from current `state.links` & persists to `_quack_mesh.lsa`.
+/// Updates self LSA from current `state.links` + revocations, updates `pure_lsdb` & `routing_table`, & persists.
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Serializes / merges LSAs + revocations JSON for `PAIR_HELLO` / `PAIR_STATUS` / `LSDB_DELTA`.
-string BuildLsdbSyncJson(MeshInstanceState &state);
+/// Recomputes `state.routing_table` from `state.pure_lsdb` under `state.mu`.
+void RecomputeRoutingTableLocked(MeshInstanceState &state);
+
+/// Serializes / merges LSAs + revocations JSON (supports both M1 sync JSON and HLD §6.3 LsdbDeltaPayload).
+string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq = 0);
 void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json);
 
-/// Computes shortest hop path (BFS over `links` + `lsdb`) from `state.node_id` to `dest_node`.
+/// Computes shortest hop path (via Dijkstra `routing_table` with BFS fallback) from `state.node_id` to `dest_node`.
 vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node);
 
-/// Looks up a node's public key in `state.links`, `state.lsdb`, or self.
+/// Looks up a node's public key(s) in `state.links`, `state.lsdb`, or self.
 bool LookupNodePubkey(MeshInstanceState &state, const string &node_id, string &pubkey_out);
+bool LookupNodePubkeys(MeshInstanceState &state, const string &node_id, string &pubkey_out, string &prev_pubkey_out);
+
+/// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
+void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);
+void StopBackgroundGossipAgent(MeshInstanceState &state);
 
 } // namespace duckdb

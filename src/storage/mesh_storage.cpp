@@ -272,8 +272,19 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	unique_ptr<Connection> conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
+	unique_ptr<DataChunk> prefetched_first_chunk;
+	bool first_chunk_consumed = false;
 	vector<LogicalType> expected_types;
 	bool closed = false;
+
+	string qid;
+	vector<string> route;
+	int32_t attempt = 1;
+	int64_t t0_ms = 0;
+	int64_t t_first_ms = 0;
+	int64_t total_rows = 0;
+	int64_t total_bytes = 0;
+	bool trace_recorded = false;
 };
 
 void MeshScanPushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
@@ -351,16 +362,88 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	sh_spec[bind.schema_name + "." + bind.table_name] = bind.schema_hash;
 
 	auto &state = GetMeshState(context);
-	try {
-		auto pair = SubmitMeshEnvelope(*context.db, state, bind.remote_node_id, quack_mesh::EnvelopeKind::QUERY, sql,
-		                               sh_spec.dump());
-		gs->conn = std::move(pair.first);
-		gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
-	} catch (std::exception &ex) {
-		if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
-			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+	gs->qid = GenerateQid();
+	gs->t0_ms = NowEpochMs();
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(bind.remote_node_id) != state.revocations.end()) {
+			throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", bind.remote_node_id);
 		}
-		throw;
+	}
+
+	vector<string> primary_route = FindRouteToNode(state, bind.remote_node_id);
+	if (primary_route.empty()) {
+		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", bind.remote_node_id,
+		                            bind.remote_node_id);
+	}
+
+	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
+		try {
+			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
+			                                       sql, sh_spec.dump(), gs->qid);
+			gs->conn = std::move(pair.first);
+			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
+			gs->prefetched_first_chunk = gs->stream->Fetch();
+			gs->t_first_ms = NowEpochMs();
+			gs->route = route_to_try;
+			gs->attempt = attempt_no;
+			return "";
+		} catch (std::exception &ex) {
+			gs->stream.reset();
+			gs->conn.reset();
+			return ex.what();
+		}
+	};
+
+	string err_msg = try_route(primary_route, 1);
+	if (!err_msg.empty()) {
+		if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+			throw InvalidInputException("%s", err_msg);
+		}
+		if (err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_AUTHZ_DENIED") != string::npos) {
+			throw InvalidInputException("%s", err_msg);
+		}
+
+		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
+		RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", peer_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
+		                 err_msg, 1, 0);
+
+		vector<string> alt_route;
+		if (primary_route.size() >= 2) {
+			MarkLinkSuspect(*context.db, state, primary_route[1]);
+			alt_route = FindAlternativeRoute(state, bind.remote_node_id, primary_route);
+		}
+		if (alt_route.empty()) {
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.last_query_info = {gs->qid, bind.remote_node_id, primary_route, 1, 0, 0,
+			                         NowEpochMs() - gs->t0_ms, err_msg};
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, err_msg);
+		}
+
+		string alt_err = try_route(alt_route, 2);
+		if (!alt_err.empty()) {
+			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+				throw InvalidInputException("%s", alt_err);
+			}
+			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
+			RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", alt_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
+			                 alt_err, 2, 0);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0,
+				                         NowEpochMs() - gs->t0_ms, alt_err};
+			}
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, alt_err);
+		}
+	}
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.last_query_info = {gs->qid, bind.remote_node_id, gs->route, gs->attempt, 0, 0,
+		                         NowEpochMs() - gs->t0_ms, ""};
 	}
 	return std::move(gs);
 }
@@ -368,27 +451,60 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 void MeshScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	const auto &bind = data.bind_data->Cast<MeshScanBindData>();
 	auto &gs = data.global_state->Cast<MeshScanGlobalState>();
+	auto &state = GetMeshState(context);
 	if (gs.closed || !gs.stream) {
 		output.SetCardinalityUnsafe(0);
 		return;
 	}
 
-	try {
-		gs.current_chunk = gs.stream->Fetch();
-	} catch (std::exception &ex) {
-		if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
-			InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+	const string peer_out = gs.route.size() > 1 ? gs.route[1] : "";
+	if (!gs.first_chunk_consumed) {
+		gs.first_chunk_consumed = true;
+		gs.current_chunk = std::move(gs.prefetched_first_chunk);
+	} else {
+		try {
+			gs.current_chunk = gs.stream->Fetch();
+		} catch (std::exception &ex) {
+			const string msg = ex.what();
+			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
+				throw;
+			}
+			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
+			                           ? ("MESH_STREAM_ABORTED(" + bind.remote_node_id + "): " + msg)
+			                           : msg;
+			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms,
+			                 NowEpochMs(), gs.total_rows, gs.total_bytes, err_out, gs.attempt, 0);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
+				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
+			}
+			if (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos) {
+				throw InvalidInputException("%s", err_out);
+			}
+			throw;
 		}
-		throw;
 	}
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
 		gs.closed = true;
 		output.SetCardinalityUnsafe(0);
+		if (!gs.trace_recorded) {
+			gs.trace_recorded = true;
+			const int64_t t_end = NowEpochMs();
+			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms, t_end,
+			                 gs.total_rows, gs.total_bytes, "", gs.attempt, 0);
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
+			                         gs.total_bytes, t_end - gs.t0_ms, ""};
+		}
 		return;
 	}
 
 	const idx_t count = gs.current_chunk->size();
+	gs.total_rows += static_cast<int64_t>(count);
+	gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
 	const idx_t ncols = std::min<idx_t>(output.ColumnCount(), gs.current_chunk->ColumnCount());
 	for (idx_t c = 0; c < ncols; ++c) {
 		auto &src = gs.current_chunk->data[c];

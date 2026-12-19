@@ -1,4 +1,5 @@
 #include "quack_mesh/control_functions.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
@@ -506,6 +507,13 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 
 	ResolveStateCatalog(context, state, req_catalog);
 	state.disable_ssl = req_disable_ssl;
+	state.started_at_ms = NowEpochMs();
+	auto pi_it = input.named_parameters.find(Identifier("pull_interval"));
+	if (pi_it != input.named_parameters.end() && !pi_it->second.IsNull()) {
+		state.pull_interval_ms = std::max<int64_t>(200, IntervalToMs(pi_it->second.GetValue<interval_t>()));
+	} else if (state.pull_interval_ms <= 0) {
+		state.pull_interval_ms = 5000;
+	}
 
 	const bool loaded = LoadStateFromSql(context, state);
 
@@ -580,6 +588,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	}
 
 	SyncAttachedPeerCatalogs(*context.db, state);
+	StartBackgroundGossipAgent(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(state.node_id), Value("UP"), Value(state.identity_pubkey_b64),
@@ -600,6 +609,7 @@ unique_ptr<FunctionData> MeshDownBind(ClientContext &, TableFunctionBindInput &i
 
 unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableFunctionInitInput &) {
 	auto &state = GetMeshState(context);
+	StopBackgroundGossipAgent(state);
 	StopQuackListener(*context.db, state);
 	state.initialized = false;
 
@@ -800,6 +810,7 @@ unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, Tab
 	PersistLinkRow(*context.db, state, link);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
+	StartBackgroundGossipAgent(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(target_id), Value("APPROVED")});
@@ -879,6 +890,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	PersistLinkRow(*context.db, state, link);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
+	StartBackgroundGossipAgent(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(link.peer_id), Value(link.state)});
@@ -943,16 +955,15 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	string revoked_pubkey;
 	LookupNodePubkey(state, target_id, revoked_pubkey);
 
-	Json rev_payload = Json::object();
-	rev_payload["revoked_node_id"] = target_id;
-	rev_payload["revoked_pubkey"] = revoked_pubkey;
-	rev_payload["revoked_at_ms"] = now_ms;
-	rev_payload["reason"] = reason;
-	rev_payload["issuer_id"] = state.node_id;
+	quack_mesh::RevocationRecord rev;
+	rev.revoked_node_id = target_id;
+	rev.revoked_pubkey = revoked_pubkey;
+	rev.revoked_at_ms = now_ms;
+	rev.reason = reason;
+	rev.issuer_id = state.node_id;
 
-	string issuer_sig;
 	string err;
-	if (!quack_mesh::SignEd25519(state.identity_keys.private_key, rev_payload.dump(), issuer_sig, err)) {
+	if (!quack_mesh::SignRevocation(rev, state.identity_keys.private_key, err)) {
 		throw InternalException("mesh_revoke: failed to sign revocation: %s", err);
 	}
 
@@ -962,18 +973,214 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 		if (!revoked_pubkey.empty()) {
 			state.revoked_pubkeys.insert(revoked_pubkey);
 		}
+		state.revocation_records.push_back(rev);
 		state.links.erase(target_id);
 		state.lsdb.erase(target_id);
 		state.pending_peers.erase(target_id);
 		EvictAuthSessionsLocked(state, target_id);
+		RecomputeRoutingTableLocked(state);
 	}
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);
-	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, issuer_sig);
+	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);
 	PublishSelfLsa(*context.db, state);
+	try {
+		Connection dconn(*context.db);
+		dconn.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(target_id));
+	} catch (...) {
+	}
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(target_id), Value("REVOKED")});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// M2 Observability & Key Rotation: mesh_nodes, mesh_links, mesh_routes,
+// mesh_trace, mesh_last_query_info, mesh_rotate_key
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshNodesBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                       vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT,
+	                LogicalType::BOOLEAN};
+	names = {"node", "epoch", "last_seq", "age_ms", "reachable"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshNodesInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	const int64_t now_ms = NowEpochMs();
+	std::lock_guard<std::mutex> guard(state.mu);
+	for (const auto &kv : state.lsdb) {
+		const auto &rec = kv.second;
+		bool reachable = (rec.node_id == state.node_id);
+		if (!reachable) {
+			if (auto rt = state.routing_table.GetRoute(rec.node_id); rt && rt->reachable) {
+				reachable = true;
+			} else if (auto lit = state.links.find(rec.node_id);
+			           lit != state.links.end() && lit->second.state != "DOWN") {
+				reachable = true;
+			}
+		}
+		const int64_t age_ms = rec.received_at_ms > 0 ? std::max<int64_t>(0, now_ms - rec.received_at_ms) : 0;
+		gs->rows.push_back({Value(rec.node_id), Value::BIGINT(rec.epoch), Value::BIGINT(rec.seq),
+		                    Value::BIGINT(age_ms), Value::BOOLEAN(reachable)});
+	}
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshLinksBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                       vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE,
+	                LogicalType::DOUBLE,  LogicalType::INTEGER, LogicalType::TIMESTAMP};
+	names = {"peer_id", "uri", "state", "rtt_ms", "mbps", "failures", "last_ok"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshLinksInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	std::lock_guard<std::mutex> guard(state.mu);
+	for (const auto &kv : state.links) {
+		const auto &l = kv.second;
+		Value last_ok_val(LogicalType::TIMESTAMP);
+		if (l.last_ok_ms > 0) {
+			last_ok_val = Value::TIMESTAMP(Timestamp::FromEpochMs(l.last_ok_ms));
+		}
+		gs->rows.push_back({Value(l.peer_id), Value(l.uri), Value(l.state), Value::DOUBLE(l.rtt_ms),
+		                    Value::DOUBLE(l.mbps), Value::INTEGER(l.failures), last_ok_val});
+	}
+	return std::move(gs);
+}
+
+template <class Vec>
+Value StringVectorToVarcharList(const Vec &items) {
+	vector<Value> vals;
+	vals.reserve(items.size());
+	for (const auto &s : items) {
+		vals.emplace_back(s);
+	}
+	return Value::LIST(LogicalType::VARCHAR, std::move(vals));
+}
+
+unique_ptr<FunctionData> MeshRoutesBind(ClientContext &, TableFunctionBindInput &input,
+                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR), LogicalType::DOUBLE,
+	                LogicalType::INTEGER, LogicalType::LIST(LogicalType::VARCHAR), LogicalType::BOOLEAN};
+	names = {"dest", "path", "cost", "hops", "alt_path", "reachable"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshRoutesInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	std::lock_guard<std::mutex> guard(state.mu);
+	RecomputeRoutingTableLocked(state);
+	for (const auto &rt : state.routing_table.AllRoutes()) {
+		const int32_t hops = rt.path.size() > 1 ? static_cast<int32_t>(rt.path.size() - 1) : 0;
+		gs->rows.push_back({Value(rt.dest), StringVectorToVarcharList(rt.path), Value::DOUBLE(rt.cost),
+		                    Value::INTEGER(hops), StringVectorToVarcharList(rt.alt_path), Value::BOOLEAN(rt.reachable)});
+	}
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshLastQueryInfoBind(ClientContext &, TableFunctionBindInput &input,
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::LIST(LogicalType::VARCHAR),
+	                LogicalType::INTEGER, LogicalType::BIGINT,  LogicalType::BIGINT,
+	                LogicalType::BIGINT,  LogicalType::VARCHAR};
+	names = {"qid", "dest", "route", "attempts", "rows", "bytes", "elapsed_ms", "error"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshLastQueryInfoInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	std::lock_guard<std::mutex> guard(state.mu);
+	if (!state.last_query_info.qid.empty()) {
+		const auto &lqi = state.last_query_info;
+		gs->rows.push_back({Value(lqi.qid), Value(lqi.dest), StringVectorToVarcharList(lqi.route),
+		                    Value::INTEGER(lqi.attempts), Value::BIGINT(lqi.rows), Value::BIGINT(lqi.bytes),
+		                    Value::BIGINT(lqi.elapsed_ms), Value(lqi.error)});
+	}
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshTraceBind(ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+                                       vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
+	                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
+	                LogicalType::VARCHAR};
+	names = {"qid", "attempt", "hop",   "node_id", "role",  "peer_in", "peer_out",
+	         "t0",  "t_first", "t_end", "rows",    "bytes", "error"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, TableFunctionInitInput &init_input) {
+	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_trace: node is not initialized");
+	}
+	const string qid = input.inputs[0].ToString();
+	auto gs = make_uniq<VectorRowsGlobalState>();
+
+	const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
+	Connection conn(*context.db);
+	auto res = conn.Query(StringUtil::Format(
+	    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
+	    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
+	    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
+	    tbl, SqlQuote(qid)));
+	if (!res->HasError()) {
+		while (auto chunk = res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				vector<Value> row;
+				for (idx_t c = 0; c < chunk->ColumnCount(); ++c) {
+					row.push_back(chunk->GetValue(c, r));
+				}
+				gs->rows.push_back(std::move(row));
+			}
+		}
+	}
+	return std::move(gs);
+}
+
+unique_ptr<FunctionData> MeshRotateKeyBind(ClientContext &, TableFunctionBindInput &input,
+                                           vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"node_id", "pubkey", "prev_pubkey", "fingerprint"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("mesh_rotate_key: node is not initialized");
+	}
+	quack_mesh::Ed25519KeyPair next_keys;
+	string err;
+	if (!quack_mesh::GenerateEd25519KeyPair(next_keys, err)) {
+		throw InternalException("mesh_rotate_key: Ed25519 keygen failed: %s", err);
+	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
+		state.identity_keys = std::move(next_keys);
+		state.identity_pubkey_b64 =
+		    quack_mesh::Base64UrlEncode(state.identity_keys.public_key.data(), state.identity_keys.public_key.size());
+		state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(state.identity_keys.public_key);
+	}
+	PersistIdentitySecret(context, state);
+	PersistConfigRow(*context.db, state, NowEpochMs());
+	PublishSelfLsa(*context.db, state);
+
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	gs->rows.push_back({Value(state.node_id), Value(state.identity_pubkey_b64), Value(state.prev_identity_pubkey_b64),
+	                    Value(state.identity_fingerprint)});
 	return std::move(gs);
 }
 
@@ -1116,6 +1323,7 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("disable_ssl"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		sig.AddKeywordOnly(Identifier("ssl_cert_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("ssl_key_file"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("pull_interval"), LogicalType::INTERVAL, Value(LogicalType::INTERVAL));
 		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);
 		loader.RegisterFunction(fn);
 	}
@@ -1204,6 +1412,42 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 	// mesh_doctor()
 	{
 		TableFunction fn("mesh_doctor", {}, ScanVectorRows, MeshDoctorBind, MeshDoctorInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_nodes()
+	{
+		TableFunction fn("mesh_nodes", {}, ScanVectorRows, MeshNodesBind, MeshNodesInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_links()
+	{
+		TableFunction fn("mesh_links", {}, ScanVectorRows, MeshLinksBind, MeshLinksInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_routes()
+	{
+		TableFunction fn("mesh_routes", {}, ScanVectorRows, MeshRoutesBind, MeshRoutesInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_last_query_info()
+	{
+		TableFunction fn("mesh_last_query_info", {}, ScanVectorRows, MeshLastQueryInfoBind, MeshLastQueryInfoInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_trace(qid)
+	{
+		TableFunction fn("mesh_trace", {LogicalType::VARCHAR}, ScanVectorRows, MeshTraceBind, MeshTraceInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_rotate_key()
+	{
+		TableFunction fn("mesh_rotate_key", {}, ScanVectorRows, MeshRotateKeyBind, MeshRotateKeyInit);
 		loader.RegisterFunction(fn);
 	}
 }

@@ -47,8 +47,11 @@ SELECT count(*) >= 1 FROM mesh_last_query_info() WHERE rows >= 0;
 ----
 true
 
+statement ok
+SET VARIABLE last_qid = (SELECT qid FROM mesh_last_query_info() LIMIT 1);
+
 query T
-SELECT count(*) >= 1 FROM mesh_trace((SELECT qid FROM mesh_last_query_info() LIMIT 1));
+SELECT count(*) >= 1 FROM mesh_trace(getvariable('last_qid'));
 ----
 true
 
