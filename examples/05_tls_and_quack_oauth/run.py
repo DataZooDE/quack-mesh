@@ -68,7 +68,7 @@ def main() -> None:
                 allow BOOLEAN NOT NULL
             );
             INSERT INTO main.quack_oauth_policies VALUES
-                (10, 'alice', ['mesh:read'], ['SELECT'], 'mes.*', true),
+                (10, 'alice', ['mesh:read'], ['Scan'], 'mes.*', true),
                 (99, NULL, NULL, ['*'], '*', false);
             """,
         )
