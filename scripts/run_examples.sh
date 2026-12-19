@@ -26,6 +26,7 @@ EXAMPLES=(
     "examples/05_tls_and_quack_oauth/run.py"
     "examples/06_python_client/client.py"
     "examples/07_dns_flat_mesh/run.py"
+    "examples/08_mdns_local_discovery/run.py"
 )
 
 passed=0

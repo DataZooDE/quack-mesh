@@ -67,7 +67,7 @@ def headscale_cluster() -> tuple[Chain3Cluster, dict]:
     cluster = Chain3Cluster(
         compose_file=TUNNEL_HEADSCALE_YML,
         project_name="qm_tunnel_hs_e2e",
-        services=("hub", "plant-17"),
+        services=("hub", "hub-lazy", "plant-17"),
     )
     cluster.up(
         mode="mesh",
@@ -186,69 +186,74 @@ def test_01_tailscale_tag_discovery_ignores_decoy(headscale_cluster: tuple[Chain
 
 
 def test_02_tailscale_lazy_federated_join(headscale_cluster: tuple[Chain3Cluster, dict]) -> None:
-    """RED: Fresh hub-lazy resolves quoted hyphenated "plant-17".mes.orders lazily (no mesh_discover())."""
+    """Fresh hub-lazy container resolves quoted hyphenated "plant-17".mes.orders lazily (no mesh_discover())."""
     cluster, state = headscale_cluster
     auth_key = state["auth_key"]
 
-    script = f"""
-import duckdb
-con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
-con.sql("LOAD httpfs; LOAD quack")
-con.sql("LOAD '/opt/erpl_tunnel/erpl_tunnel.duckdb_extension'")
-con.sql("LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
-con.sql(\"\"\"
-    CREATE SCHEMA sap;
-    CREATE TABLE sap.mara AS
-    SELECT
-        'MAT-' || lpad((i + 1)::VARCHAR, 6, '0') AS matnr,
-        CASE i % 4 WHEN 2 THEN 'FERT' ELSE 'ROH' END AS mtart
-    FROM range(50000) t(i);
-    CREATE OR REPLACE SECRET ts (
-        TYPE tunnel,
-        backend 'tailscale',
-        auth_key '{auth_key}',
-        control_url 'http://10.239.54.5:8080',
-        hostname 'hub-lazy',
-        state_dir '/data/ts_state_lazy',
-        ephemeral true
-    );
-    CALL mesh_up(
-        node_id       := 'hub-lazy',
-        listen        := '',
-        tunnel_secret := 'ts',
-        tunnel_port   := 9494,
-        cluster_token := '{CLUSTER_TOKEN}'
-    );
-\"\"\")
-import time
-deadline = time.monotonic() + 30.0
-while time.monotonic() < deadline:
-    found = con.sql("SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'plant-17' AND online").fetchall()[0][0]
-    if found >= 1:
-        break
-    time.sleep(0.5)
-else:
-    raise RuntimeError("plant-17 did not appear online in hub-lazy tunnel_peers() within 30s")
-try:
-    rows = con.sql(\"\"\"
-        SELECT m.matnr, count(*)::BIGINT AS cnt
-        FROM "plant-17".mes.orders o
-        JOIN sap.mara m USING (matnr)
-        WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
-        GROUP BY m.matnr
-        ORDER BY m.matnr
-    \"\"\").fetchall()
-    assert len(rows) == 200, f"Expected 200 materials, got {{len(rows)}}"
-    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders, got {{sum(r[1] for r in rows)}}"
-    print("TS_LAZY_JOIN_OK")
-finally:
+    cluster.node_sql(
+        "hub-lazy",
+        f"""
+        CREATE OR REPLACE SECRET ts (
+            TYPE tunnel,
+            backend 'tailscale',
+            auth_key '{auth_key}',
+            control_url 'http://10.239.54.5:8080',
+            hostname 'hub-lazy',
+            state_dir '/data/ts_state_lazy',
+            ephemeral true
+        );
+        CALL mesh_up(
+            node_id       := 'hub-lazy',
+            listen        := '',
+            tunnel_secret := 'ts',
+            tunnel_port   := 9494,
+            cluster_token := '{CLUSTER_TOKEN}'
+        );
+        """,
+        timeout=60,
+    )
     try:
-        con.sql("CALL mesh_down()")
-    except Exception:
-        pass
-"""
-    res = cluster.exec_python("hub", script, timeout=120)
-    assert "TS_LAZY_JOIN_OK" in res.stdout, res.stdout + res.stderr
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            found = cluster.node_sql(
+                "hub-lazy",
+                "SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'plant-17' AND online",
+            )["rows"][0][0]
+            if found >= 1:
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("plant-17 did not appear online in hub-lazy tunnel_peers() within 30s")
+
+        # Wait until plant-17 also sees hub-lazy online (guarantees WG key exchange via Headscale)
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            found = cluster.node_sql(
+                "plant-17",
+                "SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'hub-lazy' AND online",
+            )["rows"][0][0]
+            if found >= 1:
+                break
+            time.sleep(0.5)
+        else:
+            raise AssertionError("hub-lazy did not appear online in plant-17 tunnel_peers() within 30s")
+
+        rows = cluster.node_sql(
+            "hub-lazy",
+            """
+            SELECT m.matnr, count(*)::BIGINT AS cnt
+            FROM "plant-17".mes.orders o
+            JOIN sap.mara m USING (matnr)
+            WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
+            GROUP BY m.matnr
+            ORDER BY m.matnr
+            """,
+            timeout=60,
+        )["rows"]
+        assert len(rows) == 200, f"Expected 200 materials, got {len(rows)}"
+        assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders, got {sum(r[1] for r in rows)}"
+    finally:
+        cluster.node_sql("hub-lazy", "CALL mesh_down()", check=False)
 
 
 def test_03_tailscale_mesh_down_cleanup(headscale_cluster: tuple[Chain3Cluster, dict]) -> None:

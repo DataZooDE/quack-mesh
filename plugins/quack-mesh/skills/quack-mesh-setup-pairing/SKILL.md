@@ -116,11 +116,45 @@ FROM mesh_discover();
 | `'dns_txt'` | `_quack-mesh.<node>.<domain> TXT "v=1;pk=..."` | Receiver verifies Ed25519 sig against DNS `TXT` record |
 | `'network'` | Explicit opt-in only | Trusts Tailscale/WireGuard ACLs or K8s NetworkPolicy + TOFU pinning |
 
+## `erpl-tunnel` (Tailscale/Headscale, NetBird, SSH) & local mDNS (`mdns := true`)
+
+Both modes run with `pull_interval = 0` (`0 B/s` idle gossip) and enforce the same fail-closed `MESH_DNS_AUTH_REQUIRED` check:
+
+```sql
+-- check:multi-node
+-- Tailscale / Headscale (zero OS tailscaled, tag-based discovery; requires LOAD erpl_tunnel;):
+CALL mesh_up(
+    node_id       := 'hub',
+    listen        := 'quack:127.0.0.1:9494',
+    tunnel_secret := 'ts',
+    tunnel_tag    := 'tag:erpl-tunnel',  -- default; pass '' to disable tag filter
+    tunnel_port   := 9494,
+    cluster_token := '<shared-token>'
+);
+
+-- SSH bastion / NetBird per-link forward (forces per-link disable_ssl = true):
+CALL mesh_link_add('plant-17', 'quack:10.239.53.17:9494', '<pubkey>',
+                   token := '<shared-token>', via_tunnel := 'bastion');
+
+-- Local LAN / Dev mDNS (pure POSIX _quack-mesh._tcp.local, UDP 224.0.0.251:5353):
+CALL mesh_up(
+    node_id       := 'laptop-a',
+    listen        := 'quack:0.0.0.0:9494',
+    mdns          := true,
+    cluster_token := '<dev-token>'
+);
+FROM mesh_discover();
+```
+
+- Missing `erpl_tunnel` raises `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD erpl_tunnel;`).
+- Headscale tags come from the preauth key (`--tags tag:erpl-tunnel`); untagged nodes are ignored.
+- On SSH-linked hubs, pass `pull_interval := INTERVAL 0 SECOND` and avoid chaining `ssh -L` into `ssh -R`.
+
 ## Standalone local lifecycle check
 
 ```sql
 CALL mesh_up(node_id := 'local_demo', listen := '', advertise := '');
-SELECT node_id, state, auth_mode, dns_domain, dns_port, dns_trust FROM mesh_status();
+SELECT node_id, state, auth_mode, dns_domain, dns_port, dns_trust, tunnel_secret, mdns FROM mesh_status();
 SELECT check_name, status FROM mesh_doctor() ORDER BY check_name;
 SELECT node_id, epoch, pubkey FROM _quack_mesh.config;
 CALL mesh_down();

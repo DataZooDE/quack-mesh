@@ -192,6 +192,7 @@ CALL mesh_up();
 | [05 Security, TLS & quack-oauth](docs/guides/05-security-tls-and-quack-oauth.md) | Ed25519 envelope & LSA signatures, link-caller binding, remote SQL guard, link TLS + CA verification, `quack-oauth` JWT delegation |
 | [06 Errors & Troubleshooting](docs/guides/06-errors-and-troubleshooting.md) | Full `MESH_*` error catalog, root causes, actionable fixes, and Quack `2.0.1` upstream behavior notes |
 | [07 Flat-Mesh DNS Mode (Tailscale & K8s)](docs/guides/07-dns-flat-mesh-tailscale-k8s.md) | Zero-invite `dns_domain` mode, exact-match quoted identifiers, `mesh_discover()`, `oauth`/`tofu`/`dns_txt`/`network` trust modes, hybrid relays |
+| [08 `erpl-tunnel` & Local mDNS Discovery](docs/guides/08-erpl-tunnel-and-mdns.md) | Tailscale/Headscale tag discovery, NetBird, OpenSSH bastions (`via_tunnel`), built-in mDNS/DNS-SD (`mdns := true`), `0 B/s` idle gossip |
 | [SQL Reference](docs/reference.md) | Every SQL function, return column, setting, `_quack_mesh.*` table, `SecretManager` type, and statement rule |
 
 ### Runnable Multi-Process Examples
@@ -207,6 +208,7 @@ See [`examples/README.md`](examples/README.md) or run the entire suite via `make
 | [`05_tls_and_quack_oauth`](examples/05_tls_and_quack_oauth/) | Ephemeral test-CA 2-hop TLS, rogue-CA rejection, `quack-oauth` policies |
 | [`06_python_client`](examples/06_python_client/) | Python `duckdb` client querying a multi-hop mesh |
 | [`07_dns_flat_mesh`](examples/07_dns_flat_mesh/) | Zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` |
+| [`08_mdns_local_discovery`](examples/08_mdns_local_discovery/) | Zero-gossip local mDNS / DNS-SD discovery (`mdns := true`, `_quack-mesh._tcp.local`) and `"plant-17"` join |
 
 ---
 
@@ -229,7 +231,7 @@ Requires DuckDB `v2.0.1` submodules (`git submodule update --init --recursive`),
 make release      # Build quack_mesh.duckdb_extension + Catch2 unit test binary
 make unit_test    # Run fast pure C++17 Catch2 tests (54,806 assertions)
 make test         # Run DuckDB sqllogictests
-make examples     # Run all 7 multi-process loopback examples
+make examples     # Run all 8 multi-process loopback examples
 make check_docs   # Validate doc SQL fences, identifiers, links, and plugin manifests
 make e2e          # Run Docker Compose + TCP/netem network E2E suites
 ```
