@@ -24,6 +24,51 @@ SOCK_PATH = os.environ.get("NODE_SOCK_PATH", "/tmp/node.sock")
 READY_FILE = os.environ.get("READY_FILE", "/tmp/ready")
 
 
+def _create_orders_table(con: duckdb.DuckDBPyConnection, schema: str, n_rows: int, plant_expr: str) -> None:
+    if schema != "main":
+        con.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+    con.sql(
+        f"""
+        CREATE TABLE {schema}.orders AS
+        SELECT
+            i::BIGINT AS order_id,
+            'MAT-' || lpad(((i % 50000) + 1)::VARCHAR, 6, '0') AS matnr,
+            {plant_expr} AS plant,
+            ((i % 97) + 1)::DOUBLE AS qty,
+            round((((i % 97) + 1) * (10.0 + (i % 500) * 0.25)), 2) AS amount_eur,
+            DATE '2026-01-01' + ((i % 365)::INTEGER) AS order_day,
+            CASE i % 4
+                WHEN 0 THEN 'OPEN'
+                WHEN 1 THEN 'REL'
+                WHEN 2 THEN 'CNF'
+                ELSE 'TECO'
+            END AS status
+        FROM range({n_rows}) t(i)
+        """
+    )
+
+
+def _create_mara_table(con: duckdb.DuckDBPyConnection, schema: str) -> None:
+    if schema != "main":
+        con.sql(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+    con.sql(
+        f"""
+        CREATE TABLE {schema}.mara AS
+        SELECT
+            'MAT-' || lpad((i + 1)::VARCHAR, 6, '0') AS matnr,
+            'Industrial Component #' || (i + 1)::VARCHAR || ' Grade ' || chr((65 + (i % 6))::INTEGER) AS maktx,
+            CASE i % 4
+                WHEN 0 THEN 'ROH'
+                WHEN 1 THEN 'HALB'
+                WHEN 2 THEN 'FERT'
+                ELSE 'HIBE'
+            END AS mtart,
+            round(0.25 + (i % 400) * 0.15, 3) AS weight_kg
+        FROM range(50000) t(i)
+        """
+    )
+
+
 def seed_initial_data(con: duckdb.DuckDBPyConnection, role: str) -> None:
     if role == "node_a":
         exists = con.sql(
@@ -31,25 +76,7 @@ def seed_initial_data(con: duckdb.DuckDBPyConnection, role: str) -> None:
         ).fetchall()[0][0]
         if exists:
             return
-        con.sql(
-            """
-            CREATE TABLE orders AS
-            SELECT
-                i::BIGINT AS order_id,
-                'MAT-' || lpad(((i % 50000) + 1)::VARCHAR, 6, '0') AS matnr,
-                'P' || ((i % 5) + 10)::VARCHAR AS plant,
-                ((i % 97) + 1)::DOUBLE AS qty,
-                round((((i % 97) + 1) * (10.0 + (i % 500) * 0.25)), 2) AS amount_eur,
-                DATE '2026-01-01' + ((i % 365)::INTEGER) AS order_day,
-                CASE i % 4
-                    WHEN 0 THEN 'OPEN'
-                    WHEN 1 THEN 'REL'
-                    WHEN 2 THEN 'CNF'
-                    ELSE 'TECO'
-                END AS status
-            FROM range(1000000) t(i)
-            """
-        )
+        _create_orders_table(con, "main", 1_000_000, "'P' || ((i % 5) + 10)::VARCHAR")
         con.sql(
             """
             CREATE TABLE work_instructions AS
@@ -69,20 +96,67 @@ def seed_initial_data(con: duckdb.DuckDBPyConnection, role: str) -> None:
         ).fetchall()[0][0]
         if exists:
             return
+        _create_mara_table(con, "main")
+    elif role == "hub":
+        exists = con.sql(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'sap' AND table_name = 'mara'"
+        ).fetchall()[0][0]
+        if exists:
+            return
+        _create_mara_table(con, "sap")
+        con.sql("CREATE VIEW IF NOT EXISTS main.mara AS FROM sap.mara")
+    elif role == "plant_17":
+        exists = con.sql(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mes' AND table_name = 'orders'"
+        ).fetchall()[0][0]
+        if exists:
+            return
+        _create_orders_table(con, "mes", 1_000_000, "'P17'")
+        con.sql("CREATE VIEW IF NOT EXISTS main.orders AS FROM mes.orders")
+    elif role in ("plant_03", "plant_05"):
+        exists = con.sql(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mes' AND table_name = 'orders'"
+        ).fetchall()[0][0]
+        if exists:
+            return
+        pcode = "P03" if role == "plant_03" else "P05"
+        _create_orders_table(con, "mes", 100_000, f"'{pcode}'")
+    elif role == "plant_a":
+        exists = con.sql(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mes' AND table_name = 'batches'"
+        ).fetchall()[0][0]
+        if exists:
+            return
+        _create_orders_table(con, "mes", 100_000, "'PA'")
         con.sql(
             """
-            CREATE TABLE mara AS
+            CREATE TABLE mes.batches AS
             SELECT
-                'MAT-' || lpad((i + 1)::VARCHAR, 6, '0') AS matnr,
-                'Industrial Component #' || (i + 1)::VARCHAR || ' Grade ' || chr((65 + (i % 6))::INTEGER) AS maktx,
-                CASE i % 4
-                    WHEN 0 THEN 'ROH'
-                    WHEN 1 THEN 'HALB'
-                    WHEN 2 THEN 'FERT'
-                    ELSE 'HIBE'
-                END AS mtart,
-                round(0.25 + (i % 400) * 0.15, 3) AS weight_kg
-            FROM range(50000) t(i)
+                'BATCH-' || lpad(i::VARCHAR, 6, '0') AS batch_id,
+                'MAT-' || lpad(((i % 50000) + 1)::VARCHAR, 6, '0') AS matnr,
+                'PA' AS plant,
+                TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (i % 2000) HOUR AS produced_at,
+                CASE WHEN i % 20 = 0 THEN 'HOLD' ELSE 'RELEASED' END AS qc_status
+            FROM range(10000) t(i)
+            """
+        )
+    elif role == "plant_b":
+        exists = con.sql(
+            "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'lims' AND table_name = 'results'"
+        ).fetchall()[0][0]
+        if exists:
+            return
+        _create_orders_table(con, "mes", 100_000, "'PB'")
+        con.sql("CREATE SCHEMA IF NOT EXISTS lims")
+        con.sql(
+            """
+            CREATE TABLE lims.results AS
+            SELECT
+                'BATCH-' || lpad(i::VARCHAR, 6, '0') AS batch_id,
+                round(95.0 + (i % 50) * 0.1, 2) AS assay_pct,
+                (i % 25 != 0) AS passed,
+                TIMESTAMP '2026-01-01 01:00:00' + INTERVAL (i % 2000) HOUR AS tested_at
+            FROM range(10000) t(i)
             """
         )
 

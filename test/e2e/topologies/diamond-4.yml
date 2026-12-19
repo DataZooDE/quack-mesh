@@ -1,0 +1,124 @@
+services:
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - hub_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_rs
+      - net_hub_rw
+
+  region_south:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: region_south
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: region_south
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/region_south.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - region_south_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_rs
+      - net_rs_p17
+
+  region_west:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: region_west
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: region_west
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/region_west.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - region_west_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_rw
+      - net_rw_p17
+
+  plant_17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_17
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_17
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_17_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_rs_p17
+      - net_rw_p17
+
+volumes:
+  hub_data:
+  region_south_data:
+  region_west_data:
+  plant_17_data:
+
+networks:
+  net_hub_rs:
+    driver: bridge
+    internal: true
+  net_hub_rw:
+    driver: bridge
+    internal: true
+  net_rs_p17:
+    driver: bridge
+    internal: true
+  net_rw_p17:
+    driver: bridge
+    internal: true
