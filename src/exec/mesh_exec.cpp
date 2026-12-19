@@ -1701,7 +1701,8 @@ const quack_mesh::BloomFilter &GetOrDeserializeBloom(const string_t &blob) {
 	thread_local CachedBloom tls_cache;
 	const char *ptr = blob.GetData();
 	const size_t len = blob.GetSize();
-	if (tls_cache.raw_bytes.size() == len && std::memcmp(tls_cache.raw_bytes.data(), ptr, len) == 0) {
+	if (!tls_cache.raw_bytes.empty() && tls_cache.raw_bytes.size() == len &&
+	    std::memcmp(tls_cache.raw_bytes.data(), ptr, len) == 0) {
 		return tls_cache.filter;
 	}
 	quack_mesh::BloomFilter parsed;

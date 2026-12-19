@@ -25,6 +25,11 @@ SELECT mesh_bloom_contains('\x00\x01\x02'::BLOB, 'MAT-000001');
 ----
 Invalid
 
+statement error
+SELECT mesh_bloom_contains(''::BLOB, 'MAT-000001');
+----
+Invalid
+
 # Setup local node and two mesh catalogs for fragment planner tests
 statement ok
 CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 2 SECOND);

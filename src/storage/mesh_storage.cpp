@@ -516,6 +516,23 @@ void MeshScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk
 }
 
 string BuildSemiJoinWherePredicate(const MeshSemiJoinState &sj, const string &probe_col_sql) {
+	auto enforce_bloom_limit = [&](const string &bloom_pred) -> string {
+		if (sj.mesh_inline_limit > 0 && bloom_pred.size() > sj.mesh_inline_limit) {
+			return "TRUE";
+		}
+		return bloom_pred;
+	};
+	static const char kHex[] = "0123456789abcdef";
+	auto to_hex = [&](const vector<uint8_t> &bytes) -> string {
+		string hex;
+		hex.reserve(bytes.size() * 2);
+		for (uint8_t b : bytes) {
+			hex.push_back(kHex[(b >> 4) & 0x0F]);
+			hex.push_back(kHex[b & 0x0F]);
+		}
+		return hex;
+	};
+
 	if (sj.is_integral) {
 		if (sj.int_keys.empty()) {
 			return "FALSE";
@@ -523,29 +540,29 @@ string BuildSemiJoinWherePredicate(const MeshSemiJoinState &sj, const string &pr
 		if (sj.int_keys.size() <= sj.mesh_in_list_max) {
 			string pred = probe_col_sql + " IN (";
 			bool first = true;
+			bool over_limit = false;
 			for (int64_t k : sj.int_keys) {
 				if (!first) {
 					pred += ", ";
 				}
 				first = false;
 				pred += std::to_string(k);
+				if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
+					over_limit = true;
+					break;
+				}
 			}
-			pred += ")";
-			return pred;
+			if (!over_limit) {
+				pred += ")";
+				return pred;
+			}
 		}
 		quack_mesh::BloomFilter bf(sj.int_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
 		for (int64_t k : sj.int_keys) {
 			bf.AddInt64(k);
 		}
-		auto bytes = bf.Serialize();
-		static const char kHex[] = "0123456789abcdef";
-		string hex;
-		hex.reserve(bytes.size() * 2);
-		for (uint8_t b : bytes) {
-			hex.push_back(kHex[(b >> 4) & 0x0F]);
-			hex.push_back(kHex[b & 0x0F]);
-		}
-		return "mesh_bloom_contains(from_hex('" + hex + "'), " + probe_col_sql + ")";
+		return enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " + probe_col_sql +
+		                           ")");
 	}
 
 	if (sj.str_keys.empty()) {
@@ -554,29 +571,29 @@ string BuildSemiJoinWherePredicate(const MeshSemiJoinState &sj, const string &pr
 	if (sj.str_keys.size() <= sj.mesh_in_list_max) {
 		string pred = probe_col_sql + " IN (";
 		bool first = true;
+		bool over_limit = false;
 		for (const auto &k : sj.str_keys) {
 			if (!first) {
 				pred += ", ";
 			}
 			first = false;
 			pred += SqlQuote(k);
+			if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
+				over_limit = true;
+				break;
+			}
 		}
-		pred += ")";
-		return pred;
+		if (!over_limit) {
+			pred += ")";
+			return pred;
+		}
 	}
 	quack_mesh::BloomFilter bf(sj.str_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
 	for (const auto &k : sj.str_keys) {
 		bf.Add(k);
 	}
-	auto bytes = bf.Serialize();
-	static const char kHex[] = "0123456789abcdef";
-	string hex;
-	hex.reserve(bytes.size() * 2);
-	for (uint8_t b : bytes) {
-		hex.push_back(kHex[(b >> 4) & 0x0F]);
-		hex.push_back(kHex[b & 0x0F]);
-	}
-	return "mesh_bloom_contains(from_hex('" + hex + "'), " + probe_col_sql + ")";
+	return enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " + probe_col_sql +
+	                           ")");
 }
 
 unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
