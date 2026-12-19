@@ -222,6 +222,7 @@ def main() -> None:
     role = os.environ["NODE_ROLE"]
     db_path = os.environ.get("DB_PATH", f"/data/{role}.duckdb")
     ext_file = os.environ.get("QUACK_MESH_EXT_FILE", "").strip()
+    tunnel_ext_file = os.environ.get("ERPL_TUNNEL_EXT_FILE", "").strip()
 
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     secret_dir = Path(db_path).parent / "secrets"
@@ -245,6 +246,9 @@ def main() -> None:
     con.sql("LOAD quack")
     if os.environ.get("LOAD_QUACK_OAUTH", "").strip() == "1":
         con.sql("LOAD quack_oauth")
+    if tunnel_ext_file:
+        tunnel_ext_path = f"/opt/erpl_tunnel/{tunnel_ext_file}"
+        con.sql(f"LOAD '{tunnel_ext_path}'")
     seed_initial_data(con, role)
 
     if ext_file:

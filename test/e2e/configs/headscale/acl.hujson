@@ -1,0 +1,12 @@
+{
+  "tagOwners": {
+    "tag:erpl-tunnel": ["duckdb@"]
+  },
+  "acls": [
+    {
+      "action": "accept",
+      "src": ["*"],
+      "dst": ["*:*"]
+    }
+  ]
+}
