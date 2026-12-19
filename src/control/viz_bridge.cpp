@@ -1,11 +1,17 @@
 #include "quack_mesh/viz_bridge.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "embedded_dashboards.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -30,36 +36,6 @@ namespace duckdb {
 namespace {
 
 using Json = nlohmann::json;
-
-// Embedded fallback dashboard materialized by CALL mesh_visualize() when no custom
-// dashboard_dir is supplied. Synced with dashboards/mesh_console.sql in Stage 2.
-constexpr const char *kEmbeddedMeshConsoleSql = R"SQL(-- quack-mesh Console (anofox-visualization dashboard)
-SELECT 'Topology'::TAB;
-
-SELECT
-    COUNT(*) FILTER (WHERE status = 'ok')::VARCHAR AS "Reachable Nodes",
-    COUNT(*) FILTER (WHERE lane = 'Relay')::VARCHAR AS "Relays",
-    COUNT(*) FILTER (WHERE lane = 'Pending')::VARCHAR AS "Pending",
-    COUNT(*) FILTER (WHERE status = 'bad')::VARCHAR AS "Revoked / Down"
-FROM mesh_topology_nodes()::KPI;
-
-SELECT
-    n.id,
-    n.title,
-    n.mainstat,
-    n.status,
-    n."group",
-    n.lane,
-    n.story,
-    e.source,
-    e.target,
-    e.value,
-    e.label,
-    e.style
-FROM mesh_topology_nodes() n
-LEFT JOIN mesh_topology_edges() e ON e.source = n.id
-::DIAGRAM;
-)SQL";
 
 string SqlQuoteViz(const string &s) {
 	string out = "'";
@@ -131,15 +107,21 @@ bool GetVizBool(const VizCallArgs &args, const char *name, bool fallback) {
 	return it->second.GetValue<bool>();
 }
 
-void EnsureVizFunctionLoaded(DatabaseInstance &db, const string &fn_name) {
-	Connection conn(db);
-	auto res = conn.Query(StringUtil::Format(
-	    "SELECT count(*) FROM duckdb_functions() WHERE lower(function_name) = %s",
-	    SqlQuoteViz(StringUtil::Lower(fn_name))));
+void EnsureVizFunctionLoaded(ClientContext &context, const string &fn_name) {
+	// Look up directly in the catalog (never via a nested Connection::Query("duckdb_functions()"),
+	// which can deadlock on DuckDB's shared TaskScheduler/transaction state inside table-function Init).
+	const string target = StringUtil::Lower(fn_name);
+	const CatalogType types[] = {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::TABLE_FUNCTION_ENTRY,
+	                             CatalogType::MACRO_ENTRY};
 	bool found = false;
-	if (!res->HasError()) {
-		if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
-			found = chunk->GetValue(0, 0).GetValue<int64_t>() > 0;
+	for (CatalogType ctype : types) {
+		try {
+			EntryLookupInfo info(ctype, Identifier(target));
+			if (Catalog::GetEntry(context, info, OnEntryNotFound::RETURN_NULL)) {
+				found = true;
+				break;
+			}
+		} catch (...) {
 		}
 	}
 	if (!found) {
@@ -215,7 +197,7 @@ string ExtractPortSuffix(const string &uri) {
 	return ":" + tail;
 }
 
-string CreateManagedDashboardDir(const string &node_id, int32_t port) {
+string CreateManagedDashboardDir(const string &node_id, int32_t port, bool use_plugin) {
 	const string base = "/tmp/quack_mesh_viz_" + SanitizeDirToken(node_id) + "_" +
 	                    std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(port);
 	string dir_str = base;
@@ -236,7 +218,7 @@ string CreateManagedDashboardDir(const string &node_id, int32_t port) {
 		std::filesystem::remove_all(dir_str, ec);
 		throw IOException("mesh_visualize: failed to write %s", sql_path);
 	}
-	ofs << kEmbeddedMeshConsoleSql;
+	ofs << (use_plugin ? kEmbeddedMeshConsolePluginSql : kEmbeddedMeshConsoleSql);
 	ofs.close();
 	return dir_str;
 }
@@ -335,7 +317,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	}
 
 	const string target_fn = (mode == "dashboard") ? "anofox_serve_dashboards" : "anofox_serve";
-	EnsureVizFunctionLoaded(*context.db, target_fn);
+	EnsureVizFunctionLoaded(context, target_fn);
 
 	// Resolve port: 0 always auto-picks; omitted default 8095 falls back cleanly when another
 	// local DuckDB instance already holds it. Explicit non-zero ports propagate bind errors.
@@ -356,7 +338,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	string dir_to_use = req_dir;
 	bool is_managed = false;
 	if (mode == "dashboard" && dir_to_use.empty()) {
-		dir_to_use = CreateManagedDashboardDir(node_label, port);
+		dir_to_use = CreateManagedDashboardDir(node_label, port, !plugin_path.empty());
 		is_managed = true;
 	}
 
@@ -441,7 +423,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeRefreshInit(ClientContext &con
 	if (port < 1 || port > 65535) {
 		throw InvalidInputException("mesh_visualize_refresh: invalid port %d (expected 1..65535)", port);
 	}
-	EnsureVizFunctionLoaded(*context.db, "anofox_serve_refresh");
+	EnsureVizFunctionLoaded(context, "anofox_serve_refresh");
 
 	Connection conn(*context.db);
 	auto res = conn.Query(StringUtil::Format("SELECT anofox_serve_refresh(%d)", port));
@@ -460,7 +442,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeStopInit(ClientContext &contex
 	if (port < 1 || port > 65535) {
 		throw InvalidInputException("mesh_visualize_stop: invalid port %d (expected 1..65535)", port);
 	}
-	EnsureVizFunctionLoaded(*context.db, "anofox_serve_stop");
+	EnsureVizFunctionLoaded(context, "anofox_serve_stop");
 
 	Connection conn(*context.db);
 	auto res = conn.Query(StringUtil::Format("SELECT anofox_serve_stop(%d)", port));

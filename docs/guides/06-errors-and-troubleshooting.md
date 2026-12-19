@@ -47,6 +47,7 @@ Complete reference for `quack_mesh` typed error codes (`MESH_*`), diagnostic wor
 | `MESH_UNSUPPORTED_RETURNING` / `MESH_UNSUPPORTED_MERGE` | Remote write used `RETURNING` or `MERGE INTO`. | Remove `RETURNING` or rewrite `MERGE INTO` as single-owner `INSERT`/`UPDATE`/`DELETE`. |
 | `MESH_QUERY_ERROR` / `MESH_WRITE_ERROR` | Owner SQL execution error (syntax, constraint, PK violation). | Fix the SQL/constraint error reported by the owner; link health is not penalized. |
 | `MESH_MALFORMED` / `MESH_PAYLOAD_TOO_LARGE` / `MESH_UNSUPPORTED_KIND` | Invalid envelope JSON, payload exceeds 16 MiB cap, or unknown `EnvelopeKind`. | Keep `mesh_inline_limit` at `<= 4 MiB` so inline predicates/batches stay well under the 16 MiB wire cap. |
+| `MESH_VIZ_EXTENSION_MISSING` | `CALL mesh_visualize*()` called without `anofox_visualization` (serving build) loaded. | Run `LOAD anofox_visualization;` (full toolkit release with serving enabled) before calling `mesh_visualize()`. |
 
 ---
 

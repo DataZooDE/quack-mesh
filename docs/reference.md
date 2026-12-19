@@ -71,6 +71,44 @@ Never overwrites an explicitly paired link (`source = 'paired'`).
 
 ---
 
+### `mesh_topology_nodes()` & `mesh_topology_edges(include_trace := false)`
+
+Graph-contract table functions compatible with `anofox-visualization` (`::DIAGRAM`, `::EDGES`, `anofox_plot_diagram`, and `anofox_plot_mesh`). Sorted deterministically by `(lane, id)` and `(source, target, style)` with `host:port` included in `story`/`tip`.
+
+- **`mesh_topology_nodes()`** returns: `id VARCHAR, title VARCHAR, mainstat VARCHAR, status VARCHAR, "group" VARCHAR, lane VARCHAR, story VARCHAR, rtt_ms DOUBLE, hops INTEGER, source VARCHAR`
+- **`mesh_topology_edges(include_trace := BOOLEAN)`** (default `false`) returns: `source VARCHAR, target VARCHAR, value DOUBLE, label VARCHAR, style VARCHAR, status VARCHAR, tip VARCHAR` (overlays active `mesh_trace()` edges with `style = 'flow'` when `include_trace := true`).
+
+---
+
+### `mesh_visualize(...)`, `mesh_visualize_refresh(...)`, `mesh_visualize_stop(...)`
+
+Zero-coupling SQL launcher delegating to `anofox-visualization` (`anofox_serve_dashboards` / `anofox_serve` / `anofox_serve_refresh` / `anofox_serve_stop`). Throws `MESH_VIZ_EXTENSION_MISSING` when `anofox_visualization` is not loaded.
+
+| Parameter (`mesh_visualize`) | Type | Default | Description |
+|---|---|---|---|
+| `port` | `INTEGER` | `8095` | `0` auto-picks a free loopback port; omitted default `8095` falls back automatically if already bound by another local instance. |
+| `mode` | `VARCHAR` | `'dashboard'` | `'dashboard'` (locked 4-tab console) or `'builder'` (authoring UI). |
+| `plugin_path` | `VARCHAR` | `''` | Optional path to `quack_mesh_plugin.wasm` (enables `plugins` + `plugin_assets: true` and uses `mesh_console_plugin.sql`). |
+| `open_browser` | `BOOLEAN` | `true` | Non-blocking OS browser launch (`xdg-open`/`open`, zero shell invocation). |
+| `refresh_s` | `INTEGER` | `5` | Background snapshot refresh interval in seconds (`>= 0`). |
+| `dashboard_dir` | `VARCHAR` | `''` | Custom dashboard directory (when empty, creates managed `/tmp/quack_mesh_viz_<node_id>_<pid>_<port>`). |
+| `writeback` | `VARCHAR` | `''` | Optional JSON object passed to `options.writeback`. |
+
+**Returns:**
+- `mesh_visualize(...)`: `url VARCHAR, mode VARCHAR, dashboard_dir VARCHAR, plugin VARCHAR, status VARCHAR`
+- `mesh_visualize_refresh(port := 8095)`: `port INTEGER, status VARCHAR`
+- `mesh_visualize_stop(port := 8095)`: `port INTEGER, status VARCHAR` (removes managed temp dir)
+
+---
+
+### `mesh_reconcile(desired_links := '', decisions := '', dry_run := true)`
+
+Declaratively reconciles live mesh state against desired-link and decision SQL tables (or `.json`/`.jsonl` writeback files) via `ComputeReconcilePlan`. Deterministic order: `REVOKE` → `REJECT` → `APPROVE` → `LINK_DROP` → `LINK_ADD` → `NOOP` → `CONFLICT`. Contradictory, self-targeted, or revoked-key entries emit `CONFLICT` and are never executed.
+
+**Returns:** `action VARCHAR, target VARCHAR, detail VARCHAR, status VARCHAR` (`PLANNED` / `APPLIED` / `NOOP` / `CONFLICT` / `FAILED`)
+
+---
+
 ### `mesh_down()`
 
 Stops the background gossip agent thread (`std::thread::join`), stops the local Quack listener, and marks the node `DOWN`.

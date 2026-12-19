@@ -23,3 +23,4 @@ make examples
 | [06_python_client](06_python_client/README.md) | query a 2-hop mesh from a Python `duckdb` client into records and inspect `mesh_trace()` / `mesh_status()` | [01](../docs/guides/01-getting-started.md) |
 | [07_dns_flat_mesh](07_dns_flat_mesh/README.md) | run zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` | [07](../docs/guides/07-dns-flat-mesh-tailscale-k8s.md) |
 | [08_mdns_local_discovery](08_mdns_local_discovery/README.md) | discover peers via standard mDNS (`_quack-mesh._tcp.local`, `mdns := true`) with zero gossip and join `"plant-17"` | [08](../docs/guides/08-erpl-tunnel-and-mdns.md) |
+| [09_anofox_viz_dashboard](09_anofox_viz_dashboard/README.md) | export live 3-node + 25-node same-host snapshots, run `mesh_reconcile()`, and lint `dashboards/mesh_console*.sql` | [09](../docs/guides/09-visualizing-the-mesh.md) |

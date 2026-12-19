@@ -195,6 +195,7 @@ CALL mesh_up();
 | [06 Errors & Troubleshooting](docs/guides/06-errors-and-troubleshooting.md) | Full `MESH_*` error catalog, root causes, actionable fixes, and Quack `2.0.1` upstream behavior notes |
 | [07 Flat-Mesh DNS Mode (Tailscale & K8s)](docs/guides/07-dns-flat-mesh-tailscale-k8s.md) | Zero-invite `dns_domain` mode, exact-match quoted identifiers, `mesh_discover()`, `oauth`/`tofu`/`dns_txt`/`network` trust modes, hybrid relays |
 | [08 `erpl-tunnel` & Local mDNS Discovery](docs/guides/08-erpl-tunnel-and-mdns.md) | Tailscale/Headscale tag discovery, NetBird, OpenSSH bastions (`via_tunnel`), built-in mDNS/DNS-SD (`mdns := true`), `0 B/s` idle gossip |
+| [09 Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) | `CALL mesh_visualize()`, `mesh_topology_nodes/edges()`, custom WASM plugin (`anofox_plot_mesh`), multi-instance same-host view, `CALL mesh_reconcile()` |
 | [SQL Reference](docs/reference.md) | Every SQL function, return column, setting, `_quack_mesh.*` table, `SecretManager` type, and statement rule |
 
 ### Background, Principles & Architecture
@@ -221,6 +222,7 @@ See [`examples/README.md`](examples/README.md) or run the entire suite via `make
 | [`06_python_client`](examples/06_python_client/) | Python `duckdb` client querying a multi-hop mesh |
 | [`07_dns_flat_mesh`](examples/07_dns_flat_mesh/) | Zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` |
 | [`08_mdns_local_discovery`](examples/08_mdns_local_discovery/) | Zero-gossip local mDNS / DNS-SD discovery (`mdns := true`, `_quack-mesh._tcp.local`) and `"plant-17"` join |
+| [`09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) | 6-node mesh snapshot exported to `anofox-visualization` (`dashboards/mesh_console.sql` & optional WASM plugin) |
 
 ---
 

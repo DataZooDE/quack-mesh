@@ -23,6 +23,8 @@ description: >
 | `mesh_ping(dest, count := 1)` | Real multi-hop `PING` probe (`responder`, `hop`, `rtt_ms`, `ts_ms`, `1 <= count <= 100`) |
 | `mesh_last_query_info()` | Last remote query summary (`qid`, `dest`, `route`, `attempts`, `rows`, `bytes`, `elapsed_ms`, `error`) |
 | `mesh_trace([qid])` | Per-hop distributed trace (`qid`, `attempt`, `hop`, `node`, `role`, `peer_in`, `peer_out`, `t0`, `t_first`, `t_end`, `rows`, `bytes`, `error`) |
+| `mesh_topology_nodes()` / `mesh_topology_edges(include_trace := false)` | Graph-contract views for `anofox-visualization` (with `host:port` disambiguation & optional `'flow'` trace edges) |
+| `mesh_visualize(...)` / `mesh_reconcile(...)` | One-command `anofox-visualization` launcher (`port := 0` auto-port for multi-instance hosts) and dry-run-first declarative reconciliation |
 
 Quick local diagnostics check:
 

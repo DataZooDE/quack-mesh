@@ -2129,6 +2129,26 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		upsert_node(nid, nid, mainstat, status, "lsdb", lane, story, cost, hops, "lsdb");
 	}
 
+	// 3b. Reachable routed destinations referenced by a peer LSA before their own LSA arrives
+	for (const auto &rt : state.routing_table.AllRoutes()) {
+		if (rt.dest == state.node_id || emitted_idx.count(rt.dest) != 0) {
+			continue;
+		}
+		const int32_t hops = (rt.reachable && rt.path.size() > 1) ? static_cast<int32_t>(rt.path.size() - 1) : -1;
+		string path_str;
+		for (size_t i = 0; i < rt.path.size(); ++i) {
+			if (i > 0) {
+				path_str += " -> ";
+			}
+			path_str += rt.path[i];
+		}
+		const string status = rt.reachable ? "ok" : "bad";
+		const string lane = relay_nodes.count(rt.dest) ? "Relay" : "Leaf";
+		const string mainstat = rt.reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
+		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
+		upsert_node(rt.dest, rt.dest, mainstat, status, "lsdb", lane, story, rt.cost, hops, "lsdb");
+	}
+
 	// 4. Pending peers awaiting approval
 	for (const auto &kv : state.pending_peers) {
 		const auto &p = kv.second;
