@@ -26,6 +26,8 @@ constexpr KindMapping kKindMappings[] = {
     {EnvelopeKind::LSDB_DELTA, "LSDB_DELTA"},
     {EnvelopeKind::TRACE, "TRACE"},
     {EnvelopeKind::PING, "PING"},
+    {EnvelopeKind::PAIR_HELLO, "PAIR_HELLO"},
+    {EnvelopeKind::PAIR_STATUS, "PAIR_STATUS"},
 };
 
 struct ErrorMapping {

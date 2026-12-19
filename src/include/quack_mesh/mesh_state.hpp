@@ -1,0 +1,174 @@
+#pragma once
+
+#include "duckdb/common/optional_idx.hpp"
+#include "duckdb/common/string.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database.hpp"
+#include "duckdb/storage/object_cache.hpp"
+
+#include "quack_mesh/crypto_ed25519.hpp"
+
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace duckdb {
+
+struct MeshPeerLink {
+	string peer_id;
+	string uri;
+	string pubkey;
+	string secret_name;
+	string state = "UP";
+	string inbound_token;
+	string outbound_token;
+	double rtt_ms = 0.0;
+	double mbps = 0.0;
+	int32_t failures = 0;
+	int64_t last_ok_ms = 0;
+};
+
+struct MeshInviteRecord {
+	string token_id;
+	string secret_nonce;
+	int64_t expires_ms = 0;
+	bool reusable = false;
+	int32_t remaining_uses = 1;
+	bool ephemeral = false;
+	bool auto_approve = false;
+	vector<string> tags;
+};
+
+struct MeshPendingPeer {
+	string node_id;
+	string pubkey;
+	string advertise_uri;
+	int64_t requested_at_ms = 0;
+	string status = "PENDING";
+	string reverse_link_token;
+	string peer_link_token;
+};
+
+struct MeshLsaRecord {
+	string node_id;
+	int64_t epoch = 1;
+	int64_t seq = 0;
+	string links_json = "[]";
+	string catalog_digest;
+	string stats_digest;
+	string pubkey;
+	int64_t received_at_ms = 0;
+	int64_t rx_seq = 0;
+};
+
+struct MeshAuthSession {
+	enum class Kind { LINK, INVITE };
+	Kind kind = Kind::LINK;
+	string id;
+};
+
+struct MeshInstanceState : public ObjectCacheEntry {
+	std::mutex mu;
+	std::mutex db_write_mu;
+
+	bool initialized = false;
+	bool serving = false;
+	bool disable_ssl = true;
+
+	string state_catalog;
+	bool state_in_memory = true;
+
+	string node_id;
+	string listen;
+	string advertise;
+	int64_t epoch = 1;
+	int64_t lsa_seq = 0;
+	int64_t next_rx_seq = 1;
+	string auth_mode = "mesh_key";
+	string server_internal_token;
+
+	quack_mesh::Ed25519KeyPair identity_keys;
+	string identity_pubkey_b64;
+	string identity_fingerprint;
+
+	std::unordered_map<string, MeshPeerLink> links;
+	std::unordered_map<string, MeshInviteRecord> invites;
+	std::unordered_map<string, MeshPendingPeer> pending_peers;
+	std::unordered_map<string, string> revocations;
+	std::unordered_set<string> revoked_pubkeys;
+	std::unordered_map<string, MeshLsaRecord> lsdb;
+	std::unordered_map<string, MeshAuthSession> auth_sessions;
+
+	static string ObjectType() {
+		return "quack_mesh_state";
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+	optional_idx GetEstimatedCacheMemory() const {
+		return optional_idx();
+	}
+};
+
+MeshInstanceState &GetMeshState(DatabaseInstance &db);
+MeshInstanceState &GetMeshState(ClientContext &context);
+
+int64_t NowEpochMs();
+string FormatEpochMsUtc(int64_t ms);
+string SqlQuote(const string &val);
+string SanitizeIdentifierSuffix(const string &raw);
+string GenerateRandomBase64UrlToken(size_t num_bytes);
+string GenerateQid();
+
+/// Resolves `requested_catalog` (or active default catalog) and updates `state.state_catalog` & `state.state_in_memory`.
+void ResolveStateCatalog(ClientContext &context, MeshInstanceState &state, const string &requested_catalog);
+
+/// Creates `_quack_mesh.*` schema & tables inside `state.state_catalog`.
+void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Secrets persistence via DuckDB SecretManager.
+void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state);
+bool LoadIdentitySecret(ClientContext &context, const string &expected_pubkey, quack_mesh::Ed25519KeyPair &out);
+
+void PersistPeerSecrets(ClientContext &context, MeshInstanceState &state, const MeshPeerLink &link);
+void DeletePeerSecrets(ClientContext &context, MeshInstanceState &state, const string &peer_id);
+
+void PersistInviteSecret(ClientContext &context, MeshInstanceState &state, const MeshInviteRecord &inv);
+void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, const MeshPendingPeer &pending);
+
+/// SQL table persistence helpers (serialized via state.db_write_mu).
+void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms);
+void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
+void DeleteLinkRow(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
+void PersistInviteRow(DatabaseInstance &db, MeshInstanceState &state, const MeshInviteRecord &inv);
+void UpdateInviteRemainingUses(DatabaseInstance &db, MeshInstanceState &state, const string &token_id,
+                               int32_t remaining_uses);
+void PersistPendingRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPendingPeer &pending);
+void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const string &revoked_node_id,
+                          const string &revoked_pubkey, int64_t revoked_at_ms, const string &reason,
+                          const string &issuer_id, const string &issuer_sig);
+void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa);
+void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
+                      const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
+                      int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error);
+
+/// Restores all `_quack_mesh.*` tables + secrets into `state`. Returns false if `_quack_mesh.config` is missing/empty.
+bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state);
+
+/// Updates self LSA from current `state.links` & persists to `_quack_mesh.lsa`.
+void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Serializes / merges LSAs + revocations JSON for `PAIR_HELLO` / `PAIR_STATUS` / `LSDB_DELTA`.
+string BuildLsdbSyncJson(MeshInstanceState &state);
+void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json);
+
+/// Computes shortest hop path (BFS over `links` + `lsdb`) from `state.node_id` to `dest_node`.
+vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node);
+
+/// Looks up a node's public key in `state.links`, `state.lsdb`, or self.
+bool LookupNodePubkey(MeshInstanceState &state, const string &node_id, string &pubkey_out);
+
+} // namespace duckdb

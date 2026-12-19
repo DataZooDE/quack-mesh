@@ -10,9 +10,9 @@ CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500');
 
 # Verify _quack_mesh.config
 query TTTIT
-SELECT node_id, listen, advertise, epoch, length(pubkey) > 20 FROM _quack_mesh.config;
+SELECT node_id, coalesce(nullif(listen, ''), '<empty>'), advertise, epoch, length(pubkey) > 20 FROM _quack_mesh.config;
 ----
-hub		quack:hub:9500	1	true
+hub	<empty>	quack:hub:9500	1	true
 
 # All 8 _quack_mesh tables exist
 query I

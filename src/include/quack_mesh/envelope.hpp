@@ -21,7 +21,9 @@ enum class EnvelopeKind {
 	STATS,
 	LSDB_DELTA,
 	TRACE,
-	PING
+	PING,
+	PAIR_HELLO,
+	PAIR_STATUS
 };
 
 std::string EnvelopeKindToString(EnvelopeKind kind);

@@ -27,6 +27,9 @@ set(PURE_SOURCES
 # DuckDB-integrated extension sources.
 set(EXTENSION_SOURCES
     ${PURE_SOURCES}
+    src/control/sql_state_store.cpp
+    src/control/control_functions.cpp
+    src/exec/mesh_exec.cpp
     src/quack_mesh_extension.cpp
 )
 
