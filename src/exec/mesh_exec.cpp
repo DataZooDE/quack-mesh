@@ -301,12 +301,8 @@ bool PullLsdbDeltaFromPeer(DatabaseInstance &db, MeshInstanceState &state, const
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-	string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(peer.uri), SqlQuote(inner),
-	                              state.disable_ssl ? "true" : "false");
-	if (!peer.outbound_token.empty()) {
-		q += ", token=" + SqlQuote(peer.outbound_token);
-	}
-	q += ")";
+	const bool peer_disable_ssl = EffectiveLinkDisableSsl(state, peer);
+	string q = BuildQuackQueryCall(peer.uri, inner, peer_disable_ssl, peer.outbound_token);
 
 	Connection conn(db);
 	auto res = conn.Query(q);
@@ -618,12 +614,9 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		const string fwd_wire = quack_mesh::EncodeEnvelopeWire(fwd);
 		const string inner = "FROM mesh_exec(" + SqlQuote(fwd_wire) + ")";
-		bind_data->downstream_sql = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(next_link.uri),
-		                                               SqlQuote(inner), state.disable_ssl ? "true" : "false");
-		if (!next_link.outbound_token.empty()) {
-			bind_data->downstream_sql += ", token=" + SqlQuote(next_link.outbound_token);
-		}
-		bind_data->downstream_sql += ")";
+		bind_data->downstream_sql = BuildQuackQueryCall(next_link.uri, inner,
+		                                                EffectiveLinkDisableSsl(state, next_link),
+		                                                next_link.outbound_token);
 
 		Connection prep_conn(*context.db);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
@@ -1355,12 +1348,8 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		const string effective_token =
 		    !first_hop.outbound_token.empty() ? first_hop.outbound_token
 		                                      : (!state.dns_domain.empty() ? "dns-mesh" : "");
-		string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(first_hop.uri),
-		                              SqlQuote(inner), state.disable_ssl ? "true" : "false");
-		if (!effective_token.empty()) {
-			q += ", token=" + SqlQuote(effective_token);
-		}
-		q += ")";
+		string q = BuildQuackQueryCall(first_hop.uri, inner, EffectiveLinkDisableSsl(state, first_hop),
+		                               effective_token);
 
 		const auto t0 = std::chrono::steady_clock::now();
 		auto qr = conn.Query(q);
@@ -1530,6 +1519,7 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	const string &next_hop = route[1];
 	string next_uri;
 	string next_token;
+	bool link_disable_ssl = disable_ssl;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		auto it = state.links.find(next_hop);
@@ -1538,6 +1528,7 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 		}
 		next_uri = it->second.uri;
 		next_token = it->second.outbound_token;
+		link_disable_ssl = EffectiveLinkDisableSsl(state, it->second);
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
@@ -1545,12 +1536,7 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	// ('oauth', 'dns_txt', 'network'), send a sentinel token and let envelope-level auth verify the caller.
 	const string effective_token =
 	    !next_token.empty() ? next_token : (!state.dns_domain.empty() ? "dns-mesh" : "");
-	string exec_sql = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(next_uri), SqlQuote(inner),
-	                                     disable_ssl ? "true" : "false");
-	if (!effective_token.empty()) {
-		exec_sql += ", token=" + SqlQuote(effective_token);
-	}
-	exec_sql += ")";
+	string exec_sql = BuildQuackQueryCall(next_uri, inner, link_disable_ssl, effective_token);
 	return exec_sql;
 }
 

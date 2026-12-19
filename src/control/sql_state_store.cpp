@@ -236,16 +236,30 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_trust VARCHAR DEFAULT 'auto'");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv BOOLEAN DEFAULT false");
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS dns_srv_name VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_secret VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_tag VARCHAR DEFAULT 'tag:erpl-tunnel'");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_port INTEGER DEFAULT 9494");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS tunnel_remote_port INTEGER DEFAULT -1");
+	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS mdns_enabled BOOLEAN DEFAULT false");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
 	                 " (peer_id VARCHAR PRIMARY KEY, uri VARCHAR NOT NULL, pubkey VARCHAR NOT NULL, "
 	                 "secret_name VARCHAR NOT NULL, state VARCHAR NOT NULL, rtt_ms DOUBLE NOT NULL DEFAULT 0.0, "
 	                 "mbps DOUBLE NOT NULL DEFAULT 0.0, failures INTEGER NOT NULL DEFAULT 0, last_ok TIMESTAMP, "
-	                 "source VARCHAR NOT NULL DEFAULT 'paired')");
+	                 "source VARCHAR NOT NULL DEFAULT 'paired', via_tunnel VARCHAR NOT NULL DEFAULT '', "
+	                 "remote_uri VARCHAR NOT NULL DEFAULT '', disable_ssl BOOLEAN NOT NULL DEFAULT false, "
+	                 "has_disable_ssl_override BOOLEAN NOT NULL DEFAULT false)");
+	const string links_tbl = QualifiedMeshTable(state, "links");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'paired'");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS via_tunnel VARCHAR DEFAULT ''");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS remote_uri VARCHAR DEFAULT ''");
 	ExecWriteSql(db, state,
-	             "ALTER TABLE " + QualifiedMeshTable(state, "links") +
-	                 " ADD COLUMN IF NOT EXISTS source VARCHAR DEFAULT 'paired'");
+	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS disable_ssl BOOLEAN DEFAULT false");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS has_disable_ssl_override BOOLEAN DEFAULT false");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
@@ -415,8 +429,10 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    "BEGIN TRANSACTION; DELETE FROM %s; "
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
 	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig, "
-	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name) "
-	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s); "
+	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, "
+	    "tunnel_secret, tunnel_tag, tunnel_port, tunnel_remote_port, mdns_enabled) "
+	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s, "
+	    "%s, %s, %d, %d, %s); "
 	    "COMMIT;",
 	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
@@ -424,7 +440,9 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    state.disable_ssl ? "true" : "false", cert_sql, key_sql, ca_sql,
 	    static_cast<long long>(state.pull_interval_ms), static_cast<long long>(state.key_rotated_at_ms),
 	    SqlQuote(state.key_rotation_sig), SqlQuote(state.dns_domain), static_cast<int>(state.dns_port),
-	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name));
+	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name),
+	    SqlQuote(state.tunnel_secret), SqlQuote(state.tunnel_tag), static_cast<int>(state.tunnel_port),
+	    static_cast<int>(state.tunnel_remote_port), state.mdns_enabled ? "true" : "false");
 	ExecWriteSql(db, state, sql);
 }
 
@@ -443,11 +461,13 @@ void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPe
 	const string last_ok_sql =
 	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
 	const string sql = StringUtil::Format(
-	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source) "
-	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s)",
+	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source, "
+	    "via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override) "
+	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s, %s, %s, %s, %s)",
 	    tbl, SqlQuote(link.peer_id), SqlQuote(link.uri), SqlQuote(link.pubkey), SqlQuote(link.secret_name),
 	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql,
-	    SqlQuote(link.source.empty() ? "paired" : link.source));
+	    SqlQuote(link.source.empty() ? "paired" : link.source), SqlQuote(link.via_tunnel), SqlQuote(link.remote_uri),
+	    link.disable_ssl ? "true" : "false", link.has_disable_ssl_override ? "true" : "false");
 	ExecWriteSql(db, state, sql);
 }
 
@@ -568,7 +588,9 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
 	        "COALESCE(pull_interval_ms, 5000), COALESCE(key_rotated_at_ms, 0), COALESCE(key_rotation_sig, ''), "
 	        "COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), COALESCE(dns_trust, 'auto'), "
-	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, '') FROM " +
+	        "COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
+	        "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:erpl-tunnel'), "
+	        "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false) FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
@@ -597,6 +619,13 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	string l_dns_trust = cfg_chunk->GetValue(16, 0).IsNull() ? "auto" : cfg_chunk->GetValue(16, 0).ToString();
 	bool l_dns_srv = cfg_chunk->GetValue(17, 0).GetValue<bool>();
 	string l_dns_srv_name = cfg_chunk->GetValue(18, 0).IsNull() ? "" : cfg_chunk->GetValue(18, 0).ToString();
+	string l_tunnel_secret = cfg_chunk->GetValue(19, 0).IsNull() ? "" : cfg_chunk->GetValue(19, 0).ToString();
+	string l_tunnel_tag = cfg_chunk->GetValue(20, 0).IsNull() ? "tag:erpl-tunnel" : cfg_chunk->GetValue(20, 0).ToString();
+	const int32_t raw_tunnel_port = cfg_chunk->GetValue(21, 0).GetValue<int32_t>();
+	uint16_t l_tunnel_port =
+	    (raw_tunnel_port > 0 && raw_tunnel_port <= 65535) ? static_cast<uint16_t>(raw_tunnel_port) : 9494;
+	int32_t l_tunnel_remote_port = cfg_chunk->GetValue(22, 0).GetValue<int32_t>();
+	bool l_mdns_enabled = cfg_chunk->GetValue(23, 0).GetValue<bool>();
 	string l_cluster_token;
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
@@ -610,7 +639,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	std::unordered_map<string, MeshPeerLink> l_links;
 	auto links_res = ExecReadSql(
 	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
-	        "COALESCE(source, 'paired') FROM " +
+	        "COALESCE(source, 'paired'), COALESCE(via_tunnel, ''), COALESCE(remote_uri, ''), "
+	        "COALESCE(disable_ssl, false), COALESCE(has_disable_ssl_override, false) FROM " +
 	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -625,6 +655,10 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.failures = chunk->GetValue(7, r).GetValue<int32_t>();
 			link.last_ok_ms = chunk->GetValue(8, r).GetValue<int64_t>();
 			link.source = chunk->GetValue(9, r).IsNull() ? "paired" : chunk->GetValue(9, r).ToString();
+			link.via_tunnel = chunk->GetValue(10, r).IsNull() ? "" : chunk->GetValue(10, r).ToString();
+			link.remote_uri = chunk->GetValue(11, r).IsNull() ? "" : chunk->GetValue(11, r).ToString();
+			link.disable_ssl = chunk->GetValue(12, r).GetValue<bool>();
+			link.has_disable_ssl_override = chunk->GetValue(13, r).GetValue<bool>();
 			l_links[link.peer_id] = std::move(link);
 		}
 	}
@@ -779,11 +813,16 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.key_rotated_at_ms = l_key_rotated_at_ms;
 	state.key_rotation_sig = std::move(l_key_rotation_sig);
 	state.dns_domain = std::move(l_dns_domain);
-	state.has_dns_domain.store(!state.dns_domain.empty(), std::memory_order_release);
 	state.dns_port = l_dns_port;
 	state.dns_trust = std::move(l_dns_trust);
 	state.dns_srv = l_dns_srv;
 	state.dns_srv_name = std::move(l_dns_srv_name);
+	state.tunnel_secret = std::move(l_tunnel_secret);
+	state.tunnel_tag = std::move(l_tunnel_tag);
+	state.tunnel_port = l_tunnel_port;
+	state.tunnel_remote_port = l_tunnel_remote_port;
+	state.mdns_enabled = l_mdns_enabled;
+	RefreshLazyDiscoveryFlagLocked(state);
 	state.cluster_token = std::move(l_cluster_token);
 	state.identity_fingerprint = std::move(l_fingerprint);
 	state.identity_keys = std::move(loaded_keys);

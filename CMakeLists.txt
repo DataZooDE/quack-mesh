@@ -38,6 +38,7 @@ set(EXTENSION_SOURCES
     ${PURE_SOURCES}
     src/control/sql_state_store.cpp
     src/control/gossip_agent.cpp
+    src/control/tunnel_bridge.cpp
     src/control/control_functions.cpp
     src/exec/mesh_exec.cpp
     src/exec/mesh_catalog_digest.cpp

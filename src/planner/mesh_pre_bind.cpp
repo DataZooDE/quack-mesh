@@ -442,7 +442,7 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 
 	auto &state = GetMeshState(context);
 	// Lock-free O(1) fast path: zero mutex contention on uninitialized, paired-only, or internal queries.
-	if (!state.has_dns_domain.load(std::memory_order_acquire)) {
+	if (!state.has_lazy_discovery.load(std::memory_order_acquire)) {
 		return;
 	}
 	bool initialized = false;

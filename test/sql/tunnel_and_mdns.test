@@ -1,0 +1,103 @@
+# name: test/sql/tunnel_and_mdns.test
+# description: Stage 1 RED SQL tests for erpl-tunnel bridge, per-link via_tunnel/disable_ssl, and local mDNS discovery config
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ---------------------------------------------------------------------------
+# 1. Fail-closed auth validation on mdns := true and tunnel_secret
+# ---------------------------------------------------------------------------
+statement error
+CALL mesh_up(node_id := 'laptop-a', listen := '', advertise := 'quack:laptop-a:9494', mdns := true);
+----
+MESH_DNS_AUTH_REQUIRED
+
+statement error
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9494', tunnel_secret := 'ts');
+----
+MESH_DNS_AUTH_REQUIRED
+
+# Invalid tunnel_port rejected cleanly
+statement error
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9494', tunnel_secret := 'ts', tunnel_port := 70000, cluster_token := 'tok');
+----
+tunnel_port
+
+# ---------------------------------------------------------------------------
+# 2. Missing erpl_tunnel extension gives actionable MESH_TUNNEL_EXTENSION_MISSING
+# ---------------------------------------------------------------------------
+statement error
+CALL mesh_up(
+    node_id       := 'hub',
+    listen        := '',
+    advertise     := 'quack:hub:9494',
+    tunnel_secret := 'ts',
+    cluster_token := 'tok'
+);
+----
+MESH_TUNNEL_EXTENSION_MISSING
+
+# ---------------------------------------------------------------------------
+# 3. mdns := true with cluster_token -> pull_interval_ms = 0, persists across restart
+# ---------------------------------------------------------------------------
+load {TEST_DIR}/mdns_restart.db
+
+statement ok
+CALL mesh_up(
+    node_id       := 'laptop-a',
+    listen        := '',
+    advertise     := 'quack:laptop-a:9494',
+    mdns          := true,
+    cluster_token := 'dev-mdns-tok'
+);
+
+query TITI
+SELECT mdns_enabled, pull_interval_ms, tunnel_tag, tunnel_port
+FROM _quack_mesh.config;
+----
+true	0	tag:erpl-tunnel	9494
+
+query I
+SELECT count(*) FROM mesh_doctor() WHERE check_name = 'mdns_sd';
+----
+1
+
+# via_tunnel on mesh_link_add fails cleanly with MESH_TUNNEL_EXTENSION_MISSING when erpl_tunnel isn't loaded
+statement error
+SELECT * FROM mesh_link_add(
+    'plant-17',
+    'quack:plant17.internal:9494',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    via_tunnel := 'bastion'
+);
+----
+MESH_TUNNEL_EXTENSION_MISSING
+
+# Links schema carries per-link via_tunnel / remote_uri / disable_ssl override columns
+query I
+SELECT count(*) FROM information_schema.columns
+WHERE table_schema = '_quack_mesh' AND table_name = 'links'
+  AND column_name IN ('via_tunnel', 'remote_uri', 'disable_ssl', 'has_disable_ssl_override');
+----
+4
+
+statement ok
+CALL mesh_down();
+
+restart
+
+statement ok
+CALL mesh_up();
+
+query TITT
+SELECT mdns_enabled, pull_interval_ms, tunnel_port, tunnel_tag
+FROM _quack_mesh.config;
+----
+true	0	9494	tag:erpl-tunnel
+
+query TT
+SELECT type, CASE WHEN secret_string LIKE '%redacted%' AND secret_string NOT LIKE '%dev-mdns-tok%' THEN 'REDACTED' ELSE 'EXPOSED' END
+FROM duckdb_secrets()
+WHERE type = 'quack_mesh_peer' AND name = 'quack_mesh_cluster_token';
+----
+quack_mesh_peer	REDACTED

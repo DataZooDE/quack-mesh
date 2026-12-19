@@ -822,7 +822,10 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool dns_config_changed =
 	    (state.dns_domain != eff_dns_domain) || (state.dns_trust != eff_dns_trust);
 	state.dns_domain = std::move(eff_dns_domain);
-	state.has_dns_domain.store(!state.dns_domain.empty(), std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		RefreshLazyDiscoveryFlagLocked(state);
+	}
 	state.dns_port = eff_dns_port;
 	state.dns_trust = std::move(eff_dns_trust);
 	state.dns_srv = eff_dns_srv;
@@ -952,7 +955,7 @@ unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableF
 	StopBackgroundGossipAgent(state);
 	StopQuackListener(*context.db, state);
 	ClearDnsCache(state);
-	state.has_dns_domain.store(false, std::memory_order_release);
+	state.has_lazy_discovery.store(false, std::memory_order_release);
 	state.initialized = false;
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
