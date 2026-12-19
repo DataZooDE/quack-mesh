@@ -1,0 +1,55 @@
+# name: test/sql/m4_auth_tls.test
+# description: QM-14/15/16 mesh_auth_mode, mesh_principal_token, mesh_allow_writes, ssl_ca_file, quack_oauth enforcement
+# group: [quack_mesh]
+
+require quack_mesh
+
+# Extension settings exist and can be configured
+statement ok
+SET mesh_auth_mode = 'mesh_key';
+
+statement ok
+SET mesh_principal_token = '';
+
+statement ok
+SET mesh_allow_writes = true;
+
+# mesh_up accepts ssl_ca_file and auth_mode
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', auth_mode := 'quack_oauth', ssl_ca_file := '');
+
+statement ok
+CREATE TABLE main.items (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO main.items VALUES (1, 'a');
+
+statement ok
+ATTACH 'mesh:hub' AS hub_remote (TYPE mesh);
+
+# In quack_oauth mode, missing mesh_principal_token is rejected with MESH_AUTHN_FAILED
+statement error
+SELECT * FROM hub_remote.main.items;
+----
+MESH_AUTHN_FAILED
+
+# Switch to mesh_key mode and verify mesh_allow_writes = false blocks remote writes
+statement ok
+CALL mesh_down();
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', auth_mode := 'mesh_key');
+
+statement ok
+SET mesh_allow_writes = false;
+
+statement error
+INSERT INTO hub_remote.main.items VALUES (2, 'b');
+----
+MESH_AUTHZ_DENIED
+
+statement ok
+SET mesh_allow_writes = true;
+
+statement ok
+CALL mesh_down();
