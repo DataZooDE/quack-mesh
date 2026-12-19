@@ -1,0 +1,179 @@
+services:
+  hub:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: hub
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: hub
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/hub.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - hub_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_p17
+      - net_hub_p03
+      - net_hub_p05
+      - net_hub_pa
+      - net_hub_pb
+
+  plant_17:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_17
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_17
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_17.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_17_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_p17
+
+  plant_03:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_03
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_03
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_03.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_03_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_p03
+
+  plant_05:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_05
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_05
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_05.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_05_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_p05
+
+  plant_a:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_a
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_a
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_a.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_a_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_pa
+
+  plant_b:
+    build:
+      context: ..
+      dockerfile: Dockerfile.node
+    image: quack-mesh-node:e2e
+    hostname: plant_b
+    cap_add:
+      - NET_ADMIN
+    environment:
+      NODE_ROLE: plant_b
+      QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
+      DB_PATH: /data/plant_b.duckdb
+    volumes:
+      - ../scripts:/app/scripts:ro
+      - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - plant_b_data:/data
+    command: ["python3", "/app/scripts/mesh_node.py"]
+    healthcheck:
+      test: ["CMD", "test", "-S", "/tmp/node.sock"]
+      interval: 0.5s
+      timeout: 2s
+      retries: 60
+    networks:
+      - net_hub_pb
+
+volumes:
+  hub_data:
+  plant_17_data:
+  plant_03_data:
+  plant_05_data:
+  plant_a_data:
+  plant_b_data:
+
+networks:
+  net_hub_p17:
+    driver: bridge
+    internal: true
+  net_hub_p03:
+    driver: bridge
+    internal: true
+  net_hub_p05:
+    driver: bridge
+    internal: true
+  net_hub_pa:
+    driver: bridge
+    internal: true
+  net_hub_pb:
+    driver: bridge
+    internal: true

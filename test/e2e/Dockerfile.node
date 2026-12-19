@@ -1,5 +1,5 @@
-# Lightweight E2E node image for quack-mesh Docker network tests
-FROM python:3.12-slim-bookworm
+# Lightweight E2E node image for quack-mesh Docker network tests (trixie for glibc>=2.38 host extensions)
+FROM python:3.12-slim-trixie
 
 ARG TARGETARCH=amd64
 ARG DUCKDB_VERSION=2.0.1
@@ -10,6 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     iproute2 \
     iputils-ping \
     libstdc++6 \
+    openssl \
     procps \
     unzip \
     && rm -rf /var/lib/apt/lists/*
@@ -35,9 +36,9 @@ RUN uv venv /opt/venv && \
 
 ENV PATH="/opt/venv/bin:${PATH}"
 
-# Pre-install signed httpfs + quack extensions for both CLI and Python offline usage
-RUN duckdb -c "INSTALL httpfs; INSTALL quack; LOAD httpfs; LOAD quack; SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve';" && \
-    python3 -c "import duckdb; c = duckdb.connect(); c.sql('INSTALL httpfs; INSTALL quack; LOAD httpfs; LOAD quack;'); assert c.sql(\"SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve'\").fetchall()[0][0] > 0"
+# Pre-install signed httpfs + quack + quack_oauth extensions for both CLI and Python offline usage
+RUN duckdb -c "INSTALL httpfs; INSTALL quack; INSTALL quack_oauth FROM community; LOAD httpfs; LOAD quack; LOAD quack_oauth; SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve';" && \
+    python3 -c "import duckdb; c = duckdb.connect(); c.sql('INSTALL httpfs; INSTALL quack; INSTALL quack_oauth FROM community; LOAD httpfs; LOAD quack; LOAD quack_oauth;'); assert c.sql(\"SELECT count(*) FROM duckdb_functions() WHERE function_name = 'quack_serve'\").fetchall()[0][0] > 0"
 
 WORKDIR /app
 CMD ["sleep", "infinity"]

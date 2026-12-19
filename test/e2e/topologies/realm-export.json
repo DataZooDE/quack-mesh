@@ -1,0 +1,66 @@
+{
+  "realm": "quack-test",
+  "enabled": true,
+  "accessTokenLifespan": 600,
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": false,
+  "editUsernameAllowed": false,
+  "bruteForceProtected": false,
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Analyst",
+      "email": "alice@example.com",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "secret",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["default-roles-quack-test"]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "quack-client",
+      "name": "quack-mesh analyst OIDC client",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "quack-client-test-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "protocol": "openid-connect",
+      "redirectUris": [],
+      "webOrigins": [],
+      "attributes": {
+        "access.token.lifespan": "600"
+      }
+    },
+    {
+      "clientId": "quack-machine",
+      "name": "quack-mesh client_credentials machine client",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "quack-machine-test-secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "protocol": "openid-connect",
+      "redirectUris": [],
+      "webOrigins": [],
+      "attributes": {
+        "access.token.lifespan": "600"
+      }
+    }
+  ]
+}
