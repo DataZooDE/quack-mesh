@@ -1,0 +1,23 @@
+$ORIGIN mesh.local.
+$TTL 5
+@       IN SOA  ns1.mesh.local. admin.mesh.local. (
+                2026121901 ; serial
+                60         ; refresh
+                15         ; retry
+                300        ; expire
+                5          ; minimum
+        )
+        IN NS   ns1.mesh.local.
+
+ns1             IN A    10.239.42.53
+hub             IN A    10.239.42.10
+plant-17        IN A    10.239.42.17
+plant-03        IN A    10.239.42.13
+plant-05        IN A    10.239.42.15
+keycloak        IN A    10.239.42.20
+
+; SRV records (RFC 2782 service records)
+_quack-mesh._tcp IN SRV 0 10 9501 hub.mesh.local.
+_quack-mesh._tcp IN SRV 0 10 9501 plant-17.mesh.local.
+_quack-mesh._tcp IN SRV 0 10 9501 plant-03.mesh.local.
+_quack-mesh._tcp IN SRV 0 10 9501 plant-05.mesh.local.
