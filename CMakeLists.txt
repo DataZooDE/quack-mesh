@@ -19,6 +19,9 @@ include_directories(BEFORE "${CMAKE_CURRENT_LIST_DIR}/src/include")
 # and the fast Catch2 unit-test binary.
 set(PURE_SOURCES
     src/mesh_version.cpp
+    src/core/crypto_ed25519.cpp
+    src/core/envelope.cpp
+    src/core/invite_token.cpp
 )
 
 # DuckDB-integrated extension sources.
