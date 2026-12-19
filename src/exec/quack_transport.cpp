@@ -47,7 +47,7 @@ string SanitizeMeshError(const string &err) {
 bool IsRetryableMeshTransportError(const string &err_msg) {
 	if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos || err_msg.find("MESH_REVOKED") != string::npos ||
 	    err_msg.find("MESH_AUTHZ_DENIED") != string::npos || err_msg.find("MESH_AUTHN_FAILED") != string::npos ||
-	    err_msg.find("MESH_BAD_SIGNATURE") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
+	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
 	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_QUERY_ERROR") != string::npos ||
 	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
 	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||

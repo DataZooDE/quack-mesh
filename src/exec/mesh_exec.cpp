@@ -770,16 +770,19 @@ void HandlePairStatus(MeshInstanceState &state, const quack_mesh::Envelope &env,
 		if (pit == state.pending_peers.end()) {
 			auto lit = state.links.find(joiner_id);
 			if (lit != state.links.end()) {
-				const string tok = lit->second.inbound_token;
-				// Unlock via scope exit before BuildLsdbSyncJson
-				gs.static_rows.push_back({Value("APPROVED"), Value(state.node_id), Value(state.identity_pubkey_b64),
-				                          Value(tok), Value(""), Value("approved")});
-			} else {
-				throw InvalidInputException("MESH_PAIR_UNKNOWN: no pending request for '%s'", joiner_id);
+				throw InvalidInputException("MESH_PAIR_CONFLICT: peer '%s' already retrieved its pairing token",
+				                            joiner_id);
 			}
+			throw InvalidInputException("MESH_PAIR_UNKNOWN: no pending request for '%s'", joiner_id);
 		} else if (pit->second.status == "APPROVED") {
+			if (pit->second.peer_link_token.empty()) {
+				throw InvalidInputException("MESH_PAIR_CONFLICT: peer '%s' already retrieved its pairing token",
+				                            joiner_id);
+			}
+			const string tok = pit->second.peer_link_token;
+			pit->second.peer_link_token.clear();
 			gs.static_rows.push_back({Value("APPROVED"), Value(state.node_id), Value(state.identity_pubkey_b64),
-			                          Value(pit->second.peer_link_token), Value(""), Value("approved")});
+			                          Value(tok), Value(""), Value("approved")});
 		} else if (pit->second.status == "REJECTED") {
 			gs.static_rows.push_back({Value("REJECTED"), Value(state.node_id), Value(state.identity_pubkey_b64),
 			                          Value(""), Value(""), Value("rejected")});

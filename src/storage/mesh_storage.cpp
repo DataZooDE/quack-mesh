@@ -175,10 +175,12 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 		                            bind.remote_node_id);
 	}
 
+	const int64_t query_timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
 		try {
 			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, sh_spec.dump(), gs->qid);
+			                                       sql, sh_spec.dump(), gs->qid, 0, query_timeout_ms);
 			gs->conn = std::move(pair.first);
 			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
 			gs->prefetched_first_chunk = gs->stream->Fetch();
@@ -442,10 +444,12 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 		                            bind.remote_node_id);
 	}
 
+	const int64_t query_timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
 		try {
 			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, bind.schema_hash_spec, gs->qid);
+			                                       sql, bind.schema_hash_spec, gs->qid, 0, query_timeout_ms);
 			gs->conn = std::move(pair.first);
 			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
 			gs->prefetched_first_chunk = gs->stream->Fetch();
@@ -650,7 +654,8 @@ string MakeSchemaHashJson(const string &schema_name, const string &table_name, c
 	return j.dump();
 }
 
-void ExecuteAtomicMeshWrites(DatabaseInstance &db, MeshInstanceState &state, const vector<PendingMeshWrite> &writes) {
+void ExecuteAtomicMeshWrites(DatabaseInstance &db, MeshInstanceState &state, const vector<PendingMeshWrite> &writes,
+                             int64_t timeout_ms = 60000) {
 	if (writes.empty()) {
 		return;
 	}
@@ -684,11 +689,11 @@ void ExecuteAtomicMeshWrites(DatabaseInstance &db, MeshInstanceState &state, con
 		}
 		const string sh_spec = merged_sh.empty() ? "" : merged_sh.dump();
 		ExecuteMeshEnvelope(db, state, target, quack_mesh::EnvelopeKind::WRITE, combined_sql, sh_spec,
-		                    writes[0].qid, writes[0].batch);
+		                    writes[0].qid, writes[0].batch, timeout_ms);
 		return;
 	}
 	for (const auto &w : writes) {
-		ExecuteMeshEnvelope(db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch);
+		ExecuteMeshEnvelope(db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch, timeout_ms);
 	}
 }
 
@@ -704,9 +709,11 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 		return;
 	}
 	auto &state = GetMeshState(context);
+	const int64_t timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	try {
-		ExecuteAtomicMeshWrites(*context.db, state, writes);
+		ExecuteAtomicMeshWrites(*context.db, state, writes, timeout_ms);
 	} catch (std::exception &ex) {
 		if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
 			InvalidatePeerCatalogCache(*context.db, writes[0].target_node);
@@ -1185,8 +1192,10 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 	if (owned && !owned->pending_writes.empty()) {
 		try {
 			auto &state = GetMeshState(context);
+			const int64_t timeout_ms = static_cast<int64_t>(
+			    std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-			ExecuteAtomicMeshWrites(*context.db, state, owned->pending_writes);
+			ExecuteAtomicMeshWrites(*context.db, state, owned->pending_writes, timeout_ms);
 		} catch (std::exception &ex) {
 			return ErrorData(ex);
 		}
