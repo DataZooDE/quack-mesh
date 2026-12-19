@@ -140,6 +140,11 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::mutex gossip_cv_mu;
 	std::condition_variable gossip_cv;
 
+	// Concurrency limiter for remote fragment execution (mesh_max_inflight)
+	std::mutex inflight_mu;
+	std::condition_variable inflight_cv;
+	uint64_t inflight_count = 0;
+
 	static string ObjectType() {
 		return "quack_mesh_state";
 	}

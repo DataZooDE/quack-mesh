@@ -23,6 +23,24 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 /// Builds canonical CATALOG JSON payload (`catalog_digest`, `schemas -> tables -> {schema_hash, table_type, columns}`).
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
+/// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv}}`).
+string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Reads a uint64_t extension setting (with fallback default).
+uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_t default_val);
+
+/// RAII concurrency guard bounded by `mesh_max_inflight`.
+class MeshInflightGuard {
+public:
+	MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight);
+	~MeshInflightGuard();
+	MeshInflightGuard(const MeshInflightGuard &) = delete;
+	MeshInflightGuard &operator=(const MeshInflightGuard &) = delete;
+
+private:
+	MeshInstanceState *state_ = nullptr;
+};
+
 /// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 

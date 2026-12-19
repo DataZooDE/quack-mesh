@@ -9,6 +9,7 @@
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
 #include "quack_mesh/envelope.hpp"
+#include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
 #include <memory>
@@ -16,6 +17,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -152,8 +154,13 @@ public:
 	                         const string &requested_table = "");
 	void InvalidateCache();
 
+	/// Fetches & caches remote table statistics (row_count, bytes, ndv) via EnvelopeKind::STATS.
+	bool GetTableStats(ClientContext &context, const string &schema, const string &table, quack_mesh::TableStats &out,
+	                   const string &column_name = "");
+
 private:
 	void RefreshCatalogLocked(ClientContext &context);
+	void RefreshStatsLocked(ClientContext &context);
 
 	std::mutex cache_mu;
 	bool has_catalog = false;
@@ -161,7 +168,50 @@ private:
 	std::thread::id refreshing_thread;
 	string cached_catalog_digest;
 	case_insensitive_map_t<unique_ptr<MeshSchemaEntry>> schemas;
+
+	bool has_stats = false;
+	string cached_stats_digest;
+	std::unordered_map<string, quack_mesh::TableStats> table_stats;
+	std::unordered_map<string, std::unordered_map<string, uint64_t>> col_ndv;
 };
+
+struct MeshSemiJoinState {
+	std::mutex mu;
+	quack_mesh::JoinStrategy planned_strategy = quack_mesh::JoinStrategy::RUNTIME_IN_FILTER;
+	uint64_t mesh_in_list_max = quack_mesh::kDefaultMeshInListMax;
+	uint64_t mesh_inline_limit = quack_mesh::kDefaultMeshInlineLimitBytes;
+	LogicalType key_type = LogicalType::VARCHAR;
+	std::unordered_set<string> str_keys;
+	std::unordered_set<int64_t> int_keys;
+	bool is_integral = false;
+	bool finalized = false;
+};
+
+struct MeshScanBindData : public TableFunctionData {
+	optional_ptr<TableCatalogEntry> table_entry;
+	string remote_node_id;
+	string schema_name;
+	string table_name;
+	string schema_hash;
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+	vector<string> pushed_where_clauses;
+};
+
+struct MeshFragmentScanBindData : public TableFunctionData {
+	string remote_node_id;
+	string sql;
+	string schema_hash_spec;
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+	quack_mesh::FragmentExecStrategy strategy = quack_mesh::FragmentExecStrategy::REMOTE_PUSHDOWN;
+	uint64_t est_rows = 0;
+	uint64_t est_bytes = 0;
+	std::shared_ptr<MeshSemiJoinState> semi_join_state;
+	string semi_join_probe_col_sql;
+};
+
+TableFunction MakeMeshFragmentScanFunction();
 
 /// Registers the `"mesh"` StorageExtension and multi-node write OptimizerExtension.
 void RegisterMeshStorage(ExtensionLoader &loader);

@@ -1,6 +1,8 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
+#include "quack_mesh/bloom.hpp"
+#include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 
@@ -10,11 +12,16 @@
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -59,8 +66,9 @@ void CheckExpressionSafe(const ParsedExpression &expr) {
 	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
 		const auto &fn = expr.Cast<FunctionExpression>();
 		const string lname = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
-		if (lname == "duckdb_secrets" || lname == "duckdb_settings" || lname == "which_secret" ||
-		    lname.rfind("pragma_", 0) == 0 || lname.rfind("mesh_", 0) == 0 || lname.rfind("quack_", 0) == 0) {
+		if (lname != "mesh_bloom_contains" &&
+		    (lname == "duckdb_secrets" || lname == "duckdb_settings" || lname == "which_secret" ||
+		     lname.rfind("pragma_", 0) == 0 || lname.rfind("mesh_", 0) == 0 || lname.rfind("quack_", 0) == 0)) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: function '%s' is forbidden via remote mesh_exec",
 			                            fn.FunctionName().GetIdentifierName());
 		}
@@ -544,6 +552,12 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		return std::move(bind_data);
 	}
 
+	if (env.kind == quack_mesh::EnvelopeKind::STATS) {
+		return_types = {LogicalType::VARCHAR};
+		names = {"stats_json"};
+		return std::move(bind_data);
+	}
+
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
 		ValidateRemoteQuerySql(env.sql);
 		if (!env.schema_hash.empty()) {
@@ -775,6 +789,10 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
 			gs->static_rows.push_back({Value(ComputeCatalogJsonAndDigest(*context.db, state))});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::STATS) {
+			gs->static_rows.push_back({Value(ComputeStatsJsonAndDigest(*context.db, state))});
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::QUERY && !bind.env.schema_hash.empty()) {
@@ -1527,7 +1545,251 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 	}
 }
 
+string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	struct ColStatsMeta {
+		string name;
+		uint64_t ndv = 0;
+		uint64_t width_bytes = 8;
+	};
+	struct TableStatsMeta {
+		uint64_t row_count = 0;
+		uint64_t approx_bytes = 0;
+		vector<ColStatsMeta> columns;
+	};
+	std::map<string, std::map<string, TableStatsMeta>> schemas;
+
+	auto estimate_type_width = [](const LogicalType &t) -> uint64_t {
+		switch (t.id()) {
+		case LogicalTypeId::BOOLEAN:
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::UTINYINT:
+			return 1;
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::USMALLINT:
+			return 2;
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::UINTEGER:
+		case LogicalTypeId::FLOAT:
+		case LogicalTypeId::DATE:
+			return 4;
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::UBIGINT:
+		case LogicalTypeId::DOUBLE:
+		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::DECIMAL:
+			return 8;
+		case LogicalTypeId::HUGEINT:
+		case LogicalTypeId::UHUGEINT:
+		case LogicalTypeId::UUID:
+			return 16;
+		default:
+			return 24;
+		}
+	};
+
+	Connection conn(db);
+	conn.BeginTransaction();
+	try {
+		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
+		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
+			const string sname = schema_entry.name.GetIdentifierName();
+			const string lsname = StringUtil::Lower(sname);
+			if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
+			    lsname == "pg_catalog") {
+				return;
+			}
+			schema_entry.Scan(*conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+				if (entry.internal || entry.type != CatalogType::TABLE_ENTRY) {
+					return;
+				}
+				auto &tbl = entry.Cast<TableCatalogEntry>();
+				auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
+				meta.row_count = tbl.GetStorage().GetTotalRows();
+				uint64_t row_width = 0;
+				for (const auto &col : tbl.GetColumns().Physical()) {
+					ColStatsMeta cmeta;
+					cmeta.name = col.Name().GetIdentifierName();
+					cmeta.width_bytes = estimate_type_width(col.Type());
+					row_width += cmeta.width_bytes;
+					auto st = tbl.GetStatistics(*conn.context, col.Oid());
+					if (st) {
+						idx_t dc = st->GetDistinctCount();
+						cmeta.ndv = dc > 0 ? std::min<uint64_t>(dc, meta.row_count) : meta.row_count;
+					} else {
+						cmeta.ndv = meta.row_count;
+					}
+					meta.columns.push_back(std::move(cmeta));
+				}
+				meta.approx_bytes = meta.row_count * std::max<uint64_t>(row_width, 8);
+			});
+		});
+		conn.Commit();
+	} catch (...) {
+		conn.Rollback();
+		throw;
+	}
+
+	Json root = Json::object();
+	Json schemas_json = Json::object();
+	string digest_input;
+	for (const auto &sp : schemas) {
+		Json tables_json = Json::object();
+		for (const auto &tp : sp.second) {
+			digest_input += sp.first + "." + tp.first + "=" + std::to_string(tp.second.row_count) + ":" +
+			                std::to_string(tp.second.approx_bytes) + "\n";
+			Json tbl = Json::object();
+			tbl["row_count"] = tp.second.row_count;
+			tbl["approx_bytes"] = tp.second.approx_bytes;
+			Json cols = Json::object();
+			for (const auto &c : tp.second.columns) {
+				Json cj = Json::object();
+				cj["ndv"] = c.ndv;
+				cols[c.name] = std::move(cj);
+			}
+			tbl["columns"] = std::move(cols);
+			tables_json[tp.first] = std::move(tbl);
+		}
+		schemas_json[sp.first] = std::move(tables_json);
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> st_digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), st_digest);
+	root["stats_digest"] = HexEncodeSha256(st_digest);
+	root["schemas"] = std::move(schemas_json);
+	return root.dump();
+}
+
+uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_t default_val) {
+	Value val;
+	if (context.TryGetCurrentSetting(Identifier(name), val) && !val.IsNull()) {
+		try {
+			return val.GetValue<uint64_t>();
+		} catch (...) {
+			return default_val;
+		}
+	}
+	return default_val;
+}
+
+MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight) : state_(&state) {
+	const uint64_t cap = std::max<uint64_t>(max_inflight, 1);
+	std::unique_lock<std::mutex> lock(state_->inflight_mu);
+	state_->inflight_cv.wait(lock, [&]() { return state_->inflight_count < cap; });
+	state_->inflight_count++;
+}
+
+MeshInflightGuard::~MeshInflightGuard() {
+	if (!state_) {
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state_->inflight_mu);
+		if (state_->inflight_count > 0) {
+			state_->inflight_count--;
+		}
+	}
+	state_->inflight_cv.notify_one();
+}
+
+namespace {
+
+struct CachedBloom {
+	string raw_bytes;
+	quack_mesh::BloomFilter filter;
+};
+
+const quack_mesh::BloomFilter &GetOrDeserializeBloom(const string_t &blob) {
+	thread_local CachedBloom tls_cache;
+	const char *ptr = blob.GetData();
+	const size_t len = blob.GetSize();
+	if (tls_cache.raw_bytes.size() == len && std::memcmp(tls_cache.raw_bytes.data(), ptr, len) == 0) {
+		return tls_cache.filter;
+	}
+	quack_mesh::BloomFilter parsed;
+	string err;
+	if (!quack_mesh::BloomFilter::Deserialize(reinterpret_cast<const uint8_t *>(ptr), len, parsed, err)) {
+		throw InvalidInputException("mesh_bloom_contains: Invalid bloom filter blob: %s", err);
+	}
+	tls_cache.raw_bytes.assign(ptr, len);
+	tls_cache.filter = std::move(parsed);
+	return tls_cache.filter;
+}
+
+void MeshBloomContainsVarchar(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<string_t, string_t, bool>(
+	    args.data[0], args.data[1], result, args.size(), [](string_t blob, string_t key) {
+		    const auto &bf = GetOrDeserializeBloom(blob);
+		    return bf.Contains(reinterpret_cast<const uint8_t *>(key.GetData()), key.GetSize());
+	    });
+}
+
+template <class T>
+void MeshBloomContainsInt(DataChunk &args, ExpressionState &, Vector &result) {
+	BinaryExecutor::Execute<string_t, T, bool>(args.data[0], args.data[1], result, args.size(),
+	                                           [](string_t blob, T key) {
+		                                           const auto &bf = GetOrDeserializeBloom(blob);
+		                                           return bf.ContainsInt64(static_cast<int64_t>(key));
+	                                           });
+}
+
+void MeshBloomContainsAny(DataChunk &args, ExpressionState &, Vector &result) {
+	const idx_t count = args.size();
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto res_data = FlatVector::GetDataMutable<bool>(result);
+	auto &res_validity = FlatVector::ValidityMutable(result);
+	for (idx_t i = 0; i < count; ++i) {
+		Value bval = args.data[0].GetValue(i);
+		Value kval = args.data[1].GetValue(i);
+		if (bval.IsNull() || kval.IsNull()) {
+			res_validity.SetInvalid(i);
+			continue;
+		}
+		const string blob_str = bval.GetValueUnsafe<string>();
+		string_t blob_st(blob_str.data(), static_cast<uint32_t>(blob_str.size()));
+		const auto &bf = GetOrDeserializeBloom(blob_st);
+		if (kval.type().IsIntegral()) {
+			res_data[i] = bf.ContainsInt64(kval.GetValue<int64_t>());
+		} else {
+			const string ks = kval.ToString();
+			res_data[i] = bf.Contains(ks);
+		}
+	}
+}
+
+} // namespace
+
 void RegisterMeshExecFunctions(ExtensionLoader &loader) {
+	auto &db = loader.GetDatabaseInstance();
+	auto &config = DBConfig::GetConfig(db);
+	config.AddExtensionOption("mesh_inline_limit",
+	                          "Maximum bytes for inline VALUES shipping in federated joins (default 4 MiB)",
+	                          LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInlineLimitBytes));
+	config.AddExtensionOption("mesh_in_list_max",
+	                          "Maximum distinct keys for runtime IN-list semi-join before switching to Bloom filter",
+	                          LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInListMax));
+	config.AddExtensionOption("mesh_max_inflight", "Maximum concurrent remote mesh fragment executions",
+	                          LogicalType::UBIGINT, Value::UBIGINT(16));
+
+	{
+		ScalarFunctionSet bloom_set("mesh_bloom_contains");
+		auto add_bloom_fn = [&](ScalarFunction fn) {
+			fn.SetFallible();
+			bloom_set.AddFunction(std::move(fn));
+		};
+		add_bloom_fn(ScalarFunction({LogicalType::BLOB, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+		                            MeshBloomContainsVarchar));
+		add_bloom_fn(ScalarFunction({LogicalType::BLOB, LogicalType::BIGINT}, LogicalType::BOOLEAN,
+		                            MeshBloomContainsInt<int64_t>));
+		add_bloom_fn(ScalarFunction({LogicalType::BLOB, LogicalType::INTEGER}, LogicalType::BOOLEAN,
+		                            MeshBloomContainsInt<int32_t>));
+		add_bloom_fn(ScalarFunction({LogicalType::BLOB, LogicalType::SMALLINT}, LogicalType::BOOLEAN,
+		                            MeshBloomContainsInt<int16_t>));
+		add_bloom_fn(ScalarFunction({LogicalType::BLOB, LogicalType::TINYINT}, LogicalType::BOOLEAN,
+		                            MeshBloomContainsInt<int8_t>));
+		add_bloom_fn(
+		    ScalarFunction({LogicalType::BLOB, LogicalType::ANY}, LogicalType::BOOLEAN, MeshBloomContainsAny));
+		loader.RegisterFunction(bloom_set);
+	}
+
 	{
 		TableFunction fn("mesh_exec", {LogicalType::VARCHAR}, MeshExecScan, MeshExecBind, MeshExecInitGlobal);
 		loader.RegisterFunction(fn);
