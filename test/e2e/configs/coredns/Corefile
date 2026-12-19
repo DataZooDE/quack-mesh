@@ -1,0 +1,13 @@
+mesh.local:53 {
+    file /etc/coredns/zones/mesh.local.zone {
+        reload 1s
+    }
+    errors
+    log
+}
+
+.:53 {
+    forward . 127.0.0.11
+    cache 30
+    errors
+}

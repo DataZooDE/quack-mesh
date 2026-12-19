@@ -84,11 +84,43 @@ FROM mesh_invite(
 
 An already-running node can add another upstream link later with `CALL mesh_join('<token>', timeout_ms := 30000);` or configure a static link with `CALL mesh_link_add(...)` / drop it with `CALL mesh_link_drop(...)`.
 
+## Flat-mesh DNS mode (Tailscale MagicDNS & Kubernetes CoreDNS)
+
+When all peers share a flat L3 DNS domain (Tailscale, NetBird, WireGuard, Kubernetes headless Service), pass `dns_domain` to skip invites and idle gossip (`pull_interval` defaults to `0` when no paired links exist):
+
+```sql
+-- check:multi-node
+CALL mesh_up(
+    node_id       := 'hub',
+    listen        := 'quack:0.0.0.0:9494',
+    advertise     := 'quack:hub:9494',
+    dns_domain    := 'tail12345.ts.net',
+    dns_port      := 9494,
+    dns_srv       := false,          -- set true for K8s SRV discovery on startup
+    cluster_token := '<shared-token>'
+);
+
+-- Exact RFC 1123 match only (quote hyphenated hostnames):
+SELECT count(*) FROM "plant-17".mes.orders;
+
+-- Proactive SRV discovery (falls back to dns_domain for K8s headless Services):
+FROM mesh_discover();
+```
+
+`dns_domain` fails closed with `MESH_DNS_AUTH_REQUIRED` unless one of the 4 trust modes is configured:
+
+| `dns_trust` | Requirement | Verification |
+|---|---|---|
+| `'oauth'` | `auth_mode := 'quack_oauth'` | Every envelope (incl. `PING`/`LSDB_DELTA`/`TRACE`) requires a valid OIDC JWT |
+| `'tofu'` | `cluster_token := '...'` | Constant-time shared token + receiver-side Ed25519 TOFU key pinning |
+| `'dns_txt'` | `_quack-mesh.<node>.<domain> TXT "v=1;pk=..."` | Receiver verifies Ed25519 sig against DNS `TXT` record |
+| `'network'` | Explicit opt-in only | Trusts Tailscale/WireGuard ACLs or K8s NetworkPolicy + TOFU pinning |
+
 ## Standalone local lifecycle check
 
 ```sql
 CALL mesh_up(node_id := 'local_demo', listen := '', advertise := '');
-SELECT node_id, state, auth_mode FROM mesh_status();
+SELECT node_id, state, auth_mode, dns_domain, dns_port, dns_trust FROM mesh_status();
 SELECT check_name, status FROM mesh_doctor() ORDER BY check_name;
 SELECT node_id, epoch, pubkey FROM _quack_mesh.config;
 CALL mesh_down();
@@ -98,9 +130,9 @@ CALL mesh_down();
 
 | Object | Purpose |
 |---|---|
-| `_quack_mesh.config` | Local `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, TLS paths |
-| `_quack_mesh.links` | Configured peer links (`peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`) |
+| `_quack_mesh.config` | Local `node_id`, `listen`, `advertise`, `epoch`, `pubkey`, `prev_pubkey`, `auth_mode`, TLS & flat-DNS fields |
+| `_quack_mesh.links` | Configured peer links (`peer_id`, `uri`, `pubkey`, `secret_name`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`, `source`) |
 | `_quack_mesh.invites` | Active join tokens (`token_id`, `expires_at`, `reusable`, `remaining_uses`, `auto_approve`, `tags`) |
 | `_quack_mesh.pending_peers` | Pending join requests awaiting `mesh_approve` / `mesh_reject` |
 | `quack_mesh_identity` secret | Ed25519 private key in DuckDB `SecretManager` (redacted in `duckdb_secrets()`) |
-| `quack_mesh_peer` / `quack` secrets | Scoped inbound and outbound peer link tokens in DuckDB `SecretManager` |
+| `quack_mesh_peer` / `quack` secrets | Scoped inbound/outbound peer link tokens and `quack_mesh_cluster_token` in DuckDB `SecretManager` |

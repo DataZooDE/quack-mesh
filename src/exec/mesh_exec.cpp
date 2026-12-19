@@ -6,6 +6,7 @@
 #include "quack_mesh/bloom.hpp"
 #include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/mesh_auth_bridge.hpp"
 
@@ -348,17 +349,139 @@ struct MeshExecGlobalState : public GlobalTableFunctionState {
 	bool trace_recorded = false;
 };
 
-bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env) {
+void PinFlatDnsOriginLink(DatabaseInstance &db, MeshInstanceState &state, const string &origin,
+                          const string &pubkey_b64, const string &source, const string &fqdn_hint,
+                          string &effective_pinned_pub_out) {
+	effective_pinned_pub_out.clear();
+	MeshPeerLink to_persist;
+	bool should_persist = false;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto it = state.links.find(origin);
+		if (it != state.links.end() && !it->second.pubkey.empty()) {
+			effective_pinned_pub_out = it->second.pubkey;
+			return;
+		}
+		if (it != state.links.end()) {
+			it->second.pubkey = pubkey_b64;
+			if (!fqdn_hint.empty() && it->second.uri.empty()) {
+				it->second.uri = quack_mesh::BuildDnsPeerUri(fqdn_hint, state.dns_port);
+			}
+			it->second.state = "UP";
+			it->second.last_ok_ms = NowEpochMs();
+			to_persist = it->second;
+			should_persist = true;
+		} else {
+			MeshPeerLink link;
+			link.peer_id = origin;
+			link.uri = fqdn_hint.empty() ? "" : quack_mesh::BuildDnsPeerUri(fqdn_hint, state.dns_port);
+			link.pubkey = pubkey_b64;
+			link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(origin);
+			link.state = "UP";
+			link.source = source;
+			link.outbound_token = state.cluster_token;
+			link.last_ok_ms = NowEpochMs();
+			to_persist = link;
+			state.links[origin] = std::move(link);
+			should_persist = true;
+		}
+		effective_pinned_pub_out = pubkey_b64;
+		RecomputeRoutingTableLocked(state);
+	}
+	if (should_persist) {
+		try {
+			PersistLinkRow(db, state, to_persist);
+		} catch (...) {
+			// Best-effort persistence must not mask verified query execution.
+		}
+	}
+}
+
+void VerifyDnsTxtOrigin(MeshInstanceState &state, const quack_mesh::Envelope &env, const string &dns_domain) {
+	if (!quack_mesh::IsValidDnsLabel(env.origin)) {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: origin '%s' is not a valid DNS label for dns_txt",
+		                            env.origin);
+	}
+	string node_fqdn;
+	string name_err;
+	if (!quack_mesh::BuildDnsFqdnForNode(env.origin, dns_domain, node_fqdn, name_err)) {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: invalid origin FQDN for '%s': %s", env.origin, name_err);
+	}
+	const string txt_fqdn = "_quack-mesh." + node_fqdn;
+	auto resolver = GetOrCreateDnsResolver(state);
+	const auto txt_res = resolver->ResolveTxt(txt_fqdn);
+	if (!txt_res.found || txt_res.records.empty()) {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: missing DNS TXT pubkey record '%s' for origin '%s'",
+		                            txt_fqdn, env.origin);
+	}
+	bool matched = false;
+	bool any_valid = false;
+	for (const auto &rec : txt_res.records) {
+		string txt_pub;
+		string parse_err;
+		if (!quack_mesh::ParseDnsTxtPubkeyRecord(rec, txt_pub, parse_err)) {
+			continue;
+		}
+		any_valid = true;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			if (state.revoked_pubkeys.find(txt_pub) != state.revoked_pubkeys.end()) {
+				throw InvalidInputException("MESH_REVOKED: origin public key is revoked");
+			}
+		}
+		if (quack_mesh::VerifyEnvelopeSignature(env, txt_pub)) {
+			matched = true;
+			break;
+		}
+	}
+	if (!any_valid) {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: malformed DNS TXT pubkey record '%s' for origin '%s'",
+		                            txt_fqdn, env.origin);
+	}
+	if (!matched) {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s' (DNS TXT mismatch)",
+		                            env.origin);
+	}
+}
+
+bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env,
+                             bool &needs_oauth_pin_out, string &oauth_pin_fqdn_out) {
+	needs_oauth_pin_out = false;
+	oauth_pin_fqdn_out.clear();
+
+	string dns_domain;
+	string dns_trust;
+	string self_id;
+	bool is_paired_link = false;
+	bool has_pinned_link_pub = false;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		if (state.revocations.find(env.origin) != state.revocations.end()) {
 			throw InvalidInputException("MESH_REVOKED: origin '%s' has been revoked", env.origin);
 		}
+		dns_domain = state.dns_domain;
+		dns_trust = state.dns_trust;
+		self_id = state.node_id;
+		auto lit = state.links.find(env.origin);
+		if (lit != state.links.end()) {
+			is_paired_link = (lit->second.source == "paired");
+			has_pinned_link_pub = !lit->second.pubkey.empty();
+		}
+	}
+
+	const bool is_direct_1hop =
+	    (env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin && env.route[1] == self_id);
+
+	// In dns_txt mode, always verify non-paired 1-hop origins against live cached DNS TXT records.
+	if (!dns_domain.empty() && dns_trust == "dns_txt" && !is_paired_link && is_direct_1hop) {
+		VerifyDnsTxtOrigin(state, env, dns_domain);
+		return true;
 	}
 
 	string pubkey_b64;
 	string prev_pubkey_b64;
-	if (!LookupNodePubkeys(state, env.origin, pubkey_b64, prev_pubkey_b64) && env.hop > 0) {
+	if (!LookupNodePubkeys(state, env.origin, pubkey_b64, prev_pubkey_b64) && env.hop > 0 &&
+	    (dns_domain.empty() || !is_direct_1hop)) {
 		// Pull LSDB delta from authenticated previous hop to discover new peers.
 		PullLsdbDeltaFromPeer(db, state, env.route[env.hop - 1]);
 		{
@@ -368,6 +491,54 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 			}
 		}
 		LookupNodePubkeys(state, env.origin, pubkey_b64, prev_pubkey_b64);
+	}
+
+	// Flat-DNS first contact for unknown/unpinned 1-hop origins.
+	if (pubkey_b64.empty() && !has_pinned_link_pub && !dns_domain.empty() && is_direct_1hop) {
+		if (!quack_mesh::IsValidDnsLabel(env.origin)) {
+			throw InvalidInputException("MESH_BAD_SIGNATURE: unknown origin '%s' (invalid DNS label)", env.origin);
+		}
+		string origin_fqdn;
+		string name_err;
+		if (!quack_mesh::BuildDnsFqdnForNode(env.origin, dns_domain, origin_fqdn, name_err)) {
+			throw InvalidInputException("MESH_BAD_SIGNATURE: invalid origin FQDN for '%s': %s", env.origin, name_err);
+		}
+		if (env.origin_pubkey.empty()) {
+			throw InvalidInputException("MESH_BAD_SIGNATURE: unknown origin '%s' missing origin_pubkey", env.origin);
+		}
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			if (state.revoked_pubkeys.find(env.origin_pubkey) != state.revoked_pubkeys.end()) {
+				throw InvalidInputException("MESH_REVOKED: origin public key is revoked");
+			}
+		}
+		if (dns_trust == "tofu" || dns_trust == "network") {
+			auto resolver = GetOrCreateDnsResolver(state);
+			const auto host_res = resolver->ResolveHost(origin_fqdn);
+			if (!host_res.found) {
+				throw InvalidInputException("MESH_BAD_SIGNATURE: origin '%s' did not resolve in dns_domain '%s'",
+				                            origin_fqdn, dns_domain);
+			}
+			if (!quack_mesh::VerifyEnvelopeSignature(env, env.origin_pubkey)) {
+				throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s'", env.origin);
+			}
+			string effective_pub;
+			PinFlatDnsOriginLink(db, state, env.origin, env.origin_pubkey, "dns", origin_fqdn, effective_pub);
+			if (effective_pub != env.origin_pubkey && !quack_mesh::VerifyEnvelopeSignature(env, effective_pub)) {
+				throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s' (pinned mismatch)",
+				                            env.origin);
+			}
+			return true;
+		}
+		if (dns_trust == "oauth") {
+			// Verify signature integrity now, but defer TOFU pinning until AFTER JWT authentication succeeds.
+			if (!quack_mesh::VerifyEnvelopeSignature(env, env.origin_pubkey)) {
+				throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s'", env.origin);
+			}
+			needs_oauth_pin_out = true;
+			oauth_pin_fqdn_out = origin_fqdn;
+			return true;
+		}
 	}
 
 	if (pubkey_b64.empty()) {
@@ -422,7 +593,9 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 	if (bind_data->is_relay) {
 		// Relay path: verify non-pairing envelopes and forward with hop + 1.
-		VerifyOriginForMeshExec(*context.db, state, env);
+		bool unused_oauth_pin = false;
+		string unused_oauth_fqdn;
+		VerifyOriginForMeshExec(*context.db, state, env, unused_oauth_pin, unused_oauth_fqdn);
 
 		bind_data->next_hop_id = env.route[env.hop + 1];
 		MeshPeerLink next_link;
@@ -532,15 +705,43 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		return std::move(bind_data);
 	}
 
-	VerifyOriginForMeshExec(*context.db, state, env);
+	bool needs_oauth_pin = false;
+	string oauth_pin_fqdn;
+	VerifyOriginForMeshExec(*context.db, state, env, needs_oauth_pin, oauth_pin_fqdn);
+
+	auto maybe_pin_after_oauth = [&]() {
+		if (needs_oauth_pin && !env.origin_pubkey.empty()) {
+			string effective_pub;
+			PinFlatDnsOriginLink(*context.db, state, env.origin, env.origin_pubkey, "dns", oauth_pin_fqdn,
+			                     effective_pub);
+		}
+	};
+
+	bool require_oauth_for_control = needs_oauth_pin;
+	if (!require_oauth_for_control) {
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto lit = state.links.find(env.origin);
+		const bool is_paired_origin = (lit != state.links.end() && lit->second.source == "paired");
+		require_oauth_for_control =
+		    (state.auth_mode == "quack_oauth" && !state.dns_domain.empty() && state.dns_trust == "oauth" &&
+		     !is_paired_origin);
+	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::PING) {
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
+		}
 		return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT};
 		names = {"responder", "hop", "ts_ms"};
 		return std::move(bind_data);
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
+		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"lsdb_sync_json"};
 		return std::move(bind_data);
@@ -549,6 +750,10 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::TRACE) {
 		if (env.sql.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: TRACE envelope missing qid");
+		}
+		if (require_oauth_for_control) {
+			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
 		}
 		return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
@@ -562,6 +767,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
 		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
 		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"catalog_json"};
@@ -571,6 +777,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::STATS) {
 		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			maybe_pin_after_oauth();
 		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"stats_json"};
@@ -581,6 +788,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		ValidateRemoteQuerySql(env.sql);
 		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			maybe_pin_after_oauth();
 		}
 		if (!env.schema_hash.empty()) {
 			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
@@ -607,6 +815,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		ValidateRemoteWriteSql(env.sql, env.kind, env.qid);
 		if (state.auth_mode == "quack_oauth") {
 			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			maybe_pin_after_oauth();
 		} else {
 			Value aw_val;
 			bool allow_writes = false;
@@ -1079,7 +1288,7 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
 			for (const auto &kv : state.links) {
-				if (kv.second.state != "DOWN") {
+				if (kv.second.state != "DOWN" && kv.second.source == "paired") {
 					peer_ids.push_back(kv.first);
 				}
 			}
@@ -1088,6 +1297,13 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 			PullLsdbDeltaFromPeer(*context.db, state, pid);
 		}
 		route = FindRouteToNode(state, dest_node);
+	}
+	if (route.empty()) {
+		string fqdn;
+		string dns_err;
+		if (ResolveAndRegisterDnsPeer(state, dest_node, fqdn, dns_err)) {
+			route = FindRouteToNode(state, dest_node);
+		}
 	}
 	if (route.empty()) {
 		throw InvalidInputException("MESH_OWNER_UNREACHABLE: no route from '%s' to '%s'", state.node_id, dest_node);
@@ -1122,6 +1338,12 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		env.route = route;
 		env.hop = 1;
 		env.deadline_ms = NowEpochMs() + 10000;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			if (!state.dns_domain.empty()) {
+				env.origin_pubkey = state.identity_pubkey_b64;
+			}
+		}
 
 		string err;
 		auto keys = SnapshotIdentityKeys(state);
@@ -1130,10 +1352,13 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 		}
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
 		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+		const string effective_token =
+		    !first_hop.outbound_token.empty() ? first_hop.outbound_token
+		                                      : (!state.dns_domain.empty() ? "dns-mesh" : "");
 		string q = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(first_hop.uri),
 		                              SqlQuote(inner), state.disable_ssl ? "true" : "false");
-		if (!first_hop.outbound_token.empty()) {
-			q += ", token=" + SqlQuote(first_hop.outbound_token);
+		if (!effective_token.empty()) {
+			q += ", token=" + SqlQuote(effective_token);
 		}
 		q += ")";
 
@@ -1266,15 +1491,20 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
                                     quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
                                     const string &qid, int64_t batch, int64_t timeout_ms) {
 	bool disable_ssl = true;
+	string origin_pubkey_for_dns;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		disable_ssl = state.disable_ssl;
+		if (!state.dns_domain.empty()) {
+			origin_pubkey_for_dns = state.identity_pubkey_b64;
+		}
 	}
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = qid.empty() ? GenerateQid() : qid;
 	env.kind = kind;
 	env.origin = state.node_id;
+	env.origin_pubkey = std::move(origin_pubkey_for_dns);
 	env.route = route;
 	env.hop = 0;
 	env.deadline_ms = NowEpochMs() + timeout_ms;
@@ -1311,10 +1541,14 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	}
 	const string wire = quack_mesh::EncodeEnvelopeWire(env);
 	const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+	// quack_query requires a non-empty token parameter; in dns_domain modes without a shared cluster_token
+	// ('oauth', 'dns_txt', 'network'), send a sentinel token and let envelope-level auth verify the caller.
+	const string effective_token =
+	    !next_token.empty() ? next_token : (!state.dns_domain.empty() ? "dns-mesh" : "");
 	string exec_sql = StringUtil::Format("FROM quack_query(%s, %s, disable_ssl=%s", SqlQuote(next_uri), SqlQuote(inner),
 	                                     disable_ssl ? "true" : "false");
-	if (!next_token.empty()) {
-		exec_sql += ", token=" + SqlQuote(next_token);
+	if (!effective_token.empty()) {
+		exec_sql += ", token=" + SqlQuote(effective_token);
 	}
 	exec_sql += ")";
 	return exec_sql;
@@ -1337,7 +1571,7 @@ vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &sta
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
 			for (const auto &kv : state.links) {
-				if (kv.second.state != "DOWN") {
+				if (kv.second.state != "DOWN" && kv.second.source == "paired") {
 					peer_ids.push_back(kv.first);
 				}
 			}
@@ -1346,6 +1580,13 @@ vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &sta
 			PullLsdbDeltaFromPeer(db, state, pid);
 		}
 		route = FindRouteToNode(state, dest_node);
+	}
+	if (route.empty()) {
+		string fqdn;
+		string dns_err;
+		if (ResolveAndRegisterDnsPeer(state, dest_node, fqdn, dns_err)) {
+			route = FindRouteToNode(state, dest_node);
+		}
 	}
 	if (route.empty()) {
 		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", dest_node, dest_node);

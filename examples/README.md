@@ -21,3 +21,4 @@ make examples
 | [04_failover_key_rotation_revoke](04_failover_key_rotation_revoke/README.md) | fail over a 4-node diamond on relay kill, rotate Ed25519 keys, revoke a peer, and run `mesh_doctor()` | [04](../docs/guides/04-operations-routing-and-failover.md) |
 | [05_tls_and_quack_oauth](05_tls_and_quack_oauth/README.md) | configure 2-hop TLS with CA verification, verify rogue-CA rejection, and see `quack-oauth` setup | [05](../docs/guides/05-security-tls-and-quack-oauth.md) |
 | [06_python_client](06_python_client/README.md) | query a 2-hop mesh from a Python `duckdb` client into records and inspect `mesh_trace()` / `mesh_status()` | [01](../docs/guides/01-getting-started.md) |
+| [07_dns_flat_mesh](07_dns_flat_mesh/README.md) | run zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` | [07](../docs/guides/07-dns-flat-mesh-tailscale-k8s.md) |

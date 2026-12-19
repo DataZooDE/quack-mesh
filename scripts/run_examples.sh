@@ -25,6 +25,7 @@ EXAMPLES=(
     "examples/04_failover_key_rotation_revoke/run.py"
     "examples/05_tls_and_quack_oauth/run.py"
     "examples/06_python_client/client.py"
+    "examples/07_dns_flat_mesh/run.py"
 )
 
 passed=0
