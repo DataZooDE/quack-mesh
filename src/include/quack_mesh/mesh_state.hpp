@@ -15,6 +15,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -22,7 +24,15 @@
 #include <unordered_set>
 #include <vector>
 
+namespace quack_mesh {
+struct Envelope;
+}
+
 namespace duckdb {
+
+class Connection;
+class IMeshAuthorizer;
+struct MeshAuthResult;
 
 struct MeshPeerLink {
 	string peer_id;
@@ -109,6 +119,8 @@ struct MeshInstanceState : public ObjectCacheEntry {
 
 	bool initialized = false;
 	bool serving = false;
+	bool host_managed_listener = false;
+	bool host_managed_export = false;
 	bool disable_ssl = true;
 	string ssl_cert_file;
 	string ssl_key_file;
@@ -189,6 +201,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::mutex inflight_mu;
 	std::condition_variable inflight_cv;
 	uint64_t inflight_count = 0;
+
+	// Host-injectable C++ hooks (never SQL-writable)
+	std::shared_ptr<IMeshAuthorizer> host_authorizer;
+	std::function<void(Connection &, const quack_mesh::Envelope &, const MeshAuthResult &)> host_execution_binder;
+	std::function<void(Connection &)> host_connection_marker;
+	std::atomic<bool> remote_writes_disabled{false};
 
 	static string ObjectType() {
 		return "quack_mesh_state";

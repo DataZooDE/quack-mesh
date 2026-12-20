@@ -72,31 +72,49 @@ install(
 )
 
 # Pure-logic Catch2 unit tests (fast red/green TDD loop).
-find_package(Catch2 3 CONFIG QUIET)
-if(Catch2_FOUND)
-    add_executable(quack_mesh_unit_tests
-        ${PURE_SOURCES}
-        test/unit/test_smoke.cpp
-        test/unit/test_crypto.cpp
-        test/unit/test_envelope.cpp
-        test/unit/test_invite_token.cpp
-        test/unit/test_lsdb.cpp
-        test/unit/test_router.cpp
-        test/unit/test_bloom.cpp
-        test/unit/test_cost_model.cpp
-        test/unit/test_sql_deparser.cpp
-        test/unit/test_fragment_planner.cpp
-        test/unit/test_auth_bridge_core.cpp
-        test/unit/test_dns_naming.cpp
-        test/unit/test_dns_resolver.cpp
-        test/unit/test_mdns_sd.cpp
-        test/unit/test_tunnel_spec.cpp
-        test/unit/test_reconcile_plan.cpp
-    )
-    target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
-    target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
-    target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
-    set_target_properties(quack_mesh_unit_tests PROPERTIES
-        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
-    )
+option(QUACK_MESH_BUILD_TESTS "Build quack_mesh Catch2 tests" ON)
+if(QUACK_MESH_BUILD_TESTS)
+    find_package(Catch2 3 CONFIG QUIET)
+    if(Catch2_FOUND)
+        add_executable(quack_mesh_unit_tests
+            ${PURE_SOURCES}
+            test/unit/test_smoke.cpp
+            test/unit/test_crypto.cpp
+            test/unit/test_envelope.cpp
+            test/unit/test_invite_token.cpp
+            test/unit/test_lsdb.cpp
+            test/unit/test_router.cpp
+            test/unit/test_bloom.cpp
+            test/unit/test_cost_model.cpp
+            test/unit/test_sql_deparser.cpp
+            test/unit/test_fragment_planner.cpp
+            test/unit/test_auth_bridge_core.cpp
+            test/unit/test_dns_naming.cpp
+            test/unit/test_dns_resolver.cpp
+            test/unit/test_mdns_sd.cpp
+            test/unit/test_tunnel_spec.cpp
+            test/unit/test_reconcile_plan.cpp
+        )
+        target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
+        target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
+        target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
+        set_target_properties(quack_mesh_unit_tests PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
+        )
+
+        if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/core_functions/include/core_functions_extension.hpp")
+            add_executable(quack_mesh_host_tests
+                test/host/test_mesh_host.cpp
+            )
+            target_include_directories(quack_mesh_host_tests PRIVATE
+                "${CMAKE_CURRENT_LIST_DIR}/src/include"
+                "${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/core_functions/include"
+            )
+            target_compile_features(quack_mesh_host_tests PRIVATE cxx_std_17)
+            target_link_libraries(quack_mesh_host_tests PRIVATE ${EXTENSION_NAME} core_functions_extension duckdb_static Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
+            set_target_properties(quack_mesh_host_tests PROPERTIES
+                RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
+            )
+        endif()
+    endif()
 endif()

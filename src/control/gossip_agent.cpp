@@ -1,5 +1,6 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/envelope.hpp"
@@ -85,6 +86,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		string sync_json;
 		try {
 			Connection conn(db);
+			InvokeMeshHostConnectionMarker(state, conn);
 			auto res = conn.Query(q);
 			if (!res->HasError()) {
 				if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {

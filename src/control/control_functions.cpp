@@ -3,6 +3,7 @@
 #include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mdns_sd.hpp"
 #include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/quack_transport.hpp"
@@ -32,6 +33,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/literal.hpp"
@@ -85,6 +87,77 @@ unique_ptr<BaseSecret> CreateMeshPeerSecret(ClientContext &, CreateSecretInput &
 // Quack Authentication & Authorization Callbacks
 // ---------------------------------------------------------------------------
 
+bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &tok, int64_t now_ms) {
+	if (sid.empty()) {
+		return false;
+	}
+
+	std::lock_guard<std::mutex> guard(mesh.mu);
+	mesh.auth_sessions.erase(sid);
+	if (mesh.auth_sessions.size() > 10000) {
+		mesh.auth_sessions.clear();
+	}
+
+	// 1) Check active peer link inbound tokens (constant-time comparison).
+	if (!tok.empty()) {
+		for (const auto &kv : mesh.links) {
+			const auto &link = kv.second;
+			if (link.inbound_token.empty() || link.state == "DOWN") {
+				continue;
+			}
+			if (mesh.revocations.find(link.peer_id) != mesh.revocations.end() ||
+			    mesh.revoked_pubkeys.find(link.pubkey) != mesh.revoked_pubkeys.end()) {
+				continue;
+			}
+			if (quack_mesh::ConstantTimeEquals(tok, link.inbound_token)) {
+				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::LINK, link.peer_id};
+				return true;
+			}
+		}
+
+		// 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS
+		// (allow exhausted single-use nonces only while a peer is PENDING or APPROVED awaiting token pickup).
+		const bool has_pending = std::any_of(
+		    mesh.pending_peers.begin(), mesh.pending_peers.end(), [](const auto &kv) {
+			    return kv.second.status == "PENDING" ||
+			           (kv.second.status == "APPROVED" && !kv.second.peer_link_token.empty());
+		    });
+		for (const auto &kv : mesh.invites) {
+			const auto &inv = kv.second;
+			if (inv.secret_nonce.empty() || now_ms >= inv.expires_ms) {
+				continue;
+			}
+			if (inv.remaining_uses == 0 && !has_pending) {
+				continue;
+			}
+			if (quack_mesh::ConstantTimeEquals(tok, inv.secret_nonce)) {
+				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::INVITE, inv.token_id};
+				return true;
+			}
+		}
+	}
+
+	// 3) Flat-mesh discovery admission (dns_domain / tunnel_secret / mdns): shared cluster_token
+	//    (constant-time) or envelope-level trust ('oauth', 'dns_txt', or WireGuard-ACL 'network')
+	//    strictly confined to 1-hop mesh_exec.
+	const bool flat_discovery_active =
+	    !mesh.dns_domain.empty() || !mesh.tunnel_secret.empty() || mesh.mdns_enabled;
+	if (flat_discovery_active) {
+		if (!mesh.cluster_token.empty()) {
+			if (!tok.empty() && quack_mesh::ConstantTimeEquals(tok, mesh.cluster_token)) {
+				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+				return true;
+			}
+		} else if ((!mesh.host_managed_listener || tok.empty() || tok == "dns-mesh") &&
+		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
+			mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &mesh = GetMeshState(state.GetContext());
 	const int64_t now_ms = NowEpochMs();
@@ -92,75 +165,7 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 	TernaryExecutor::Execute<string_t, string_t, string_t, bool>(
 	    args.data[0], args.data[1], args.data[2], result, args.size(),
 	    [&](string_t sid_s, string_t client_tok_s, string_t) -> bool {
-		    const string sid = sid_s.GetString();
-		    const string tok = client_tok_s.GetString();
-		    if (sid.empty()) {
-			    return false;
-		    }
-
-		    std::lock_guard<std::mutex> guard(mesh.mu);
-		    mesh.auth_sessions.erase(sid);
-		    if (mesh.auth_sessions.size() > 10000) {
-			    mesh.auth_sessions.clear();
-		    }
-
-		    // 1) Check active peer link inbound tokens (constant-time comparison).
-		    if (!tok.empty()) {
-			    for (const auto &kv : mesh.links) {
-				    const auto &link = kv.second;
-				    if (link.inbound_token.empty() || link.state == "DOWN") {
-					    continue;
-				    }
-				    if (mesh.revocations.find(link.peer_id) != mesh.revocations.end() ||
-				        mesh.revoked_pubkeys.find(link.pubkey) != mesh.revoked_pubkeys.end()) {
-					    continue;
-				    }
-				    if (quack_mesh::ConstantTimeEquals(tok, link.inbound_token)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::LINK, link.peer_id};
-					    return true;
-				    }
-			    }
-
-			    // 2) Check active non-expired invite secret nonces for PAIR_HELLO / PAIR_STATUS
-			    // (allow exhausted single-use nonces only while a peer is PENDING or APPROVED awaiting token pickup).
-			    const bool has_pending = std::any_of(
-			        mesh.pending_peers.begin(), mesh.pending_peers.end(), [](const auto &kv) {
-				        return kv.second.status == "PENDING" ||
-				               (kv.second.status == "APPROVED" && !kv.second.peer_link_token.empty());
-			        });
-			    for (const auto &kv : mesh.invites) {
-				    const auto &inv = kv.second;
-				    if (inv.secret_nonce.empty() || now_ms >= inv.expires_ms) {
-					    continue;
-				    }
-				    if (inv.remaining_uses == 0 && !has_pending) {
-					    continue;
-				    }
-				    if (quack_mesh::ConstantTimeEquals(tok, inv.secret_nonce)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::INVITE, inv.token_id};
-					    return true;
-				    }
-			    }
-		    }
-
-		    // 3) Flat-mesh discovery admission (dns_domain / tunnel_secret / mdns): shared cluster_token
-		    //    (constant-time) or envelope-level trust ('oauth', 'dns_txt', or WireGuard-ACL 'network')
-		    //    strictly confined to 1-hop mesh_exec.
-		    const bool flat_discovery_active =
-		        !mesh.dns_domain.empty() || !mesh.tunnel_secret.empty() || mesh.mdns_enabled;
-		    if (flat_discovery_active) {
-			    if (!mesh.cluster_token.empty()) {
-				    if (!tok.empty() && quack_mesh::ConstantTimeEquals(tok, mesh.cluster_token)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
-					    return true;
-				    }
-			    } else if (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network") {
-				    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
-				    return true;
-			    }
-		    }
-
-		    return false;
+		    return CheckTokenImpl(mesh, sid_s.GetString(), client_tok_s.GetString(), now_ms);
 	    });
 }
 
@@ -217,63 +222,64 @@ bool ExtractMeshExecWireArg(const string &query_string, string &wire_out) {
 	}
 }
 
+bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const string &query) {
+	MeshAuthSession session;
+	string self_id;
+	bool session_valid = false;
+	{
+		std::lock_guard<std::mutex> guard(mesh.mu);
+		self_id = mesh.node_id;
+		auto it = mesh.auth_sessions.find(sid);
+		if (it != mesh.auth_sessions.end()) {
+			session = it->second;
+			if (session.kind == MeshAuthSession::Kind::LINK) {
+				session_valid = mesh.revocations.find(session.id) == mesh.revocations.end() &&
+				                mesh.links.find(session.id) != mesh.links.end();
+			} else if (session.kind == MeshAuthSession::Kind::CLUSTER) {
+				session_valid = !mesh.dns_domain.empty() || !mesh.tunnel_secret.empty() || mesh.mdns_enabled;
+			} else {
+				session_valid = true;
+			}
+		}
+	}
+	if (!session_valid) {
+		return false;
+	}
+
+	string wire;
+	if (!ExtractMeshExecWireArg(query, wire)) {
+		return false;
+	}
+
+	quack_mesh::Envelope env;
+	string err;
+	if (!quack_mesh::DecodeEnvelopeWire(wire, env, err)) {
+		return false;
+	}
+
+	if (session.kind == MeshAuthSession::Kind::INVITE) {
+		return env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO ||
+		       env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS;
+	}
+
+	// Flat-mesh CLUSTER sessions are strictly limited to direct 1-hop calls from a peer to self.
+	if (session.kind == MeshAuthSession::Kind::CLUSTER) {
+		return env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin && env.route[1] == self_id;
+	}
+
+	// HLD §8.2 Rule 2: caller link identity must match route[hop - 1].
+	if (env.hop < 1 || env.hop >= env.route.size()) {
+		return false;
+	}
+	return env.route[env.hop - 1] == session.id;
+}
+
 void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	auto &mesh = GetMeshState(state.GetContext());
 
 	BinaryExecutor::Execute<string_t, string_t, bool>(
 	    args.data[0], args.data[1], result, args.size(), [&](string_t sid_s, string_t query_s) -> bool {
-		    const string sid = sid_s.GetString();
-		    const string query = query_s.GetString();
-		    MeshAuthSession session;
-		    string self_id;
-		    bool session_valid = false;
-		    {
-			    std::lock_guard<std::mutex> guard(mesh.mu);
-			    self_id = mesh.node_id;
-			    auto it = mesh.auth_sessions.find(sid);
-			    if (it != mesh.auth_sessions.end()) {
-				    session = it->second;
-				    if (session.kind == MeshAuthSession::Kind::LINK) {
-					    session_valid = mesh.revocations.find(session.id) == mesh.revocations.end() &&
-					                    mesh.links.find(session.id) != mesh.links.end();
-				    } else if (session.kind == MeshAuthSession::Kind::CLUSTER) {
-					    session_valid = !mesh.dns_domain.empty() || !mesh.tunnel_secret.empty() || mesh.mdns_enabled;
-				    } else {
-					    session_valid = true;
-				    }
-			    }
-		    }
-		    if (!session_valid) {
-			    return false;
-		    }
-
-		    string wire;
-		    if (!ExtractMeshExecWireArg(query, wire)) {
-			    return false;
-		    }
-
-		    quack_mesh::Envelope env;
-		    string err;
-		    if (!quack_mesh::DecodeEnvelopeWire(wire, env, err)) {
-			    return false;
-		    }
-
-		    if (session.kind == MeshAuthSession::Kind::INVITE) {
-			    return env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO ||
-			           env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS;
-		    }
-
-		    // Flat-mesh CLUSTER sessions are strictly limited to direct 1-hop calls from a peer to self.
-		    if (session.kind == MeshAuthSession::Kind::CLUSTER) {
-			    return env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin &&
-			           env.route[1] == self_id;
-		    }
-
-		    // HLD §8.2 Rule 2: caller link identity must match route[hop - 1].
-		    if (env.hop < 1 || env.hop >= env.route.size()) {
-			    return false;
-		    }
-		    return env.route[env.hop - 1] == session.id;
+		    return CheckAuthorizationImpl(mesh, sid_s.GetString(), query_s.GetString());
 	    });
 }
 
@@ -283,6 +289,19 @@ void CheckAuthorizationScalarFun(DataChunk &args, ExpressionState &state, Vector
 
 void EnsureQuackExtensionLoaded(DatabaseInstance &db) {
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
+	auto probe = conn.Query("SELECT 1 FROM duckdb_functions() WHERE function_name = 'quack_serve' LIMIT 1");
+	if (!probe->HasError()) {
+		auto chunk = probe->Fetch();
+		if (chunk && chunk->size() > 0) {
+			return;
+		}
+	}
+	if (!Settings::Get<EnableExternalAccessSetting>(db)) {
+		throw InvalidInputException(
+		    "quack_mesh: quack_serve is not loaded and enable_external_access=false; "
+		    "link or load quack before enabling mesh");
+	}
 	auto res = conn.Query("LOAD httpfs; LOAD quack;");
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh: failed to load httpfs/quack extensions: %s", res->GetError());
@@ -291,22 +310,29 @@ void EnsureQuackExtensionLoaded(DatabaseInstance &db) {
 
 void StartQuackListener(ClientContext &context, MeshInstanceState &state, const string &ssl_cert_file,
                         const string &ssl_key_file) {
-	if (state.listen.empty() || state.serving) {
+	if (state.host_managed_listener || state.listen.empty() || state.serving) {
 		return;
 	}
 	EnsureQuackExtensionLoaded(*context.db);
 
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
+	const bool config_locked = Settings::Get<LockConfigurationSetting>(*context.db);
 	if (!state.ssl_ca_file.empty()) {
-		conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
-		           "; SET GLOBAL enable_server_cert_verification = true;");
+		if (!config_locked) {
+			conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
+			           "; SET GLOBAL enable_server_cert_verification = true;");
+		}
 		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
 		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
 	}
-	auto set_res = conn.Query("SET GLOBAL quack_authentication_function = 'quack_mesh_check_token'; "
-	                          "SET GLOBAL quack_authorization_function = 'quack_mesh_check_authorization';");
-	if (set_res->HasError()) {
-		throw InvalidInputException("quack_mesh: failed to configure quack auth callbacks: %s", set_res->GetError());
+	if (!config_locked) {
+		auto set_res = conn.Query("SET GLOBAL quack_authentication_function = 'quack_mesh_check_token'; "
+		                          "SET GLOBAL quack_authorization_function = 'quack_mesh_check_authorization';");
+		if (set_res->HasError()) {
+			throw InvalidInputException("quack_mesh: failed to configure quack auth callbacks: %s",
+			                            set_res->GetError());
+		}
 	}
 
 	state.server_internal_token = GenerateRandomBase64UrlToken(24);
@@ -329,10 +355,11 @@ void StartQuackListener(ClientContext &context, MeshInstanceState &state, const 
 }
 
 void StopQuackListener(DatabaseInstance &db, MeshInstanceState &state) {
-	if (!state.serving || state.listen.empty()) {
+	if (state.host_managed_listener || !state.serving || state.listen.empty()) {
 		return;
 	}
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	conn.Query("CALL quack_stop(" + SqlQuote(state.listen) + ")");
 	state.serving = false;
 }
@@ -373,6 +400,7 @@ PairingResponse SendPairingEnvelope(DatabaseInstance &db, const MeshInstanceStat
 	const string query = BuildQuackQueryCall(inv_tok.inviter_uri, inner, disable_ssl, inv_tok.secret_nonce);
 
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 	auto res = conn.Query(query);
 	if (res->HasError()) {
 		throw InvalidInputException("mesh_join: pairing request to %s failed: %s", inv_tok.inviter_uri, res->GetError());
@@ -972,6 +1000,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		}
 	}
 	const bool req_mdns = has_mdns_param ? GetBoolParam(input, "mdns", false) : false;
+	const bool req_host_managed_listener = GetBoolParam(input, "host_managed_listener", false);
+	const bool req_host_managed_export = GetBoolParam(input, "host_managed_export", false);
 
 	const string ssl_cert = GetStringParam(input, "ssl_cert_file");
 	const string ssl_key = GetStringParam(input, "ssl_key_file");
@@ -1053,15 +1083,19 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	if (has_disable_ssl_param || !ssl_cert.empty() || !ssl_key.empty() || !loaded) {
 		state.disable_ssl = req_disable_ssl;
 	}
-	if (!state.disable_ssl && !state.listen.empty() && (state.ssl_cert_file.empty() || state.ssl_key_file.empty())) {
+	if (!state.disable_ssl && !state.listen.empty() && !req_host_managed_listener &&
+	    (state.ssl_cert_file.empty() || state.ssl_key_file.empty())) {
 		throw InvalidInputException(
 		    "MESH_TLS_CONFIG_MISSING: disable_ssl=false requires ssl_cert_file and ssl_key_file");
 	}
 	if (!state.ssl_ca_file.empty()) {
-		EnsureQuackExtensionLoaded(*context.db);
-		Connection ca_conn(*context.db);
-		ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
-		              "; SET GLOBAL enable_server_cert_verification = true;");
+		if (!Settings::Get<LockConfigurationSetting>(*context.db)) {
+			EnsureQuackExtensionLoaded(*context.db);
+			Connection ca_conn(*context.db);
+			InvokeMeshHostConnectionMarker(state, ca_conn);
+			ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
+			              "; SET GLOBAL enable_server_cert_verification = true;");
+		}
 		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
 		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
 	}
@@ -1094,6 +1128,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	state.tunnel_remote_port = eff_tunnel_remote_port;
 	state.tunnel_backend = std::move(eff_tunnel_backend);
 	state.mdns_enabled = eff_mdns_enabled;
+	state.host_managed_listener = req_host_managed_listener;
+	state.host_managed_export = req_host_managed_export;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		RefreshLazyDiscoveryFlagLocked(state);
@@ -1127,7 +1163,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	} else {
 		if (loaded && state.node_id == req_node_id) {
 			if (!req_listen.empty()) {
-				if (state.serving && (req_listen != state.listen || !ssl_cert.empty())) {
+				if (!state.host_managed_listener && state.serving && (req_listen != state.listen || !ssl_cert.empty())) {
 					StopQuackListener(*context.db, state);
 				}
 				state.listen = req_listen;
@@ -1173,9 +1209,11 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	PublishSelfLsa(*context.db, state);
 
 	if (!state.listen.empty()) {
-		StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+		if (!state.host_managed_listener) {
+			StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+		}
 		// Auto-export local Quack listener via erpl_tunnel when tunnel_secret is configured.
-		if (!state.tunnel_secret.empty()) {
+		if (!state.tunnel_secret.empty() && !state.host_managed_export) {
 			string lhost = "127.0.0.1";
 			uint16_t lport = state.tunnel_port;
 			string perr;
@@ -1277,9 +1315,13 @@ unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableF
 	StopBackgroundGossipAgent(state);
 	StopMdnsService(state);
 	CloseAllManagedTunnels(*context.db, state);
-	StopQuackListener(*context.db, state);
+	if (!state.host_managed_listener) {
+		StopQuackListener(*context.db, state);
+	}
 	ClearDnsCache(state);
 	state.has_lazy_discovery.store(false, std::memory_order_release);
+	state.host_managed_listener = false;
+	state.host_managed_export = false;
 	state.initialized = false;
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
@@ -1857,6 +1899,7 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 
 	const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(StringUtil::Format(
 	    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
 	    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
@@ -2585,6 +2628,7 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 	if (include_trace) {
 		const string tbl = QuoteMeshSqlIdentifier(state_catalog) + "._quack_mesh.trace_local";
 		Connection conn(*context.db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		if (trace_qid.empty()) {
 			auto qres = conn.Query(StringUtil::Format("SELECT qid FROM %s ORDER BY t0 DESC LIMIT 1", tbl));
 			if (!qres->HasError()) {
@@ -2671,6 +2715,7 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 	std::vector<quack_mesh::DesiredLinkSpec> desired_links;
 	std::vector<quack_mesh::DesiredDecision> decisions;
 	Connection read_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, read_conn);
 
 	if (!desired_links_src.empty()) {
 		const string rel = QuoteQualifiedRelation(desired_links_src);
@@ -2764,6 +2809,7 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 	auto gs = make_uniq<VectorRowsGlobalState>();
 
 	Connection exec_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, exec_conn);
 	for (const auto &act : plan) {
 		const string op_str = quack_mesh::ReconcileOpToString(act.op);
 		if (act.op == quack_mesh::ReconcileOp::CONFLICT) {
@@ -2887,10 +2933,12 @@ unique_ptr<FunctionData> MeshStatusBind(ClientContext &, TableFunctionBindInput 
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,  LogicalType::BIGINT,
 	                LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::INTEGER,
-	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN};
-	names = {"node_id",    "state",      "pubkey",        "fingerprint", "listen",
-	         "advertise",  "epoch",      "link_count",    "pending_count", "auth_mode",
-	         "dns_domain", "dns_port",   "dns_trust",     "tunnel_secret", "mdns"};
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN,
+	                LogicalType::BOOLEAN};
+	names = {"node_id",               "state",               "pubkey",        "fingerprint", "listen",
+	         "advertise",             "epoch",               "link_count",    "pending_count", "auth_mode",
+	         "dns_domain",            "dns_port",            "dns_trust",     "tunnel_secret", "mdns",
+	         "host_managed_listener", "host_managed_export"};
 	return CallArgsBindData::Capture(input);
 }
 
@@ -2909,7 +2957,8 @@ unique_ptr<GlobalTableFunctionState> MeshStatusInit(ClientContext &context, Tabl
 	                    Value::BIGINT(state.epoch), Value::BIGINT(static_cast<int64_t>(state.links.size())),
 	                    Value::BIGINT(pending_cnt), Value(state.auth_mode), Value(state.dns_domain),
 	                    Value::INTEGER(static_cast<int32_t>(state.dns_port)), Value(state.dns_trust),
-	                    Value(state.tunnel_secret), Value::BOOLEAN(state.mdns_enabled)});
+	                    Value(state.tunnel_secret), Value::BOOLEAN(state.mdns_enabled),
+	                    Value::BOOLEAN(state.host_managed_listener), Value::BOOLEAN(state.host_managed_export)});
 	return std::move(gs);
 }
 
@@ -2942,8 +2991,14 @@ unique_ptr<GlobalTableFunctionState> MeshDoctorInit(ClientContext &context, Tabl
 	gs->rows.push_back({Value("quack_extension"), Value(quack_loaded ? "OK" : "WARN"),
 	                    Value(quack_loaded ? "quack loaded" : "quack not loaded (offline/client-only)")});
 
-	gs->rows.push_back({Value("quack_listener"), Value(state.serving ? "OK" : (state.listen.empty() ? "SKIP" : "WARN")),
-	                    Value(state.serving ? ("serving on " + state.listen) : "listener inactive")});
+	if (state.host_managed_listener) {
+		gs->rows.push_back({Value("quack_listener"), Value("OK"),
+		                    Value(state.listen.empty() ? "host-managed" : ("host-managed (" + state.listen + ")"))});
+	} else {
+		gs->rows.push_back({Value("quack_listener"),
+		                    Value(state.serving ? "OK" : (state.listen.empty() ? "SKIP" : "WARN")),
+		                    Value(state.serving ? ("serving on " + state.listen) : "listener inactive")});
+	}
 
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -3003,11 +3058,17 @@ unique_ptr<GlobalTableFunctionState> MeshDoctorInit(ClientContext &context, Tabl
 		mdns_svc_snap = state.mdns_service;
 	}
 	if (!tunnel_secret_snap.empty()) {
-		const bool ok = export_tid_snap >= 0 || state.listen.empty();
-		gs->rows.push_back({Value("tunnel_export"), Value(ok ? "OK" : "FAIL"),
-		                    Value(StringUtil::Format("secret=%s, backend=%s, export_tunnel_id=%lld",
-		                                             tunnel_secret_snap, tunnel_backend_snap,
-		                                             static_cast<long long>(export_tid_snap)))});
+		if (state.host_managed_export) {
+			gs->rows.push_back({Value("tunnel_export"), Value("OK"),
+			                    Value(StringUtil::Format("host-managed (secret=%s, backend=%s)",
+			                                             tunnel_secret_snap, tunnel_backend_snap))});
+		} else {
+			const bool ok = export_tid_snap >= 0 || state.listen.empty();
+			gs->rows.push_back({Value("tunnel_export"), Value(ok ? "OK" : "FAIL"),
+			                    Value(StringUtil::Format("secret=%s, backend=%s, export_tunnel_id=%lld",
+			                                             tunnel_secret_snap, tunnel_backend_snap,
+			                                             static_cast<long long>(export_tid_snap)))});
+		}
 	}
 	if (!tunnel_secret_snap.empty() || managed_tunnels_cnt > 0) {
 		auto report = CheckManagedTunnelsHealth(*context.db, state);
@@ -3103,6 +3164,8 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("tunnel_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("tunnel_remote_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("mdns"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+		sig.AddKeywordOnly(Identifier("host_managed_listener"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+		sig.AddKeywordOnly(Identifier("host_managed_export"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);
 		loader.RegisterFunction(fn);
 	}
@@ -3266,6 +3329,20 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		TableFunction fn("mesh_rotate_key", {}, ScanVectorRows, MeshRotateKeyBind, MeshRotateKeyInit);
 		loader.RegisterFunction(fn);
 	}
+}
+
+bool AuthenticateMeshPeerToken(DatabaseInstance &db, const string &session_id, const string &client_token) {
+	return CheckTokenImpl(GetMeshState(db), session_id, client_token, NowEpochMs());
+}
+
+bool AuthorizeMeshPeerQuery(DatabaseInstance &db, const string &session_id, const string &query) {
+	return CheckAuthorizationImpl(GetMeshState(db), session_id, query);
+}
+
+void RemoveMeshPeerSession(DatabaseInstance &db, const string &session_id) {
+	auto &mesh = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(mesh.mu);
+	mesh.auth_sessions.erase(session_id);
 }
 
 } // namespace duckdb

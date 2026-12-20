@@ -1,0 +1,42 @@
+# name: test/sql/m5_host_managed.test
+# description: host_managed_listener and host_managed_export flags on mesh_up
+# group: [quack_mesh]
+
+require quack_mesh
+
+# Defaults are false
+statement ok
+CALL mesh_up(node_id := 'hm_default', listen := '', advertise := 'quack:hm_default:9500');
+
+query TTT
+SELECT state = 'UP', host_managed_listener, host_managed_export FROM mesh_status();
+----
+true	false	false
+
+statement ok
+CALL mesh_down();
+
+statement ok
+DROP SCHEMA IF EXISTS _quack_mesh CASCADE;
+
+# Host-managed listener & export skip quack_serve and tunnel_export
+statement ok
+CALL mesh_up(node_id := 'hm_host', listen := 'quack:127.0.0.1:19496', advertise := 'quack:hm_host:19496', host_managed_listener := true, host_managed_export := true);
+
+query TTT
+SELECT state = 'UP', host_managed_listener, host_managed_export FROM mesh_status();
+----
+true	true	true
+
+query T
+SELECT status FROM mesh_doctor() WHERE check_name = 'quack_listener';
+----
+OK
+
+query T
+SELECT detail LIKE '%host-managed%' FROM mesh_doctor() WHERE check_name = 'quack_listener';
+----
+true
+
+statement ok
+CALL mesh_down();

@@ -10,6 +10,7 @@
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/mdns_sd.hpp"
 #include "quack_mesh/mesh_auth_bridge.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
 
@@ -27,6 +28,7 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
@@ -308,6 +310,7 @@ bool PullLsdbDeltaFromPeer(DatabaseInstance &db, MeshInstanceState &state, const
 	string q = BuildQuackQueryCall(peer.uri, inner, peer_disable_ssl, peer.outbound_token);
 
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(q);
 	if (res->HasError()) {
 		return false;
@@ -331,6 +334,8 @@ struct MeshExecBindData : public TableFunctionData {
 	bool is_relay = false;
 	string next_hop_id;
 	string downstream_sql;
+	MeshAuthResult auth_result;
+	bool has_auth_result = false;
 };
 
 struct MeshExecGlobalState : public GlobalTableFunctionState {
@@ -664,6 +669,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		                                                next_link.outbound_token);
 
 		Connection prep_conn(*context.db);
+		InvokeMeshHostConnectionMarker(state, prep_conn);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
 		if (prep->HasError()) {
 			throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, bind_data->next_hop_id,
@@ -831,7 +837,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
 		ValidateRemoteQuerySql(env.sql);
 		if (state.auth_mode == "quack_oauth") {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			bind_data->has_auth_result = true;
 			maybe_pin_after_oauth();
 		}
 		if (!env.schema_hash.empty()) {
@@ -839,6 +846,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		bind_data->downstream_sql = env.sql;
 		Connection prep_conn(*context.db);
+		InvokeMeshExecutionBinder(state, prep_conn, env, bind_data->auth_result);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
 		if (prep->HasError()) {
 			throw InvalidInputException("MESH_QUERY_ERROR: %s", prep->GetError());
@@ -853,6 +861,10 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 	if (env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
 	    env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+		if (IsMeshRemoteWritesDisabled(*context.db)) {
+			throw InvalidInputException("MESH_WRITE_DENIED(%s): remote writes are disabled by host policy",
+			                            state.node_id);
+		}
 		if (env.qid.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: write envelope missing qid");
 		}
@@ -1084,6 +1096,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TRACE) {
 			const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
 			Connection tconn(*context.db);
+			InvokeMeshHostConnectionMarker(state, tconn);
 			auto tres = tconn.Query(StringUtil::Format(
 			    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
 			    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
@@ -1130,6 +1143,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
 				const int32_t batch_i32 = static_cast<int32_t>(bind.env.batch);
 				Connection check_conn(*context.db);
+				InvokeMeshHostConnectionMarker(state, check_conn);
 				auto dup_res = check_conn.Query(StringUtil::Format(
 				    "SELECT rows FROM %s WHERE qid = %s AND batch = %d LIMIT 1", wl_tbl, SqlQuote(bind.env.qid),
 				    batch_i32));
@@ -1203,7 +1217,12 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	// Streaming path (relay OR owner QUERY)
 	gs->stream_conn = make_uniq<Connection>(*context.db);
 	if (bind.is_relay) {
-		gs->stream_conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
+		InvokeMeshHostConnectionMarker(state, *gs->stream_conn);
+		if (!Settings::Get<LockConfigurationSetting>(*context.db)) {
+			gs->stream_conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
+		}
+	} else {
+		InvokeMeshExecutionBinder(state, *gs->stream_conn, bind.env, bind.auth_result);
 	}
 	auto res = gs->stream_conn->Submit(bind.downstream_sql);
 	if (res->HasError()) {
@@ -1375,6 +1394,7 @@ unique_ptr<GlobalTableFunctionState> MeshPingInitGlobal(ClientContext &context, 
 	}
 
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	for (int32_t i = 0; i < count; ++i) {
 		quack_mesh::Envelope env;
 		env.v = quack_mesh::kEnvelopeVersion;
@@ -1502,6 +1522,7 @@ void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t tt
 	const int64_t cutoff_ms = NowEpochMs() - ttl_ms;
 	std::lock_guard<std::mutex> write_guard(state.db_write_mu);
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
 	auto expired = conn.Query(StringUtil::Format(
 	    "SELECT w.qid FROM %s w "
@@ -1718,7 +1739,10 @@ SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const
                            const string &qid, int64_t batch, int64_t timeout_ms) {
 	const string exec_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
 	auto conn = make_uniq<Connection>(db);
-	conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
+	InvokeMeshHostConnectionMarker(state, *conn);
+	if (!Settings::Get<LockConfigurationSetting>(db)) {
+		conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
+	}
 	auto res = conn->Submit(exec_sql);
 	if (res->HasError()) {
 		throw InvalidInputException("%s", res->GetError());
@@ -1743,6 +1767,7 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 		const string exec_sql =
 		    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
 		Connection conn(db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		auto res = conn.Query(exec_sql);
 		if (res->HasError()) {
 			throw InvalidInputException("%s", res->GetError());
@@ -1786,6 +1811,7 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 						const string healed_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash,
 						                                                       effective_qid, batch, timeout_ms);
 						Connection heal_conn(db);
+						InvokeMeshHostConnectionMarker(state, heal_conn);
 						auto heal_res = heal_conn.Query(healed_sql);
 						if (!heal_res->HasError()) {
 							return heal_res;
@@ -1804,6 +1830,7 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 		const string alt_sql =
 		    BuildRouteDispatchSqlForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
 		Connection conn(db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		auto res = conn.Query(alt_sql);
 		if (res->HasError()) {
 			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, res->GetError());
