@@ -33,12 +33,14 @@ services:
     environment:
       NODE_ROLE: hub
       LOAD_QUACK_OAUTH: "1"
+      QUACK_OAUTH_EXT_FILE: ${QUACK_OAUTH_EXT_FILE:-}
       TRUST_TEST_CA: "1"
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
       DB_PATH: /data/hub.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${QUACK_OAUTH_EXT_DIR:-../topologies}:/opt/quack_oauth:ro
       - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
       - hub_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]
@@ -62,11 +64,13 @@ services:
     environment:
       NODE_ROLE: region_south
       LOAD_QUACK_OAUTH: "1"
+      QUACK_OAUTH_EXT_FILE: ${QUACK_OAUTH_EXT_FILE:-}
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
       DB_PATH: /data/relay.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${QUACK_OAUTH_EXT_DIR:-../topologies}:/opt/quack_oauth:ro
       - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
       - relay_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]
@@ -92,12 +96,14 @@ services:
     environment:
       NODE_ROLE: plant_17
       LOAD_QUACK_OAUTH: "1"
+      QUACK_OAUTH_EXT_FILE: ${QUACK_OAUTH_EXT_FILE:-}
       TRUST_TEST_CA: "1"
       QUACK_MESH_EXT_FILE: ${QUACK_MESH_EXT_FILE:-}
       DB_PATH: /data/plant_17.duckdb
     volumes:
       - ../scripts:/app/scripts:ro
       - ${QUACK_MESH_EXT_DIR:-../topologies}:/opt/quack_mesh:ro
+      - ${QUACK_OAUTH_EXT_DIR:-../topologies}:/opt/quack_oauth:ro
       - ${TLS_CERTS_DIR:-../topologies}:/certs:ro
       - plant_17_data:/data
     command: ["python3", "/app/scripts/mesh_node.py"]

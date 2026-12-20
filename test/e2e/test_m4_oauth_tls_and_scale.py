@@ -124,11 +124,23 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
         INSERT INTO main.quack_oauth_policies VALUES
             (1, NULL, ['email'], ['Scan','Update','Delete','Insert'], 'hr.salaries', false),
             (5, NULL, ['email'], ['Scan'], 'mes.orders', true);
+        CREATE TABLE IF NOT EXISTS main.quack_oauth_audit (
+            timestamp_unix_s BIGINT,
+            event_type VARCHAR,
+            subject VARCHAR,
+            issuer VARCHAR,
+            kid VARCHAR,
+            token_hash VARCHAR,
+            action VARCHAR,
+            reason VARCHAR
+        );
+        DELETE FROM main.quack_oauth_audit;
         CREATE OR REPLACE SECRET rs (
             TYPE quack_oauth_server,
             issuer '{issuer}',
             jwks_uri '{jwks_uri}',
-            policy_table 'main.quack_oauth_policies'
+            policy_table 'main.quack_oauth_policies',
+            audit_table 'main.quack_oauth_audit'
         );
         SET quack_oauth_server_secret_name = 'rs';
         """,
@@ -204,6 +216,19 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
     assert not bad_res["ok"] and (
         "MESH_AUTHN_FAILED" in bad_res["error"] or "MESH_AUTHZ_DENIED" in bad_res["error"]
     ), bad_res
+
+    # 5) Official quack_oauth audit_table recorded allow/deny/token_rejected on plant_17, with zero session_principals leak
+    audit_counts = dict(
+        cluster.node_sql(
+            "plant_17",
+            "SELECT event_type, count(*)::BIGINT FROM main.quack_oauth_audit GROUP BY event_type",
+        )["rows"]
+    )
+    assert audit_counts.get("authz_allow", 0) >= 1, f"Expected authz_allow in main.quack_oauth_audit, got: {audit_counts}"
+    assert audit_counts.get("authz_deny", 0) >= 1, f"Expected authz_deny in main.quack_oauth_audit, got: {audit_counts}"
+    assert audit_counts.get("token_rejected", 0) >= 1, f"Expected token_rejected in main.quack_oauth_audit, got: {audit_counts}"
+    leaked = cluster.node_sql("plant_17", "SELECT count(*)::BIGINT FROM quack_oauth_current_principal()")["rows"][0][0]
+    assert leaked == 0, f"Expected 0 leaked entries in session_principals, got {leaked}"
 
 
 def test_03_tls_links_and_untrusted_cert_rejected(oauth_cluster: tuple[Chain3Cluster, Path]) -> None:

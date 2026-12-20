@@ -1,11 +1,6 @@
 #include "quack_mesh/tunnel_spec.hpp"
 #include "quack_mesh/dns_naming.hpp"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cctype>
 #include <unordered_set>
@@ -66,18 +61,6 @@ bool ParseStrictPort(const std::string &s, uint16_t &out_port) {
 	out_port = static_cast<uint16_t>(val);
 	return true;
 }
-
-struct SocketGuard {
-	int fd = -1;
-	explicit SocketGuard(int f) : fd(f) {}
-	SocketGuard(const SocketGuard &) = delete;
-	SocketGuard &operator=(const SocketGuard &) = delete;
-	~SocketGuard() {
-		if (fd >= 0) {
-			close(fd);
-		}
-	}
-};
 
 } // namespace
 
@@ -199,25 +182,6 @@ bool MatchesTunnelPeerFilter(const TunnelPeerCandidate &peer, const std::string 
 		}
 	}
 	return false;
-}
-
-uint16_t PickEphemeralLoopbackPort() {
-	SocketGuard sock(socket(AF_INET, SOCK_STREAM, 0));
-	if (sock.fd < 0) {
-		return 0;
-	}
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	addr.sin_port = 0;
-	if (bind(sock.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
-		return 0;
-	}
-	socklen_t len = sizeof(addr);
-	if (getsockname(sock.fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-		return 0;
-	}
-	return ntohs(addr.sin_port);
 }
 
 bool ParseMdnsTxtRecord(const std::vector<std::string> &txt_strings, std::string &out_node, std::string &out_pubkey,

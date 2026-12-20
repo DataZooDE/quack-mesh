@@ -16,10 +16,13 @@ namespace duckdb {
 
 namespace {
 
-bool IsTunnelStatusHealthy(const string &status) {
+struct TunnelLiveState {
+	bool healthy = false;
+	string status;
+};
+
+bool IsLegacyTunnelStatusHealthy(const string &status) {
 	const string low = StringUtil::Lower(status);
-	// erpl-tunnel emits "Listening..." for live imports and "Exporting..." for live exports;
-	// dead/stopped states include "Closed", "Error", "Tunnel stopped", and "Configuring".
 	return StringUtil::StartsWith(low, "listening") || StringUtil::StartsWith(low, "exporting");
 }
 
@@ -31,21 +34,37 @@ string GetKvFieldLocal(const KeyValueSecret &kv, const char *key) {
 	return StringUtil::Lower(it->second.ToString());
 }
 
-std::unordered_map<int64_t, string> QueryLiveTunnelStatuses(DatabaseInstance &db) {
-	std::unordered_map<int64_t, string> statuses;
+std::unordered_map<int64_t, TunnelLiveState> QueryLiveTunnelStates(DatabaseInstance &db) {
+	std::unordered_map<int64_t, TunnelLiveState> states;
 	Connection conn(db);
-	auto res = conn.Query("SELECT tunnel_id, status FROM tunnels()");
-	if (res->HasError()) {
-		return statuses;
+	auto res = conn.Query("SELECT tunnel_id, healthy, status FROM tunnels()");
+	if (!res->HasError()) {
+		while (auto chunk = res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				const int64_t tid = chunk->GetValue(0, r).GetValue<int64_t>();
+				TunnelLiveState st;
+				st.healthy = !chunk->GetValue(1, r).IsNull() && chunk->GetValue(1, r).GetValue<bool>();
+				st.status = chunk->GetValue(2, r).IsNull() ? "" : chunk->GetValue(2, r).ToString();
+				states[tid] = std::move(st);
+			}
+		}
+		return states;
 	}
-	while (auto chunk = res->Fetch()) {
+	// Fallback for older 12-column quack_tunnel builds without `healthy BOOLEAN`.
+	auto legacy = conn.Query("SELECT tunnel_id, status FROM tunnels()");
+	if (legacy->HasError()) {
+		return states;
+	}
+	while (auto chunk = legacy->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
 			const int64_t tid = chunk->GetValue(0, r).GetValue<int64_t>();
-			const string st = chunk->GetValue(1, r).IsNull() ? "" : chunk->GetValue(1, r).ToString();
-			statuses[tid] = st;
+			TunnelLiveState st;
+			st.status = chunk->GetValue(1, r).IsNull() ? "" : chunk->GetValue(1, r).ToString();
+			st.healthy = IsLegacyTunnelStatusHealthy(st.status);
+			states[tid] = std::move(st);
 		}
 	}
-	return statuses;
+	return states;
 }
 
 } // namespace
@@ -212,9 +231,9 @@ TunnelImportResult EnsureImportTunnel(DatabaseInstance &db, MeshInstanceState &s
 
 	if (existing_tid >= 0) {
 		if (target_matches) {
-			const auto statuses = QueryLiveTunnelStatuses(db);
-			auto sit = statuses.find(existing_tid);
-			if (sit != statuses.end() && IsTunnelStatusHealthy(sit->second)) {
+			const auto states = QueryLiveTunnelStates(db);
+			auto sit = states.find(existing_tid);
+			if (sit != states.end() && sit->second.healthy) {
 				TunnelImportResult reused;
 				reused.tunnel_id = existing_tid;
 				reused.local_uri = existing_uri;
@@ -231,46 +250,73 @@ TunnelImportResult EnsureImportTunnel(DatabaseInstance &db, MeshInstanceState &s
 		CloseManagedTunnel(db, state, existing_tid);
 	}
 
-	string last_err;
-	for (int attempt = 0; attempt < 3; ++attempt) {
-		const uint16_t local_port = quack_mesh::PickEphemeralLoopbackPort();
-		if (local_port == 0) {
-			throw IOException("quack_mesh: failed to allocate ephemeral loopback port for tunnel_import");
-		}
-		const string sql = StringUtil::Format(
-		    "PRAGMA tunnel_import(secret=%s, remote_host=%s, remote_port=%u, local_port=%u)",
-		    SqlQuote(secret_name), SqlQuote(remote_host), static_cast<unsigned>(remote_port),
-		    static_cast<unsigned>(local_port));
-		Connection conn(db);
-		auto res = conn.Query(sql);
-		if (!res->HasError()) {
-			auto chunk = res->Fetch();
-			if (!chunk || chunk->size() == 0) {
-				throw InvalidInputException("quack_mesh: tunnel_import returned no rows for peer '%s'", peer_id);
-			}
-			TunnelImportResult out;
-			out.tunnel_id = chunk->GetValue(0, 0).GetValue<int64_t>();
-			out.local_port = local_port;
-			out.local_uri = StringUtil::Format("quack:127.0.0.1:%u", static_cast<unsigned>(local_port));
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				state.managed_tunnels[out.tunnel_id] = "import:" + peer_id;
-			}
-			return out;
-		}
-		last_err = SanitizeMeshError(res->GetError());
+	const string sql = StringUtil::Format(
+	    "PRAGMA tunnel_import(secret=%s, remote_host=%s, remote_port=%u, local_port=0)",
+	    SqlQuote(secret_name), SqlQuote(remote_host), static_cast<unsigned>(remote_port));
+	Connection conn(db);
+	auto res = conn.Query(sql);
+	if (res->HasError()) {
+		throw InvalidInputException("quack_mesh: tunnel_import failed for peer '%s' (%s:%u via '%s'): %s", peer_id,
+		                            remote_host, static_cast<unsigned>(remote_port), secret_name,
+		                            SanitizeMeshError(res->GetError()));
 	}
-	throw InvalidInputException("quack_mesh: tunnel_import failed for peer '%s' (%s:%u via '%s'): %s", peer_id,
-	                            remote_host, static_cast<unsigned>(remote_port), secret_name, last_err);
+	auto chunk = res->Fetch();
+	if (!chunk || chunk->size() == 0) {
+		throw InvalidInputException("quack_mesh: tunnel_import returned no rows for peer '%s'", peer_id);
+	}
+	const int64_t tid = chunk->GetValue(0, 0).GetValue<int64_t>();
+
+	auto port_res = conn.Query(
+	    StringUtil::Format("SELECT local_port FROM tunnels() WHERE tunnel_id = %lld", static_cast<long long>(tid)));
+	if (port_res->HasError()) {
+		const string err = SanitizeMeshError(port_res->GetError());
+		try {
+			conn.Query(StringUtil::Format("PRAGMA tunnel_close(%lld)", static_cast<long long>(tid)));
+		} catch (...) {
+		}
+		throw InvalidInputException("quack_mesh: failed to read bound local_port for tunnel %lld: %s",
+		                            static_cast<long long>(tid), err);
+	}
+	auto port_chunk = port_res->Fetch();
+	const int32_t bound_port =
+	    (port_chunk && port_chunk->size() > 0 && !port_chunk->GetValue(0, 0).IsNull())
+	        ? port_chunk->GetValue(0, 0).GetValue<int32_t>()
+	        : 0;
+	if (bound_port <= 0 || bound_port > 65535) {
+		try {
+			conn.Query(StringUtil::Format("PRAGMA tunnel_close(%lld)", static_cast<long long>(tid)));
+		} catch (...) {
+		}
+		throw InvalidInputException(
+		    "quack_mesh: tunnel_import %lld returned invalid local_port=%d (upgrade quack_tunnel for local_port=0)",
+		    static_cast<long long>(tid), bound_port);
+	}
+
+	TunnelImportResult out;
+	out.tunnel_id = tid;
+	out.local_port = static_cast<uint16_t>(bound_port);
+	out.local_uri = StringUtil::Format("quack:127.0.0.1:%u", static_cast<unsigned>(out.local_port));
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.managed_tunnels[out.tunnel_id] = "import:" + peer_id;
+	}
+	return out;
 }
 
-vector<TunnelRawPeer> QueryRawTunnelPeers(DatabaseInstance &db, const string &secret_name) {
+vector<TunnelRawPeer> QueryRawTunnelPeers(DatabaseInstance &db, const string &secret_name, const string &tag,
+                                          bool online_only) {
 	EnsureErplTunnelLoaded(db);
 	vector<TunnelRawPeer> peers;
 	Connection conn(db);
+	string args = "secret := " + SqlQuote(secret_name);
+	if (!tag.empty()) {
+		args += ", tag := " + SqlQuote(tag);
+	}
+	if (online_only) {
+		args += ", online_only := true";
+	}
 	auto res = conn.Query(StringUtil::Format(
-	    "SELECT backend, host_name, dns_name, mesh_ip, tags, online FROM tunnel_peers(secret := %s)",
-	    SqlQuote(secret_name)));
+	    "SELECT backend, host_name, dns_name, mesh_ip, tags, online FROM tunnel_peers(%s)", args));
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh: tunnel_peers failed on secret '%s': %s", secret_name,
 		                            SanitizeMeshError(res->GetError()));
@@ -364,15 +410,15 @@ TunnelHealthReport CheckManagedTunnelsHealth(DatabaseInstance &db, MeshInstanceS
 		report.detail = "no managed tunnels";
 		return report;
 	}
-	const auto live = QueryLiveTunnelStatuses(db);
+	const auto live = QueryLiveTunnelStates(db);
 	vector<string> issues;
 	for (const auto &item : snapshot) {
 		auto it = live.find(item.first);
-		if (it != live.end() && IsTunnelStatusHealthy(it->second)) {
+		if (it != live.end() && it->second.healthy) {
 			++report.healthy_count;
 		} else {
 			++report.unhealthy_count;
-			const string st = (it == live.end()) ? "MISSING" : it->second;
+			const string st = (it == live.end()) ? "MISSING" : it->second.status;
 			issues.push_back(StringUtil::Format("id=%lld(%s):%s", static_cast<long long>(item.first), item.second, st));
 		}
 	}

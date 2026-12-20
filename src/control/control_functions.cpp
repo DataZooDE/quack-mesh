@@ -771,12 +771,14 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 			tbackend = state.tunnel_backend;
 		}
 		if (tbackend == "tailscale" || tbackend == "netbird") {
-			const auto raw_peers = QueryRawTunnelPeers(db, tunnel_secret);
+			// NetBird manages access groups server-side and returns empty tags from tunnel_peers().
+			const string eff_tag = (tbackend == "netbird") ? "" : tunnel_tag;
+			const auto raw_peers = QueryRawTunnelPeers(db, tunnel_secret, eff_tag, /*online_only=*/true);
 			for (const auto &rp : raw_peers) {
 				quack_mesh::TunnelPeerCandidate cand{rp.backend, rp.host_name, rp.dns_name, rp.mesh_ip, rp.tags,
 				                                     rp.online};
 				string dial_target;
-				if (!quack_mesh::MatchesTunnelPeerFilter(cand, tunnel_tag, self_id, tunnel_self_ip, dial_target)) {
+				if (!quack_mesh::MatchesTunnelPeerFilter(cand, eff_tag, self_id, tunnel_self_ip, dial_target)) {
 					continue;
 				}
 				const string peer_id = rp.host_name;

@@ -321,43 +321,21 @@ SqlGuardResult CheckRemoteMeshSqlAllowed(const std::string &sql) {
 	return {true, "OK", ""};
 }
 
-bool BuildQuackOAuthVerifySql(const std::string &jwt, std::string &sql_out, std::string &err) {
+bool BuildQuackOAuthAuthorizeSql(const std::string &jwt, const std::string &fragment_sql, std::string &sql_out,
+                                 std::string &err) {
 	sql_out.clear();
 	err.clear();
 	if (jwt.empty() || jwt.find('\0') != std::string::npos) {
 		err = "JWT must be non-empty and cannot contain NUL bytes";
 		return false;
 	}
-	sql_out = "SELECT quack_oauth_check_token(" + EscapeSingleQuoted(jwt) + ")";
-	return true;
-}
-
-bool BuildQuackOAuthAuthzSql(const std::string &session_id, const std::string &fragment_sql, std::string &sql_out,
-                             std::string &err) {
-	sql_out.clear();
-	err.clear();
-	if (session_id.empty() || session_id.find('\0') != std::string::npos) {
-		err = "session_id must be non-empty and cannot contain NUL bytes";
+	if (fragment_sql.find('\0') != std::string::npos) {
+		err = "fragment_sql cannot contain NUL bytes";
 		return false;
 	}
-	if (fragment_sql.empty() || fragment_sql.find('\0') != std::string::npos) {
-		err = "fragment_sql must be non-empty and cannot contain NUL bytes";
-		return false;
-	}
-	sql_out = "SELECT quack_oauth_check_authorization(" + EscapeSingleQuoted(session_id) + ", " +
-	          EscapeSingleQuoted(fragment_sql) + ")";
-	return true;
-}
-
-bool BuildQuackOAuthInspectSql(const std::string &fragment_sql, std::string &sql_out, std::string &err) {
-	sql_out.clear();
-	err.clear();
-	if (fragment_sql.empty() || fragment_sql.find('\0') != std::string::npos) {
-		err = "fragment_sql must be non-empty and cannot contain NUL bytes";
-		return false;
-	}
-	sql_out = "SELECT action, objects, columns, unsafe, error FROM quack_oauth_inspect_sql(" +
-	          EscapeSingleQuoted(fragment_sql) + ")";
+	const std::string sql_arg = fragment_sql.empty() ? "NULL" : EscapeSingleQuoted(fragment_sql);
+	sql_out = "SELECT r.allowed, r.reason, r.subject, r.\"action\" FROM (SELECT quack_oauth_authorize_sql(" +
+	          EscapeSingleQuoted(jwt) + ", " + sql_arg + ") AS r)";
 	return true;
 }
 

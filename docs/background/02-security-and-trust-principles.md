@@ -289,7 +289,7 @@ sequenceDiagram
     H->>R: Signed envelope<br/>(origin='hub', principal='<JWT>', route=[hub,region,plant_17], hop=1)
     Note over R: Relay cannot tamper with<br/>principal or sql (signed by hub).<br/>Increments hop=2 only.
     R->>P: Signed envelope<br/>(origin='hub', principal='<JWT>', route=[hub,region,plant_17], hop=2)
-    P->>P: 1. Verify hub Ed25519 sig & route[1]=='region'<br/>2. quack_oauth_check_token(principal) [JWKS, exp, iss, aud]<br/>3. quack_oauth_inspect_sql(sql) + quack_oauth_policies<br/>4. Only now run query (or pin key in oauth flat-DNS!)
+    P->>P: 1. Verify hub Ed25519 sig & route[1]=='region'<br/>2. quack_oauth_authorize_sql(principal, sql)<br/>   [JWKS, exp, iss, aud, AST AuthZ, audit log]<br/>3. Only now run query (or pin key in oauth flat-DNS!)
 ```
 
 ### How `quack-mesh` propagates and enforces user identity
@@ -297,8 +297,8 @@ sequenceDiagram
 1. **Session-scoped caller token:** The caller sets `SET mesh_principal_token = '<jwt>';` on their DuckDB session. `quack-mesh` explicitly registers `reject_global_scope` (`src/exec/mesh_exec.cpp`) so `SET GLOBAL mesh_principal_token` is **refused** — one user's bearer JWT can never leak into another user's session.
 2. **Signed end-to-end propagation:** An RAII `ScopedMeshPrincipalToken` places the caller's JWT into the envelope's `principal` field. Because `principal` is inside the canonical Ed25519 signed payload, no relay can strip, swap, or forge it in transit.
 3. **Fail-closed verification on the owner (`src/auth/mesh_auth_bridge.cpp`):**
-   - **Data & write envelopes (`QUERY`, `WRITE`, `WRITE_STAGE`, `WRITE_COMMIT`):** Whenever `auth_mode == 'quack_oauth'`, the owner validates the JWT via `quack_oauth_check_token` (`MESH_AUTHN_FAILED` on missing, expired, malformed, or bad-signature token), parses the SQL AST via `quack_oauth_inspect_sql`, and checks `main.quack_oauth_policies` (or the configured policy table) for the caller's subject/claims and target object/action (`MESH_AUTHZ_DENIED`).
-   - **Catalog & metadata envelopes (`CATALOG`, `STATS`):** Whenever `auth_mode == 'quack_oauth'`, JWT authentication is enforced fail-closed before returning schema or row-count metadata.
+   - **Data & write envelopes (`QUERY`, `WRITE`, `WRITE_STAGE`, `WRITE_COMMIT`):** Whenever `auth_mode == 'quack_oauth'`, the owner delegates directly to `quack_oauth_authorize_sql(principal, sql)` — statelessly validating the JWT (`authn:*` → `MESH_AUTHN_FAILED`), inspecting the SQL AST, evaluating `main.quack_oauth_policies` (or the configured policy table / default scope policy; `authz:*` → `MESH_AUTHZ_DENIED`), and emitting the official `authz_allow` / `authz_deny` / `token_rejected` event into DuckDB's logger and the configured `audit_table` without mutating `session_principals`.
+   - **Catalog & metadata envelopes (`CATALOG`, `STATS`):** Whenever `auth_mode == 'quack_oauth'`, `quack_oauth_authorize_sql(principal, NULL)` enforces stateless JWT authentication fail-closed before returning schema or row-count metadata.
    - **Control envelopes (`PING`, `LSDB_DELTA`, `TRACE`):** On flat-discovery nodes using `dns_trust := 'oauth'` (for non-paired peers), `require_oauth_for_control` ensures even control probes must present a valid JWT — closing the unauthenticated-probe gap.
    - **Pinning *after* JWT verification:** In `dns_trust := 'oauth'`, `maybe_pin_after_oauth()` defers TOFU pinning of an unknown 1-hop peer's public key until **after** `VerifyAndAuthorizeOAuthEnvelope` succeeds. An unauthenticated scanner can never pollute `_quack_mesh.links`.
 

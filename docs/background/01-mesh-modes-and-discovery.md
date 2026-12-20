@@ -91,7 +91,7 @@ Linking `quack-tunnel` at compile time would pull a Go runtime, `tsnet`, NetBird
 Instead, `quack_mesh` talks to `quack_tunnel` **strictly through DuckDB SQL** (`src/control/tunnel_bridge.cpp`):
 
 - `EnsureErplTunnelLoaded` inspects `duckdb_functions()` for `tunnel_import`, `tunnel_export`, and `tunnels`, raising an actionable `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD quack_tunnel;`) if absent.
-- `PRAGMA tunnel_export(...)`, `PRAGMA tunnel_import(...)`, `PRAGMA tunnel_close(...)`, `tunnel_self(secret = ...)`, `tunnel_peers(secret = ...)`, and `tunnels()` are invoked dynamically.
+- `PRAGMA tunnel_export(...)`, `PRAGMA tunnel_import(..., local_port=0)`, `PRAGMA tunnel_close(...)`, `tunnel_self(secret := ...)`, `tunnel_peers(secret := ... [, tag := ...] [, online_only := true])`, and `tunnels()` (`local_port`, `healthy`) are invoked dynamically.
 - **Zero shared-library coupling:** `quack_mesh.duckdb_extension` remains pure C++17 linked only against standard OS libraries (`libc`, `libstdc++`, `libm`, `libgcc_s`).
 - **Strict ownership:** `quack_mesh` records the exact `tunnel_id`s it creates in `state.managed_tunnels` and closes *only* those IDs on `mesh_link_drop()`, `mesh_revoke()`, and `mesh_down()`. User-created tunnels are never touched.
 
@@ -100,8 +100,8 @@ Instead, `quack_mesh` talks to `quack_tunnel` **strictly through DuckDB SQL** (`
 | Provider | What `tunnel_peers()` returns today | Discovery pattern | Key operational caveat |
 |---|---|---|---|
 | **Tailscale / Headscale** | Full peer map (`host_name`, `dns_name`, overlay IP, `tags`, `online`) | Tag-filtered zero-gossip discovery (default `tunnel_tag := 'tag:quack-tunnel'`; pass `''` to disable) | Tags are granted by the **auth key / `tagOwners` ACL**, not by self-assertion. `quack_tunnel` permits one Go mesh per process. |
-| **NetBird** | Currently `[]` (NetBird's `client/embed` Go API does not expose a peer-list accessor yet) | `tunnel_export` + `tunnel_self()` work; dial peers via `via_tunnel` or NetBird DNS (`dns_domain`) | Default-deny ACL policies; kernels without `ip_set_hash_net` may need `NB_FORCE_USERSPACE_FIREWALL=true`. |
-| **OpenSSH Bastion** | Not a mesh secret (no directory or tags) | Explicit links: **Pattern 1** (`ssh -R` export on owner via `mesh_up(tunnel_secret := 'bastion')`) or **Pattern 2** (`ssh -L` import on caller via `mesh_link_add(..., via_tunnel := 'bastion')`) | Keep `pull_interval = 0` on SSH links and avoid double-chaining `ssh -L` into `ssh -R` on the same bastion (`quack-tunnel`'s `libssh2` session is not safe under concurrent multi-threaded forwarding). |
+| **NetBird** | Live peer list from embedded client status (`host_name`, `dns_name`, overlay IP, `online`; `tags = []`) | Zero-gossip discovery via `tunnel_peers(secret := ..., online_only := true)` (tag filter disabled automatically) + `tunnel_self()` | Default-deny ACL policies; kernels without `ip_set_hash_net` may need `NB_FORCE_USERSPACE_FIREWALL=true`. |
+| **OpenSSH Bastion** | Not a mesh secret (no directory or tags) | Explicit links: **Pattern 1** (`ssh -R` export on owner via `mesh_up(tunnel_secret := 'bastion')`) or **Pattern 2** (`ssh -L` import on caller via `mesh_link_add(..., via_tunnel := 'bastion')`) | Uses atomic `local_port = 0` allocation and `tunnels().healthy`; thread-safe `libssh2` session supports concurrent multi-query forwarding alongside background gossip. |
 
 ### Per-link `disable_ssl`: why global TLS is the wrong abstraction
 

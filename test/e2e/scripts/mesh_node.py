@@ -226,6 +226,7 @@ def main() -> None:
         os.environ.get("QUACK_TUNNEL_EXT_FILE", "").strip()
         or os.environ.get("ERPL_TUNNEL_EXT_FILE", "").strip()
     )
+    oauth_ext_file = os.environ.get("QUACK_OAUTH_EXT_FILE", "").strip()
 
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
     secret_dir = Path(db_path).parent / "secrets"
@@ -248,7 +249,10 @@ def main() -> None:
     con.sql("LOAD httpfs")
     con.sql("LOAD quack")
     if os.environ.get("LOAD_QUACK_OAUTH", "").strip() == "1":
-        con.sql("LOAD quack_oauth")
+        if oauth_ext_file and os.path.isfile(f"/opt/quack_oauth/{oauth_ext_file}"):
+            con.sql(f"LOAD '/opt/quack_oauth/{oauth_ext_file}'")
+        else:
+            con.sql("LOAD quack_oauth")
     if tunnel_ext_file:
         opt_dir = "/opt/quack_tunnel" if os.path.isfile(f"/opt/quack_tunnel/{tunnel_ext_file}") else "/opt/erpl_tunnel"
         tunnel_ext_path = f"{opt_dir}/{tunnel_ext_file}"

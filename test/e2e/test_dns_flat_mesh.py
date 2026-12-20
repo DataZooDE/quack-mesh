@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import time
@@ -296,12 +297,20 @@ def dns_cluster(tmp_path_factory: pytest.TempPathFactory) -> tuple[Chain3Cluster
         project_name="qm_dns_flat_e2e",
         services=("hub", "plant-17", "plant-03", "plant-05"),
     )
+    extra_env = {
+        "TLS_CERTS_DIR": str(cert_dir),
+        "COREDNS_ZONE_DIR": str(zone_dir),
+    }
+    oauth_ext = os.environ.get("QUACK_OAUTH_EXT_PATH", "").strip()
+    if oauth_ext:
+        p = Path(oauth_ext).expanduser().resolve()
+        if not p.is_file():
+            pytest.fail(f"QUACK_OAUTH_EXT_PATH not found: {p}")
+        extra_env["QUACK_OAUTH_EXT_DIR"] = str(p.parent)
+        extra_env["QUACK_OAUTH_EXT_FILE"] = p.name
     cluster.up(
         mode="mesh",
-        extra_env={
-            "TLS_CERTS_DIR": str(cert_dir),
-            "COREDNS_ZONE_DIR": str(zone_dir),
-        },
+        extra_env=extra_env,
         build=True,
     )
     try:
@@ -582,11 +591,23 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
         INSERT INTO main.quack_oauth_policies VALUES
             (1, NULL, ['email'], ['Scan','Update','Delete','Insert'], 'hr.salaries', false),
             (5, NULL, ['email'], ['Scan'], 'mes.orders', true);
+        CREATE TABLE IF NOT EXISTS main.quack_oauth_audit (
+            timestamp_unix_s BIGINT,
+            event_type VARCHAR,
+            subject VARCHAR,
+            issuer VARCHAR,
+            kid VARCHAR,
+            token_hash VARCHAR,
+            action VARCHAR,
+            reason VARCHAR
+        );
+        DELETE FROM main.quack_oauth_audit;
         CREATE OR REPLACE SECRET rs (
             TYPE quack_oauth_server,
             issuer '{issuer}',
             jwks_uri '{jwks_uri}',
-            policy_table 'main.quack_oauth_policies'
+            policy_table 'main.quack_oauth_policies',
+            audit_table 'main.quack_oauth_audit'
         );
         SET quack_oauth_server_secret_name = 'rs';
         CALL mesh_down();
@@ -608,9 +629,11 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
 
     try:
         oauth_script = f"""
-import duckdb
+import duckdb, os
 con = duckdb.connect(":memory:", config={{"allow_unsigned_extensions": "true"}})
-con.sql("LOAD httpfs; LOAD quack; LOAD quack_oauth; LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
+oauth_file = os.environ.get("QUACK_OAUTH_EXT_FILE", "").strip()
+oauth_load = f"LOAD '/opt/quack_oauth/{{oauth_file}}'" if oauth_file and os.path.isfile(f"/opt/quack_oauth/{{oauth_file}}") else "LOAD quack_oauth"
+con.sql(f"LOAD httpfs; LOAD quack; {{oauth_load}}; LOAD '/opt/quack_mesh/quack_mesh.duckdb_extension'")
 con.sql(\"\"\"
     CALL mesh_up(
         node_id    := 'analyst-oauth',
@@ -650,6 +673,18 @@ print("OAUTH_DNS_OK")
 """
         res = cluster.exec_python("hub", oauth_script)
         assert "OAUTH_DNS_OK" in res.stdout
+
+        audit_counts = dict(
+            cluster.node_sql(
+                "plant-17",
+                "SELECT event_type, count(*)::BIGINT FROM main.quack_oauth_audit GROUP BY event_type",
+            )["rows"]
+        )
+        assert audit_counts.get("authz_allow", 0) >= 1, f"Expected authz_allow in main.quack_oauth_audit, got: {audit_counts}"
+        assert audit_counts.get("authz_deny", 0) >= 1, f"Expected authz_deny in main.quack_oauth_audit, got: {audit_counts}"
+        assert audit_counts.get("token_rejected", 0) >= 1, f"Expected token_rejected in main.quack_oauth_audit, got: {audit_counts}"
+        leaked = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM quack_oauth_current_principal()")["rows"][0][0]
+        assert leaked == 0, f"Expected 0 leaked entries in session_principals, got {leaked}"
     finally:
         # Restore plant-17 to cluster_token mode for test_06 restart persistence
         cluster.node_sql("plant-17", "CALL mesh_down()", check=False)

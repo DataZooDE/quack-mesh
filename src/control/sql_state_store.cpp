@@ -1458,9 +1458,11 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 		cluster_token = state.cluster_token;
 	}
 
+	// NetBird manages access groups server-side and returns empty tags from tunnel_peers().
+	const string eff_tag = (tunnel_backend == "netbird") ? "" : tunnel_tag;
 	vector<TunnelRawPeer> raw_peers;
 	try {
-		raw_peers = QueryRawTunnelPeers(db, tunnel_secret);
+		raw_peers = QueryRawTunnelPeers(db, tunnel_secret, eff_tag, /*online_only=*/true);
 	} catch (const std::exception &ex) {
 		err_out = ex.what();
 		return false;
@@ -1471,7 +1473,7 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 	for (const auto &rp : raw_peers) {
 		quack_mesh::TunnelPeerCandidate cand{rp.backend, rp.host_name, rp.dns_name, rp.mesh_ip, rp.tags, rp.online};
 		string dial_target;
-		if (!quack_mesh::MatchesTunnelPeerFilter(cand, tunnel_tag, self_id, self_ip, dial_target)) {
+		if (!quack_mesh::MatchesTunnelPeerFilter(cand, eff_tag, self_id, self_ip, dial_target)) {
 			continue;
 		}
 		if (StringUtil::Lower(rp.host_name) == want_lower) {
@@ -1481,7 +1483,7 @@ bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state
 	}
 	if (matched_target.empty()) {
 		err_out = "peer '" + node_id + "' not found in tunnel_peers('" + tunnel_secret + "') matching tag '" +
-		          tunnel_tag + "'";
+		          eff_tag + "'";
 		return false;
 	}
 

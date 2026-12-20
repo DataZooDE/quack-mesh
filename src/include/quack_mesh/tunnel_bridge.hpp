@@ -59,9 +59,10 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 TunnelImportResult EnsureImportTunnel(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id,
                                       const string &secret_name, const string &remote_host, uint16_t remote_port);
 
-/// Executes `SELECT backend, host_name, dns_name, mesh_ip, tags, online FROM tunnel_peers(secret := ...)`
+/// Executes `SELECT backend, host_name, dns_name, mesh_ip, tags, online FROM tunnel_peers(secret := ... [, tag := ...] [, online_only := true])`
 /// and returns the raw peer rows.
-vector<TunnelRawPeer> QueryRawTunnelPeers(DatabaseInstance &db, const string &secret_name);
+vector<TunnelRawPeer> QueryRawTunnelPeers(DatabaseInstance &db, const string &secret_name, const string &tag = "",
+                                          bool online_only = false);
 
 /// Closes a single tunnel ID via `PRAGMA tunnel_close(<id>)` (best-effort, ignores already-closed).
 void CloseManagedTunnel(DatabaseInstance &db, MeshInstanceState &state, int64_t tunnel_id);
@@ -69,7 +70,7 @@ void CloseManagedTunnel(DatabaseInstance &db, MeshInstanceState &state, int64_t 
 /// Closes ONLY tunnel IDs recorded in `state.managed_tunnels` (never touches user-created tunnels).
 void CloseAllManagedTunnels(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Cross-checks `state.managed_tunnels` against `SELECT tunnel_id, status FROM tunnels()`.
+/// Cross-checks `state.managed_tunnels` against `SELECT tunnel_id, healthy FROM tunnels()`.
 TunnelHealthReport CheckManagedTunnelsHealth(DatabaseInstance &db, MeshInstanceState &state);
 
 } // namespace duckdb

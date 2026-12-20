@@ -28,7 +28,7 @@ from conftest import Chain3Cluster, E2E_DIR
 
 TUNNEL_HEADSCALE_YML = E2E_DIR / "topologies" / "tunnel-headscale.yml"
 DEFAULT_QUACK_TUNNEL_EXT = Path(
-    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
+    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel-cleanup/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
 )
 CLUSTER_TOKEN = "ts-e2e-cluster-secret-01"
 
@@ -217,7 +217,7 @@ def test_02_tailscale_lazy_federated_join(headscale_cluster: tuple[Chain3Cluster
         while time.monotonic() < deadline:
             found = cluster.node_sql(
                 "hub-lazy",
-                "SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'plant-17' AND online",
+                "SELECT count(*) FROM tunnel_peers(secret := 'ts', tag := 'tag:quack-tunnel', online_only := true) WHERE host_name = 'plant-17'",
             )["rows"][0][0]
             if found >= 1:
                 break
@@ -230,7 +230,7 @@ def test_02_tailscale_lazy_federated_join(headscale_cluster: tuple[Chain3Cluster
         while time.monotonic() < deadline:
             found = cluster.node_sql(
                 "plant-17",
-                "SELECT count(*) FROM tunnel_peers(secret = 'ts') WHERE host_name = 'hub-lazy' AND online",
+                "SELECT count(*) FROM tunnel_peers(secret := 'ts', tag := 'tag:quack-tunnel', online_only := true) WHERE host_name = 'hub-lazy'",
             )["rows"][0][0]
             if found >= 1:
                 break
@@ -260,8 +260,8 @@ def test_03_tailscale_mesh_down_cleanup(headscale_cluster: tuple[Chain3Cluster, 
     """RED: CALL mesh_down() closes managed erpl_tunnel export/import tunnels cleanly."""
     cluster, _state = headscale_cluster
 
-    hub_before = cluster.node_sql("hub", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
-    p17_before = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels()")["rows"][0][0]
+    hub_before = cluster.node_sql("hub", "SELECT count(*)::BIGINT FROM tunnels() WHERE healthy")["rows"][0][0]
+    p17_before = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM tunnels() WHERE healthy")["rows"][0][0]
     assert hub_before >= 1, f"Expected >=1 active managed hub tunnel before mesh_down(), got {hub_before}"
     assert p17_before >= 1, f"Expected >=1 active managed plant-17 tunnel before mesh_down(), got {p17_before}"
 
