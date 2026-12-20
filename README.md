@@ -31,12 +31,10 @@ Who it is for: manufacturing and edge data teams connecting plant MES/LIMS DuckD
 
 ## Install & Load
 
-`quack_mesh` targets unmodified DuckDB `v2.0.1` alongside the `quack` and `httpfs` extensions.
+`quack_mesh` targets unmodified DuckDB `v2.0.1` alongside the `quack` and `httpfs` extensions. Until published on Community Extensions / `get.erpl.io`, build the loadable binary from source (see [Building & Testing](#building--testing)) and start DuckDB with `-unsigned` (`duckdb -unsigned`):
 
 ```sql
 -- check:synopsis
--- Start DuckDB with unsigned extensions enabled when loading a local build:
---   duckdb -unsigned
 LOAD 'quack_mesh';
 LOAD quack;
 LOAD httpfs;
@@ -45,6 +43,17 @@ SELECT quack_mesh_version();
 ```
 
 > **Persistence & Backups:** Control-plane state lives in `_quack_mesh.*` tables inside `state_catalog` (default: active catalog; pass `state_catalog := '<attached_db>'` when running `:memory:`). Private Ed25519 keys and peer link tokens are stored via DuckDB's `SecretManager` inside `secret_directory` (redacted in `duckdb_secrets()`). Back up **both** the database file and `secret_directory` together.
+
+---
+
+## Discovery Modes at a Glance
+
+| Mode | Configuration | Idle Gossip | Network Requirement | Trust Model | Best For |
+|---|---|---|---|---|---|
+| **Paired Invites & Relays** | `mesh_invite` / `mesh_join` | 5 s (`LSDB` pull) | Routed hop-by-hop TCP/TLS (non-adjacent OK) | Signed invites + Ed25519 envelopes (`mesh_approve`) | Firewalled OT/IT hierarchies (`hub` → `region` → `plant_17`), `QS1` relay failover |
+| **Flat DNS** | `dns_domain := '...'` | `0 B/s` | Flat L3 + DNS (`A`/`AAAA`/`SRV`/`TXT`) | `oauth`, `tofu` (`cluster_token`), `dns_txt`, or `network` | Kubernetes CoreDNS, Tailscale MagicDNS, zero-invite peer queries |
+| **Tunnel Providers** | `tunnel_secret` / `via_tunnel` | `0 B/s` | Optional [`quack_tunnel`](https://github.com/DataZooDE/quack-tunnel) extension | Same fail-closed trust + SSH/WireGuard encryption | Serverless Tailscale (`tsnet`), NetBird, OpenSSH bastions (`-L` / `-R`) |
+| **Local LAN (mDNS)** | `mdns := true` | `0 B/s` | Same L2 subnet (`224.0.0.251:5353`) | Same fail-closed trust (+ mDNS `TXT` pubkey) | Dev laptops, shop-floor benches, single-host sharding, zero-infra demos |
 
 ---
 
@@ -70,12 +79,12 @@ FROM   mesh_invite(ttl := INTERVAL 15 MINUTE, reusable := true, auto_approve := 
 ```
 
 ```text
-┌─────────┬─────────┬──────────────────────────┬────────────────────────┬─────────────────────────┬──────────────────────────┐
-│ node_id │ status  │          pubkey          │      fingerprint       │         listen          │        advertise         │
-│ varchar │ varchar │         varchar          │        varchar         │         varchar         │         varchar          │
-├─────────┼─────────┼──────────────────────────┼────────────────────────┼─────────────────────────┼──────────────────────────┤
-│ hub     │ UP      │ N5YsUAJCjl3iiCcyGYKeiBR… │ bb00f682577ee50e5f5db… │ quack:127.0.0.1:19501   │ quack:hub.internal:19501 │
-└─────────┴─────────┴──────────────────────────┴────────────────────────┴─────────────────────────┴──────────────────────────┘
+┌─────────┬─────────┬────────────────┬──────────────┬───────────────────────┬──────────────────────────┐
+│ node_id │ status  │     pubkey     │ fingerprint  │        listen         │        advertise         │
+│ varchar │ varchar │    varchar     │   varchar    │        varchar        │         varchar          │
+├─────────┼─────────┼────────────────┼──────────────┼───────────────────────┼──────────────────────────┤
+│ hub     │ UP      │ N5YsUAJCjl3ii… │ bb00f682577… │ quack:127.0.0.1:19501 │ quack:hub.internal:19501 │
+└─────────┴─────────┴────────────────┴──────────────┴───────────────────────┴──────────────────────────┘
 ```
 
 ```sql
@@ -221,6 +230,18 @@ Because DuckDB allows one writer per database file, multi-tenant or high-through
 
 ---
 
+## Quack Ecosystem
+
+| Extension | What it solves | Use standalone when… | Combined in the Quack Suite |
+|---|---|---|---|
+| [`quack-mesh`](https://github.com/DataZooDE/quack-mesh) | Multi-hop P2P DuckDB meshes, federated semi-joins & `UNION ALL` pushdown | Joining tables across segmented networks or sharded DuckDBs as `node.schema.table` | Orchestrates peer routing & federation; delegates tunnels to `quack-tunnel` and AuthN/AuthZ to `quack-oauth` |
+| [`quack-tunnel`](https://github.com/DataZooDE/quack-tunnel) | Zero-daemon TCP tunnels over SSH, Tailscale (`tsnet`), or NetBird | Reaching private SAP/HTTP/Postgres/DuckDB behind NAT/firewalls, or exporting one DuckDB/DuckLake onto a mesh | Provides `via_tunnel` links & `tunnel_peers()` discovery for `quack-mesh` |
+| [`quack-oauth`](https://github.com/DataZooDE/quack-oauth) | OAuth 2.1 / OIDC JWT validation + SQL-table RBAC/ABAC & audit trail | Securing a DuckDB `quack` server or embedder with Keycloak, Entra ID, Google, or GitHub | Provides end-to-end caller JWT verification & SQL AST AuthZ (`quack_oauth_authorize_sql`) for `quack-mesh` |
+
+Live mesh dashboards and topology snapshots render via [`anofox-visualization`](https://github.com/DataZooDE/anofox-visualization) (`CALL mesh_visualize()`).
+
+---
+
 ## Documentation & Examples
 
 `quack-mesh` documentation splits into two complementary threads: **Setup & Operations Guides** (how to configure and run) and **Background, Principles & Architecture** (why it works that way).
@@ -285,7 +306,7 @@ Requires DuckDB `v2.0.1` submodules (`git submodule update --init --recursive`),
 
 ```bash
 make release      # Build quack_mesh.duckdb_extension + Catch2 unit test binary
-make unit_test    # Run fast pure C++17 Catch2 tests (55,563 assertions)
+make unit_test    # Run fast pure C++17 Catch2 tests (55,561 assertions)
 make test         # Run DuckDB sqllogictests
 make examples     # Run all 9 multi-process loopback examples
 make check_docs   # Validate doc SQL fences, identifiers, links, and plugin manifests
