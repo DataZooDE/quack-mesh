@@ -194,7 +194,8 @@ CALL mesh_up();
 | [05 Security, TLS & quack-oauth](docs/guides/05-security-tls-and-quack-oauth.md) | Ed25519 envelope & LSA signatures, link-caller binding, remote SQL guard, link TLS + CA verification, `quack-oauth` JWT delegation |
 | [06 Errors & Troubleshooting](docs/guides/06-errors-and-troubleshooting.md) | Full `MESH_*` error catalog, root causes, actionable fixes, and Quack `2.0.1` upstream behavior notes |
 | [07 Flat-Mesh DNS Mode (Tailscale & K8s)](docs/guides/07-dns-flat-mesh-tailscale-k8s.md) | Zero-invite `dns_domain` mode, exact-match quoted identifiers, `mesh_discover()`, `oauth`/`tofu`/`dns_txt`/`network` trust modes, hybrid relays |
-| [08 `erpl-tunnel` & Local mDNS Discovery](docs/guides/08-erpl-tunnel-and-mdns.md) | Tailscale/Headscale tag discovery, NetBird, OpenSSH bastions (`via_tunnel`), built-in mDNS/DNS-SD (`mdns := true`), `0 B/s` idle gossip |
+| [08 `quack-tunnel` & Local mDNS Discovery](docs/guides/08-quack-tunnel-and-mdns.md) | Tailscale/Headscale tag discovery, NetBird, OpenSSH bastions (`via_tunnel`), built-in mDNS/DNS-SD (`mdns := true`), `0 B/s` idle gossip |
+| [09 Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) | `CALL mesh_visualize()`, `mesh_topology_nodes/edges()`, custom WASM plugin (`anofox_plot_mesh`), multi-instance same-host view, `CALL mesh_reconcile()` |
 | [SQL Reference](docs/reference.md) | Every SQL function, return column, setting, `_quack_mesh.*` table, `SecretManager` type, and statement rule |
 
 ### Background, Principles & Architecture
@@ -203,7 +204,7 @@ First-principles essays on how `quack-mesh` is designed — see [`docs/backgroun
 
 | Essay | Covers |
 |---|---|
-| [01 Mesh Modes & Discovery Principles](docs/background/01-mesh-modes-and-discovery.md) | The 4 discovery planes (`dns_domain`, `erpl-tunnel`, `mdns`, paired multi-hop relays), exact-match RFC 1123 naming, hybrid route priority, and why gossip shuts off at `0 B/s` |
+| [01 Mesh Modes & Discovery Principles](docs/background/01-mesh-modes-and-discovery.md) | The 4 discovery planes (`dns_domain`, `quack-tunnel`, `mdns`, paired multi-hop relays), exact-match RFC 1123 naming, hybrid route priority, and why gossip shuts off at `0 B/s` |
 | [02 Security & Trust Principles](docs/background/02-security-and-trust-principles.md) | 5 defense-in-depth layers: TLS/WireGuard/SSH, Ed25519 envelopes & link-caller binding, **TOFU** vs. `dns_txt` vs. paired invites vs. `oauth` vs. `network`, `quack-oauth` confused-deputy defense, and blast-radius containment |
 | [03 Routing, Federated Execution & Failure Semantics](docs/background/03-routing-federation-and-failure-semantics.md) | WAN-byte cost model, semi-joins (`IN` / Bloom), EWMA Dijkstra, streaming relays (`QS1` vs `QS2`), single-owner idempotent writes without 2PC, and SQL-first state |
 
@@ -221,6 +222,7 @@ See [`examples/README.md`](examples/README.md) or run the entire suite via `make
 | [`06_python_client`](examples/06_python_client/) | Python `duckdb` client querying a multi-hop mesh |
 | [`07_dns_flat_mesh`](examples/07_dns_flat_mesh/) | Zero-invite, zero-gossip flat-DNS lazy join (`"plant-17".mes.orders`) over offline `*.mesh.localhost` |
 | [`08_mdns_local_discovery`](examples/08_mdns_local_discovery/) | Zero-gossip local mDNS / DNS-SD discovery (`mdns := true`, `_quack-mesh._tcp.local`) and `"plant-17"` join |
+| [`09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) | 6-node mesh snapshot exported to `anofox-visualization` (`dashboards/mesh_console.sql` & optional WASM plugin) |
 
 ---
 

@@ -1,0 +1,25 @@
+# quack-mesh topology plugin for anofox-visualization.
+#   cargo build --release --target wasm32-unknown-unknown
+#   dashboard --plugin target/wasm32-unknown-unknown/release/quack_mesh_plugin.wasm ...
+[package]
+name = "quack-mesh-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anofox-viz-plugin = { git = "https://github.com/DataZooDE/anofox-visualization", package = "anofox-viz-plugin" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[workspace]

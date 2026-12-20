@@ -32,8 +32,8 @@ Complete reference for `quack_mesh` typed error codes (`MESH_*`), diagnostic wor
 | `MESH_AUTHZ_DENIED` | Authorized user denied by `quack_oauth_policies`, or remote SQL violated the remote SQL guard (`_quack_mesh.*`, admin/file/setting functions). | Grant appropriate `quack_oauth_policies` rule on owner, or remove forbidden schema/function references. |
 | `MESH_WRITE_DENIED` | Remote write attempted against an owner in `mesh_key` mode with `mesh_allow_writes = false`. | On the **owner**, run `SET GLOBAL mesh_allow_writes = true;` (or switch to `quack_oauth` policy authz). |
 | `MESH_TLS_CONFIG_MISSING` | `disable_ssl := false` with non-empty `listen` missing `ssl_cert_file` or `ssl_key_file`. | Supply valid PEM paths for `ssl_cert_file` and `ssl_key_file` (or `disable_ssl := true` for local dev). |
-| `MESH_DNS_AUTH_REQUIRED` | `dns_domain`, `tunnel_secret`, or `mdns := true` set without `auth_mode := 'quack_oauth'`, `cluster_token`, `dns_trust := 'dns_txt'`, or explicit `dns_trust := 'network'`. | Configure one of the 4 trust modes (see [07 Flat-Mesh DNS Mode](07-dns-flat-mesh-tailscale-k8s.md) / [08 `erpl-tunnel` & mDNS](08-erpl-tunnel-and-mdns.md)). |
-| `MESH_TUNNEL_EXTENSION_MISSING` | `tunnel_secret` or `via_tunnel` used without the optional `erpl_tunnel` extension loaded. | Run `LOAD erpl_tunnel;` before calling `mesh_up`, `mesh_link_add`, or `mesh_join`. |
+| `MESH_DNS_AUTH_REQUIRED` | `dns_domain`, `tunnel_secret`, or `mdns := true` set without `auth_mode := 'quack_oauth'`, `cluster_token`, `dns_trust := 'dns_txt'`, or explicit `dns_trust := 'network'`. | Configure one of the 4 trust modes (see [07 Flat-Mesh DNS Mode](07-dns-flat-mesh-tailscale-k8s.md) / [08 `quack-tunnel` & mDNS](08-quack-tunnel-and-mdns.md)). |
+| `MESH_TUNNEL_EXTENSION_MISSING` | `tunnel_secret` or `via_tunnel` used without the optional `quack_tunnel` *(formerly `erpl_tunnel`)* extension loaded. | Run `LOAD quack_tunnel;` before calling `mesh_up`, `mesh_link_add`, or `mesh_join`. |
 | `MESH_PAIR_INVALID` / `MESH_PAIR_EXPIRED` / `MESH_PAIR_EXHAUSTED` | Invite `token_id`/`secret_nonce` invalid, expired, or already used. | Mint a new invite on the inviter via `mesh_invite(...)`. |
 | `MESH_PAIR_CONFLICT` / `MESH_PAIR_REJECTED` / `MESH_PAIR_UNKNOWN` | Joiner `node_id` conflicts with self/existing pubkey, token already retrieved, peer was rejected, or pending entry missing. | Use a unique `node_id` per process and mint a fresh invite if rejected/consumed. |
 | `MESH_UNKNOWN_NODE` | `mesh_revoke(node_id)` called for an unknown node without `force := true`. | Check spelling via `FROM mesh_nodes()`, or pass `force := true`. |
@@ -47,6 +47,7 @@ Complete reference for `quack_mesh` typed error codes (`MESH_*`), diagnostic wor
 | `MESH_UNSUPPORTED_RETURNING` / `MESH_UNSUPPORTED_MERGE` | Remote write used `RETURNING` or `MERGE INTO`. | Remove `RETURNING` or rewrite `MERGE INTO` as single-owner `INSERT`/`UPDATE`/`DELETE`. |
 | `MESH_QUERY_ERROR` / `MESH_WRITE_ERROR` | Owner SQL execution error (syntax, constraint, PK violation). | Fix the SQL/constraint error reported by the owner; link health is not penalized. |
 | `MESH_MALFORMED` / `MESH_PAYLOAD_TOO_LARGE` / `MESH_UNSUPPORTED_KIND` | Invalid envelope JSON, payload exceeds 16 MiB cap, or unknown `EnvelopeKind`. | Keep `mesh_inline_limit` at `<= 4 MiB` so inline predicates/batches stay well under the 16 MiB wire cap. |
+| `MESH_VIZ_EXTENSION_MISSING` | `CALL mesh_visualize*()` called without `anofox_visualization` (serving build) loaded. | Run `LOAD anofox_visualization;` (full toolkit release with serving enabled) before calling `mesh_visualize()`. |
 
 ---
 

@@ -16,13 +16,15 @@ description: >
 |---|---|
 | `mesh_status()` | Local `node_id`, `state`, `pubkey`, `fingerprint`, `listen`, `advertise`, `epoch`, `link_count`, `pending_count`, `auth_mode`, `dns_domain`, `dns_port`, `dns_trust`, `tunnel_secret`, `mdns` |
 | `mesh_doctor()` | Health checks (`node_initialized`, `identity_secret`, `quack_extension`, `quack_listener`, links, TLS, `auth_mode`, plus `dns_resolver`, `tunnel_export`, `tunnel_links`, `mdns_sd` when active) |
-| `mesh_discover()` | Unified zero-gossip discovery across DNS `SRV` (`srv`), `erpl_tunnel` Tailscale tags (`tunnel`), and local mDNS (`mdns`) (`node_id`, `fqdn`, `port`, `source`, `status`) |
+| `mesh_discover()` | Unified zero-gossip discovery across DNS `SRV` (`srv`), `quack_tunnel` Tailscale tags (`tunnel`), and local mDNS (`mdns`) (`node_id`, `fqdn`, `port`, `source`, `status`) |
 | `mesh_nodes()` | Known LSDB nodes (`node`, `epoch`, `last_seq`, `age_ms`, `reachable`) |
 | `mesh_links()` | Direct peer links (`peer_id`, `uri`, `state`, `rtt_ms`, `mbps`, `failures`, `last_ok`) |
 | `mesh_routes()` | Shortest Dijkstra `path`, `cost`, `hops`, and disjoint backup `alt_path` per `dest` |
 | `mesh_ping(dest, count := 1)` | Real multi-hop `PING` probe (`responder`, `hop`, `rtt_ms`, `ts_ms`, `1 <= count <= 100`) |
 | `mesh_last_query_info()` | Last remote query summary (`qid`, `dest`, `route`, `attempts`, `rows`, `bytes`, `elapsed_ms`, `error`) |
 | `mesh_trace([qid])` | Per-hop distributed trace (`qid`, `attempt`, `hop`, `node`, `role`, `peer_in`, `peer_out`, `t0`, `t_first`, `t_end`, `rows`, `bytes`, `error`) |
+| `mesh_topology_nodes()` / `mesh_topology_edges(include_trace := false)` | Graph-contract views for `anofox-visualization` (with `host:port` disambiguation & optional `'flow'` trace edges) |
+| `mesh_visualize(...)` / `mesh_reconcile(...)` | One-command `anofox-visualization` launcher (`port := 0` auto-port for multi-instance hosts) and dry-run-first declarative reconciliation |
 
 Quick local diagnostics check:
 

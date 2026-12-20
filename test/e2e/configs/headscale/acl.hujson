@@ -1,6 +1,6 @@
 {
   "tagOwners": {
-    "tag:erpl-tunnel": ["duckdb@"]
+    "tag:quack-tunnel": ["duckdb@"]
   },
   "acls": [
     {

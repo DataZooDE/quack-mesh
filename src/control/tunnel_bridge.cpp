@@ -56,7 +56,7 @@ void EnsureErplTunnelLoaded(DatabaseInstance &db) {
 	                      "WHERE function_name IN ('tunnel_import', 'tunnel_export', 'tunnels')");
 	if (res->HasError()) {
 		throw InvalidInputException("MESH_TUNNEL_EXTENSION_MISSING: failed to inspect loaded functions (%s); "
-		                            "run LOAD erpl_tunnel; first",
+		                            "run LOAD quack_tunnel; (formerly erpl_tunnel) first",
 		                            res->GetError());
 	}
 	std::unordered_set<string> found;
@@ -67,8 +67,8 @@ void EnsureErplTunnelLoaded(DatabaseInstance &db) {
 	}
 	if (found.count("tunnel_import") == 0 || found.count("tunnel_export") == 0 || found.count("tunnels") == 0) {
 		throw InvalidInputException(
-		    "MESH_TUNNEL_EXTENSION_MISSING: erpl_tunnel extension is not loaded; run LOAD erpl_tunnel; before "
-		    "using tunnel_secret or via_tunnel");
+		    "MESH_TUNNEL_EXTENSION_MISSING: quack_tunnel (formerly erpl_tunnel) extension is not loaded; run LOAD "
+		    "quack_tunnel; before using tunnel_secret or via_tunnel");
 	}
 }
 

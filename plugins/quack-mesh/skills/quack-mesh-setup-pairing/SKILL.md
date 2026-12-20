@@ -116,18 +116,18 @@ FROM mesh_discover();
 | `'dns_txt'` | `_quack-mesh.<node>.<domain> TXT "v=1;pk=..."` | Receiver verifies Ed25519 sig against DNS `TXT` record |
 | `'network'` | Explicit opt-in only | Trusts Tailscale/WireGuard ACLs or K8s NetworkPolicy + TOFU pinning |
 
-## `erpl-tunnel` (Tailscale/Headscale, NetBird, SSH) & local mDNS (`mdns := true`)
+## `quack-tunnel` (Tailscale/Headscale, NetBird, SSH) & local mDNS (`mdns := true`)
 
 Both modes run with `pull_interval = 0` (`0 B/s` idle gossip) and enforce the same fail-closed `MESH_DNS_AUTH_REQUIRED` check:
 
 ```sql
 -- check:multi-node
--- Tailscale / Headscale (zero OS tailscaled, tag-based discovery; requires LOAD erpl_tunnel;):
+-- Tailscale / Headscale (zero OS tailscaled, tag-based discovery; requires LOAD quack_tunnel;):
 CALL mesh_up(
     node_id       := 'hub',
     listen        := 'quack:127.0.0.1:9494',
     tunnel_secret := 'ts',
-    tunnel_tag    := 'tag:erpl-tunnel',  -- default; pass '' to disable tag filter
+    tunnel_tag    := 'tag:quack-tunnel',  -- default; pass '' to disable tag filter
     tunnel_port   := 9494,
     cluster_token := '<shared-token>'
 );
@@ -146,8 +146,8 @@ CALL mesh_up(
 FROM mesh_discover();
 ```
 
-- Missing `erpl_tunnel` raises `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD erpl_tunnel;`).
-- Headscale tags come from the preauth key (`--tags tag:erpl-tunnel`); untagged nodes are ignored.
+- Missing `quack_tunnel` raises `MESH_TUNNEL_EXTENSION_MISSING` (`LOAD quack_tunnel;`).
+- Headscale tags come from the preauth key (`--tags tag:quack-tunnel`); untagged nodes are ignored.
 - On SSH-linked hubs, pass `pull_interval := INTERVAL 0 SECOND` and avoid chaining `ssh -L` into `ssh -R`.
 
 ## Standalone local lifecycle check

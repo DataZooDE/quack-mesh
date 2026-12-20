@@ -1,8 +1,8 @@
-# 08 `erpl-tunnel` Integration & Local mDNS Discovery
+# 08 `quack-tunnel` Integration & Local mDNS Discovery
 
 `quack_mesh` keeps its core pure C++17 with **zero** Go, `libssh2`, or Avahi dependencies, while letting you use two zero-gossip discovery/transport layers:
 
-1. **[`erpl-tunnel`](https://github.com/DataZooDE/erpl-tunnel)** (optional DuckDB extension, called purely via SQL): **Tailscale / Headscale** (`tsnet` + tags), **NetBird**, and **OpenSSH bastions** (`ssh -R` / `ssh -L`).
+1. **[`quack-tunnel`](https://github.com/DataZooDE/quack-tunnel)** *(formerly `erpl_tunnel`)* (optional DuckDB extension, called purely via SQL): **Tailscale / Headscale** (`tsnet` + tags), **NetBird**, and **OpenSSH bastions** (`ssh -R` / `ssh -L`).
 2. **Standard mDNS / DNS-SD** (built in, pure POSIX sockets): `_quack-mesh._tcp.local` on UDP `224.0.0.251:5353` (RFC 6762 / 6763), interoperable with `avahi-browse` and `dns-sd`.
 
 Both modes run with **0 bytes/sec idle control traffic** (`pull_interval` defaults to `0` when no paired multi-hop links exist) and enforce the same **fail-closed** security model (`MESH_DNS_AUTH_REQUIRED`).
@@ -15,41 +15,41 @@ Both modes run with **0 bytes/sec idle control traffic** (`pull_interval` defaul
 
 | Environment | Setting | Discovery | Idle Gossip |
 |---|---|---|---|
-| **Tailscale / Headscale** (no OS `tailscaled`) | `tunnel_secret := 'ts'` | `tunnel_peers(secret)` filtered by `tunnel_tag` (default `'tag:erpl-tunnel'`) | `0 B/s` |
+| **Tailscale / Headscale** (no OS `tailscaled`) | `tunnel_secret := 'ts'` | `tunnel_peers(secret)` filtered by `tunnel_tag` (default `'tag:quack-tunnel'`) | `0 B/s` |
 | **Kubernetes / OS MagicDNS** | `dns_domain := '...'` | CoreDNS / MagicDNS `A`/`AAAA`/`SRV`/`TXT` ([Guide 07](07-dns-flat-mesh-tailscale-k8s.md)) | `0 B/s` |
 | **Local LAN / Dev / Same-Subnet Containers** | `mdns := true` | Multicast `_quack-mesh._tcp.local` (`PTR` + `SRV` + `TXT` + `A`) | `0 B/s` |
-| **NetBird** (`erpl_tunnel`) | `tunnel_secret := 'nb'` / `via_tunnel` | `tunnel_export` + `tunnel_self`; manual `via_tunnel` or NetBird DNS | `0 B/s` |
-| **SSH Bastion** (`erpl_tunnel`) | `tunnel_secret` (`ssh -R`) / `via_tunnel` (`ssh -L`) | Explicit links (SSH has no peer directory or tags) | `0 B/s` |
+| **NetBird** (`quack_tunnel`) | `tunnel_secret := 'nb'` / `via_tunnel` | `tunnel_export` + `tunnel_self`; manual `via_tunnel` or NetBird DNS | `0 B/s` |
+| **SSH Bastion** (`quack_tunnel`) | `tunnel_secret` (`ssh -R`) / `via_tunnel` (`ssh -L`) | Explicit links (SSH has no peer directory or tags) | `0 B/s` |
 | **Multi-Hop Segmented Relay Hierarchy** (`hub` → `region` → `plant_17`) | `mesh_invite` / `mesh_join` | LSDB pull gossip + hop-constrained Dijkstra failover (`QS1`) | 5 s default |
 
 ---
 
-## 2. Tailscale / Headscale via `erpl_tunnel` (Zero `tailscaled`, Zero Gossip)
+## 2. Tailscale / Headscale via `quack_tunnel` (Zero `tailscaled`, Zero Gossip)
 
-Load `erpl_tunnel` before using `tunnel_secret` or `via_tunnel` (otherwise `quack_mesh` throws `MESH_TUNNEL_EXTENSION_MISSING` with an actionable hint).
+Load `quack_tunnel` before using `tunnel_secret` or `via_tunnel` (otherwise `quack_mesh` throws `MESH_TUNNEL_EXTENSION_MISSING` with an actionable hint).
 
-`erpl_tunnel` always advertises `tag:erpl-tunnel`, so your Tailscale/Headscale ACL policy needs:
+`quack_tunnel` always advertises `tag:quack-tunnel`, so your Tailscale/Headscale ACL policy needs:
 
 ```json
 {
   "tagOwners": {
-    "tag:erpl-tunnel": ["duckdb@"]
+    "tag:quack-tunnel": ["duckdb@"]
   },
   "acls": [
     {
       "action": "accept",
-      "src": ["tag:erpl-tunnel"],
-      "dst": ["tag:erpl-tunnel:9494"]
+      "src": ["tag:quack-tunnel"],
+      "dst": ["tag:quack-tunnel:9494"]
     }
   ]
 }
 ```
 
-> **Headscale note:** Tags are granted by the **preauth key**, not only by client advertisement — mint node keys with `headscale preauthkeys create --user <uid> --reusable --tags tag:erpl-tunnel`. Untagged decoy nodes are ignored automatically by the default `tunnel_tag := 'tag:erpl-tunnel'` filter.
+> **Headscale note:** Tags are granted by the **preauth key**, not only by client advertisement — mint node keys with `headscale preauthkeys create --user <uid> --reusable --tags tag:quack-tunnel`. Untagged decoy nodes are ignored automatically by the default `tunnel_tag := 'tag:quack-tunnel'` filter.
 
 ```sql
 -- check:multi-node
-LOAD erpl_tunnel;
+LOAD quack_tunnel;
 LOAD quack_mesh;
 LOAD quack;
 LOAD httpfs;
@@ -66,12 +66,12 @@ CREATE OR REPLACE SECRET ts (
 );
 
 -- Automatically runs PRAGMA tunnel_export, derives advertise from tunnel_self(),
--- discovers peers tagged 'tag:erpl-tunnel', and disables idle gossip (0 B/s):
+-- discovers peers tagged 'tag:quack-tunnel', and disables idle gossip (0 B/s):
 CALL mesh_up(
     node_id       := 'hub',
     listen        := 'quack:127.0.0.1:9494',
     tunnel_secret := 'ts',
-    tunnel_tag    := 'tag:erpl-tunnel',  -- default; pass '' to disable tag filter
+    tunnel_tag    := 'tag:quack-tunnel',  -- default; pass '' to disable tag filter
     tunnel_port   := 9494,
     cluster_token := '<shared-cluster-token>'
 );
@@ -91,11 +91,11 @@ Client-only hubs can pass `listen := ''` (no local listener or `tunnel_export`) 
 
 ---
 
-## 3. NetBird via `erpl_tunnel`
+## 3. NetBird via `quack_tunnel`
 
 ```sql
 -- check:multi-node
-LOAD erpl_tunnel;
+LOAD quack_tunnel;
 LOAD quack_mesh;
 
 CREATE OR REPLACE SECRET nb (
@@ -114,12 +114,12 @@ CALL mesh_up(
 );
 ```
 
-- **Current NetBird peer-list limitation:** `erpl_tunnel`'s embedded NetBird shim currently returns an empty list from `tunnel_peers()`, while `tunnel_self()`, `tunnel_export()`, and `tunnel_import()` all work. Connect NetBird peers using explicit `via_tunnel := 'nb'` links or NetBird DNS via `dns_domain` ([Guide 07](07-dns-flat-mesh-tailscale-k8s.md)).
+- **Current NetBird peer-list limitation:** `quack_tunnel`'s embedded NetBird shim currently returns an empty list from `tunnel_peers()`, while `tunnel_self()`, `tunnel_export()`, and `tunnel_import()` all work. Connect NetBird peers using explicit `via_tunnel := 'nb'` links or NetBird DNS via `dns_domain` ([Guide 07](07-dns-flat-mesh-tailscale-k8s.md)).
 - On Linux kernels without `ip_set_hash_net`, set `NB_FORCE_USERSPACE_FIREWALL=true` in the container environment.
 
 ---
 
-## 4. OpenSSH Bastion via `erpl_tunnel`
+## 4. OpenSSH Bastion via `quack_tunnel`
 
 Both `TYPE ssh_tunnel` and `TYPE tunnel` (which defaults to `backend = 'ssh'` when omitted) work with `quack_mesh`. Always configure `host_key_fingerprint` in production.
 
@@ -130,7 +130,7 @@ Tunneled `127.0.0.1` forwards automatically force **per-link `disable_ssl = true
 ```sql
 -- check:multi-node
 -- On plant-17 (no inbound firewall access needed):
-LOAD erpl_tunnel;
+LOAD quack_tunnel;
 LOAD quack_mesh;
 
 CREATE OR REPLACE SECRET bastion (
@@ -158,7 +158,7 @@ CALL mesh_up(
 ```sql
 -- check:multi-node
 -- On hub (zero direct L3 route to plant-17):
-LOAD erpl_tunnel;
+LOAD quack_tunnel;
 LOAD quack_mesh;
 
 CREATE OR REPLACE SECRET bastion (
@@ -191,7 +191,7 @@ SELECT count(*)::BIGINT FROM "plant-17".mes.orders;
 FROM mesh_doctor();  -- checks tunnel_export (on plant-17) and tunnel_links (on hub)
 ```
 
-> **Operational caveats (current `erpl_tunnel` SSH transport):**
+> **Operational caveats (current `quack_tunnel` SSH transport):**
 > - Prefer **either** Pattern 1 (`ssh -R`) **or** Pattern 2 (`ssh -L`) directly rather than chaining `ssh -L` into `ssh -R` on the same bastion.
 > - Keep `pull_interval := INTERVAL 0 SECOND` on SSH-linked hubs so background gossip does not share the underlying `libssh2` session concurrently with foreground queries.
 

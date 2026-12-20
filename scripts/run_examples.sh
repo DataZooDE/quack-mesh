@@ -27,6 +27,7 @@ EXAMPLES=(
     "examples/06_python_client/client.py"
     "examples/07_dns_flat_mesh/run.py"
     "examples/08_mdns_local_discovery/run.py"
+    "examples/09_anofox_viz_dashboard/run.py"
 )
 
 passed=0

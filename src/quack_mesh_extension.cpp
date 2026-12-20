@@ -3,6 +3,7 @@
 #include "quack_mesh_extension.hpp"
 #include "mesh_version.hpp"
 #include "quack_mesh/control_functions.hpp"
+#include "quack_mesh/viz_bridge.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_optimizer.hpp"
 #include "quack_mesh/mesh_pre_bind.hpp"
@@ -27,6 +28,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterMeshSecrets(loader);
 	RegisterMeshStorage(loader);
 	RegisterMeshControlFunctions(loader);
+	RegisterMeshVizFunctions(loader);
 	RegisterMeshExecFunctions(loader);
 	RegisterMeshOptimizer(loader);
 	RegisterMeshPreBind(loader);

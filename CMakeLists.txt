@@ -33,6 +33,7 @@ set(PURE_SOURCES
     src/core/dns_resolver.cpp
     src/core/mdns_sd.cpp
     src/core/tunnel_spec.cpp
+    src/core/reconcile_plan.cpp
 )
 
 # DuckDB-integrated extension sources.
@@ -41,6 +42,7 @@ set(EXTENSION_SOURCES
     src/control/sql_state_store.cpp
     src/control/gossip_agent.cpp
     src/control/tunnel_bridge.cpp
+    src/control/viz_bridge.cpp
     src/control/control_functions.cpp
     src/exec/mesh_exec.cpp
     src/exec/mesh_catalog_digest.cpp
@@ -89,6 +91,7 @@ if(Catch2_FOUND)
         test/unit/test_dns_resolver.cpp
         test/unit/test_mdns_sd.cpp
         test/unit/test_tunnel_spec.cpp
+        test/unit/test_reconcile_plan.cpp
     )
     target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
     target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)

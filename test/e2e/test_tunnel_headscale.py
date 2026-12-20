@@ -27,17 +27,17 @@ import pytest
 from conftest import Chain3Cluster, E2E_DIR
 
 TUNNEL_HEADSCALE_YML = E2E_DIR / "topologies" / "tunnel-headscale.yml"
-DEFAULT_ERPL_TUNNEL_EXT = Path(
-    "/home/jr/.cache/quack-mesh-root/wt-erpl-tunnel-201/build/release/extension/erpl_tunnel/erpl_tunnel.duckdb_extension"
+DEFAULT_QUACK_TUNNEL_EXT = Path(
+    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
 )
 CLUSTER_TOKEN = "ts-e2e-cluster-secret-01"
 
 
-def resolve_erpl_tunnel_ext() -> Path:
-    env = os.environ.get("ERPL_TUNNEL_EXT_PATH", "").strip()
-    p = Path(env).expanduser().resolve() if env else DEFAULT_ERPL_TUNNEL_EXT
+def resolve_quack_tunnel_ext() -> Path:
+    env = (os.environ.get("QUACK_TUNNEL_EXT_PATH", "") or os.environ.get("ERPL_TUNNEL_EXT_PATH", "")).strip()
+    p = Path(env).expanduser().resolve() if env else DEFAULT_QUACK_TUNNEL_EXT
     if not p.is_file():
-        pytest.fail(f"ERPL_TUNNEL_EXT_PATH not found: {p}")
+        pytest.fail(f"QUACK_TUNNEL_EXT_PATH not found: {p}")
     return p
 
 
@@ -63,7 +63,7 @@ def _wait_headscale_ready(cluster: Chain3Cluster, timeout: float = 30.0) -> None
 
 @pytest.fixture(scope="module")
 def headscale_cluster() -> tuple[Chain3Cluster, dict]:
-    ext_path = resolve_erpl_tunnel_ext()
+    ext_path = resolve_quack_tunnel_ext()
     cluster = Chain3Cluster(
         compose_file=TUNNEL_HEADSCALE_YML,
         project_name="qm_tunnel_hs_e2e",
@@ -72,8 +72,8 @@ def headscale_cluster() -> tuple[Chain3Cluster, dict]:
     cluster.up(
         mode="mesh",
         extra_env={
-            "ERPL_TUNNEL_EXT_DIR": str(ext_path.parent),
-            "ERPL_TUNNEL_EXT_FILE": ext_path.name,
+            "QUACK_TUNNEL_EXT_DIR": str(ext_path.parent),
+            "QUACK_TUNNEL_EXT_FILE": ext_path.name,
         },
         build=True,
     )
@@ -91,7 +91,7 @@ def headscale_cluster() -> tuple[Chain3Cluster, dict]:
         decoy_key = dres.stdout.strip()
 
         kres = _headscale_cmd(
-            cluster, "preauthkeys", "create", "--user", uid, "--reusable", "--tags", "tag:erpl-tunnel", "--expiration", "1h"
+            cluster, "preauthkeys", "create", "--user", uid, "--reusable", "--tags", "tag:quack-tunnel", "--expiration", "1h"
         )
         assert kres.returncode == 0 and len(kres.stdout.strip()) >= 20, f"tagged preauthkey failed: {kres.stdout} {kres.stderr}"
         tagged_key = kres.stdout.strip()
@@ -176,7 +176,7 @@ def test_01_tailscale_tag_discovery_ignores_decoy(headscale_cluster: tuple[Chain
         time.sleep(1.0)
     assert "plant-17" in discovered, f"Expected plant-17 via Tailscale tag discovery, got: {discovered}"
     assert discovered["plant-17"][3] == "tunnel", discovered["plant-17"]
-    assert "decoy" not in discovered, f"Untagged decoy MUST be ignored by default tag:erpl-tunnel: {discovered}"
+    assert "decoy" not in discovered, f"Untagged decoy MUST be ignored by default tag:quack-tunnel: {discovered}"
 
     # Verify idle gossip disabled (0s default)
     seq0 = cluster.node_sql("hub", "SELECT last_seq FROM mesh_nodes() WHERE node = 'hub'")["rows"][0][0]

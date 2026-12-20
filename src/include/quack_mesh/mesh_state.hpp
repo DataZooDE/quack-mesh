@@ -138,9 +138,9 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	string cluster_token; // stored redacted in DuckDB SecretManager (quack_mesh_peer)
 	std::shared_ptr<quack_mesh::CachingDnsResolver> dns_resolver;
 
-	// erpl_tunnel provider integration (Tailscale tags, NetBird, SSH bastion)
+	// quack_tunnel (formerly erpl_tunnel) provider integration (Tailscale tags, NetBird, SSH bastion)
 	string tunnel_secret;
-	string tunnel_tag = "tag:erpl-tunnel";
+	string tunnel_tag = "tag:quack-tunnel";
 	uint16_t tunnel_port = 9494;
 	int32_t tunnel_remote_port = -1; // -1 = inherit local listen port, 0 = SSH server-allocated
 	int64_t export_tunnel_id = -1;
@@ -174,6 +174,9 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	quack_mesh::RoutingTable routing_table;
 	std::vector<quack_mesh::RevocationRecord> revocation_records;
 	MeshLastQueryInfo last_query_info;
+
+	// Managed temporary dashboard directories created by mesh_visualize(), keyed by port.
+	std::unordered_map<int32_t, string> managed_viz_dirs;
 
 	// Background gossip & probe agent
 	DatabaseInstance *owner_db = nullptr;

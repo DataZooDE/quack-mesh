@@ -48,8 +48,8 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 | `dns_srv` | `BOOLEAN` | `false` | Run best-effort DNS `SRV` peer discovery on startup when `dns_domain` is set. |
 | `dns_srv_name` | `VARCHAR` | `''` | Override `SRV` query name (default tries `_quack-mesh._tcp.<dns_domain>`, then `<dns_domain>` for Kubernetes headless Services). |
 | `cluster_token` | `VARCHAR` | `''` | Shared cluster bearer token for `dns_trust := 'tofu'` flat-DNS / tunnel / mDNS link authentication (constant-time comparison; persisted redacted in `SecretManager` as `quack_mesh_cluster_token`). |
-| `tunnel_secret` | `VARCHAR` | `''` | Name of an `erpl_tunnel` secret (`TYPE tunnel` or `TYPE ssh_tunnel`). Auto-exports local `quack_serve` port via `PRAGMA tunnel_export`, derives `advertise` from `tunnel_self()` (mesh), and enables tag discovery on Tailscale (`0 B/s` gossip default). Requires `LOAD erpl_tunnel;`. |
-| `tunnel_tag` | `VARCHAR` | `'tag:erpl-tunnel'` | Tailscale tag filter for `tunnel_peers()` discovery (normalized to `tag:...`; pass `''` to disable tag filtering). |
+| `tunnel_secret` | `VARCHAR` | `''` | Name of an `quack_tunnel` secret (`TYPE tunnel` or `TYPE ssh_tunnel`). Auto-exports local `quack_serve` port via `PRAGMA tunnel_export`, derives `advertise` from `tunnel_self()` (mesh), and enables tag discovery on Tailscale (`0 B/s` gossip default). Requires `LOAD quack_tunnel;`. |
+| `tunnel_tag` | `VARCHAR` | `'tag:quack-tunnel'` | Tailscale tag filter for `tunnel_peers()` discovery (normalized to `tag:...`; pass `''` to disable tag filtering). |
 | `tunnel_port` | `INTEGER` | `9494` (or inferred from `listen`) | Target peer port used when discovering Tailscale peers via `tunnel_secret`. |
 | `tunnel_remote_port` | `INTEGER` | `NULL` (`tunnel_port`) | Optional export port override for `PRAGMA tunnel_export` (`0` allowed for SSH server-allocated ports). |
 | `mdns` | `BOOLEAN` | `false` | Enable built-in pure POSIX RFC 6762/6763 mDNS/DNS-SD responder & browser (`_quack-mesh._tcp.local`, UDP `224.0.0.251:5353`, `0 B/s` gossip default, emits `TTL=0` goodbye on `mesh_down()`). |
@@ -68,6 +68,44 @@ Unified proactive discovery across all configured flat/standard providers in one
 Never overwrites an explicitly paired link (`source = 'paired'`).
 
 **Returns:** `node_id VARCHAR, fqdn VARCHAR, port INTEGER, source VARCHAR, status VARCHAR`
+
+---
+
+### `mesh_topology_nodes()` & `mesh_topology_edges(include_trace := false)`
+
+Graph-contract table functions compatible with `anofox-visualization` (`::DIAGRAM`, `::EDGES`, `anofox_plot_diagram`, and `anofox_plot_mesh`). Sorted deterministically by `(lane, id)` and `(source, target, style)` with `host:port` included in `story`/`tip`.
+
+- **`mesh_topology_nodes()`** returns: `id VARCHAR, title VARCHAR, mainstat VARCHAR, status VARCHAR, "group" VARCHAR, lane VARCHAR, story VARCHAR, rtt_ms DOUBLE, hops INTEGER, source VARCHAR`
+- **`mesh_topology_edges(include_trace := BOOLEAN)`** (default `false`) returns: `source VARCHAR, target VARCHAR, value DOUBLE, label VARCHAR, style VARCHAR, status VARCHAR, tip VARCHAR` (overlays active `mesh_trace()` edges with `style = 'flow'` when `include_trace := true`).
+
+---
+
+### `mesh_visualize(...)`, `mesh_visualize_refresh(...)`, `mesh_visualize_stop(...)`
+
+Zero-coupling SQL launcher delegating to `anofox-visualization` (`anofox_serve_dashboards` / `anofox_serve` / `anofox_serve_refresh` / `anofox_serve_stop`). Throws `MESH_VIZ_EXTENSION_MISSING` when `anofox_visualization` is not loaded.
+
+| Parameter (`mesh_visualize`) | Type | Default | Description |
+|---|---|---|---|
+| `port` | `INTEGER` | `8095` | `0` auto-picks a free loopback port; omitted default `8095` falls back automatically if already bound by another local instance. |
+| `mode` | `VARCHAR` | `'dashboard'` | `'dashboard'` (locked 4-tab console) or `'builder'` (authoring UI). |
+| `plugin_path` | `VARCHAR` | `''` | Optional path to `quack_mesh_plugin.wasm` (enables `plugins` + `plugin_assets: true` and uses `mesh_console_plugin.sql`). |
+| `open_browser` | `BOOLEAN` | `true` | Non-blocking OS browser launch (`xdg-open`/`open`, zero shell invocation). |
+| `refresh_s` | `INTEGER` | `5` | Background snapshot refresh interval in seconds (`>= 0`). |
+| `dashboard_dir` | `VARCHAR` | `''` | Custom dashboard directory (when empty, creates managed `/tmp/quack_mesh_viz_<node_id>_<pid>_<port>`). |
+| `writeback` | `VARCHAR` | `''` | Optional JSON object passed to `options.writeback`. |
+
+**Returns:**
+- `mesh_visualize(...)`: `url VARCHAR, mode VARCHAR, dashboard_dir VARCHAR, plugin VARCHAR, status VARCHAR`
+- `mesh_visualize_refresh(port := 8095)`: `port INTEGER, status VARCHAR`
+- `mesh_visualize_stop(port := 8095)`: `port INTEGER, status VARCHAR` (removes managed temp dir)
+
+---
+
+### `mesh_reconcile(desired_links := '', decisions := '', dry_run := true)`
+
+Declaratively reconciles live mesh state against desired-link and decision SQL tables (or `.json`/`.jsonl` writeback files) via `ComputeReconcilePlan`. Deterministic order: `REVOKE` → `REJECT` → `APPROVE` → `LINK_DROP` → `LINK_ADD` → `NOOP` → `CONFLICT`. Contradictory, self-targeted, or revoked-key entries emit `CONFLICT` and are never executed.
+
+**Returns:** `action VARCHAR, target VARCHAR, detail VARCHAR, status VARCHAR` (`PLANNED` / `APPLIED` / `NOOP` / `CONFLICT` / `FAILED`)
 
 ---
 
@@ -104,7 +142,7 @@ Pairs an already-initialized node with an inviter using a `qmesh-join-v1-...` to
 |---|---|---|---|
 | `col0` (positional) | `VARCHAR` | required | Signed `qmesh-join-v1-...` invite token. |
 | `timeout_ms` | `BIGINT` | `30000` | Maximum wait for interactive approval in milliseconds. |
-| `via_tunnel` | `VARCHAR` | `''` | Optional `erpl_tunnel` secret name; opens a managed `tunnel_import` forward to the inviter URI and forces per-link `disable_ssl = true`. |
+| `via_tunnel` | `VARCHAR` | `''` | Optional `quack_tunnel` secret name; opens a managed `tunnel_import` forward to the inviter URI and forces per-link `disable_ssl = true`. |
 
 **Returns:** `node_id VARCHAR, status VARCHAR` (`'APPROVED'`)
 
@@ -138,7 +176,7 @@ Manually configures or removes a directed peer link.
 | `token` | `VARCHAR` | random 24B token | Shared token used for both `inbound_token` and `outbound_token` if not split. |
 | `inbound_token` | `VARCHAR` | `token` | Token accepted from this peer. |
 | `outbound_token` | `VARCHAR` | `token` | Token sent when dialing this peer. |
-| `via_tunnel` | `VARCHAR` | `''` | Optional `erpl_tunnel` secret name (`TYPE ssh_tunnel` or `TYPE tunnel`); opens a managed `tunnel_import` forward on a free `127.0.0.1` port and forces per-link `disable_ssl = true`. |
+| `via_tunnel` | `VARCHAR` | `''` | Optional `quack_tunnel` secret name (`TYPE ssh_tunnel` or `TYPE tunnel`); opens a managed `tunnel_import` forward on a free `127.0.0.1` port and forces per-link `disable_ssl = true`. |
 | `mesh_link_drop` arg 0 (`peer_id`) | `VARCHAR` | required | Peer to drop (evicts `auth_sessions`, closes any managed tunnel, deletes link secrets/rows, publishes new LSA). |
 
 **Returns:** `mesh_link_add` → `peer_id VARCHAR, state VARCHAR`; `mesh_link_drop` → `peer_id VARCHAR, status VARCHAR` (`'DROPPED'`)
