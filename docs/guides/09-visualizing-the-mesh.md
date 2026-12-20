@@ -94,13 +94,18 @@ With the plugin loaded, `anofox_plot_mesh(...)` automatically:
 
 #### Rendered Output Examples
 
-*Hybrid multi-region factory mesh (Tailscale WireGuard, SSH bastion with failover backup route, local mDNS, K8s DNS, active semi-join flow, and pending approval):*
+*Hybrid multi-region P2P mesh grouped by network zone (WireGuard, local mDNS LAN, K8s DNS, SSH bastion, and pending approval — equal peers, zero coordinator):*
 
-<p align="center"><img src="../assets/viz-hybrid-factory-mesh.svg" alt="Hybrid multi-region factory mesh rendered by anofox-visualization" width="880"></p>
+<p align="center"><img src="../assets/viz-hybrid-factory-mesh.svg" alt="Decentralized hybrid P2P mesh rendered by anofox-visualization" width="880"></p>
 
-*Dense single-host mesh (18 DuckDB instances on `127.0.0.1:9400–9425` with compact cards and `:port` badges):*
+*Interactive click-to-inspect drawers (node click: Node Details + Available Data; edge click: Network Connection + Tunnel + AuthN/AuthZ):*
 
-<p align="center"><img src="../assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host mesh rendered by anofox-visualization" width="880"></p>
+<p align="center"><img src="../assets/viz-inspector-node.png" alt="Interactive node click inspector showing node details and available tables" width="880"></p>
+<p align="center"><img src="../assets/viz-inspector-edge.png" alt="Interactive edge click inspector showing network connection, tunnel, and authentication/authorization" width="880"></p>
+
+*Dense single-host P2P mesh (18 equal DuckDB peers inside `Host 127.0.0.1` with compact cards and `:port` badges):*
+
+<p align="center"><img src="../assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host P2P mesh rendered by anofox-visualization" width="880"></p>
 
 *Dark-mode Operations Console (KPI cards, topology graph, semi-join byte pruning, and Dijkstra route cost):*
 

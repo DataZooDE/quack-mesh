@@ -190,25 +190,32 @@ CALL mesh_visualize_refresh();              -- re-export snapshot Parquet tables
 CALL mesh_reconcile(desired_links := 'desired_links', dry_run := true); -- declarative topology diff
 ```
 
-The examples below were rendered directly by `anofox-visualization` using the bundled [`quack-mesh` WASM plugin](plugins/anofox-viz-mesh/) (`anofox_plot_mesh(...)`):
+The examples below were rendered directly by `anofox-visualization` using the bundled [`quack-mesh` WASM plugin](plugins/anofox-viz-mesh/) (`anofox_plot_mesh(...)`). Because `quack-mesh` has **no central coordinator and no leader election**, every node is rendered as an equal peer grouped by its **network or host zone** (`Local LAN (mDNS)`, `WireGuard / Tunnel`, `SSH Tunnel`, `DNS · <domain>`, `Host 127.0.0.1`), with only a `THIS NODE` highlight on whichever peer you launched `mesh_visualize()` from:
 
-### 1. Hybrid Multi-Region Factory Mesh (Tailscale + SSH Bastion + Local mDNS + K8s DNS)
+### 1. Decentralized Hybrid P2P Mesh (Grouped by Network Zone)
 
-All four lanes (`Coordinator`, `Relay`, `Leaf / Owner`, `Pending`) and discovery modes in one view — highlighting a degraded OpenSSH bastion (`bastion-dmz`), a dashed pre-chunk failover backup path (`QS1`), a pending join request (`plant-graz`), and an active 2-hop semi-join flow (`4,000 rows · 80 KB`) in orange:
+Equal peers across WireGuard (`quack-tunnel`), local LAN (`mDNS`), K8s CoreDNS, and an OpenSSH bastion — with symmetric intra-zone and inter-zone P2P links, a dashed failover path (`QS1`), a pending join request (`plant-graz`), and an active 2-hop semi-join query flow (`4,000 rows · 80 KB`) in orange:
 
-<p align="center"><img src="docs/assets/viz-hybrid-factory-mesh.svg" alt="Hybrid multi-region factory mesh rendered by anofox-visualization showing Coordinator, Relays across Tailscale WireGuard and SSH bastion, mDNS/TOFU/K8s DNS leaves, active semi-join flow, failover backup route, and a pending join approval" width="880"></p>
+<p align="center"><img src="docs/assets/viz-hybrid-factory-mesh.svg" alt="Decentralized hybrid P2P mesh rendered by anofox-visualization grouped by network zone (WireGuard, Local LAN mDNS, K8s DNS, SSH Tunnel, Pending) with equal peers, symmetric P2P links, active semi-join flow, and failover route" width="880"></p>
 
-### 2. Dense Multi-Instance Single-Host Mesh (18 DuckDB Processes on One Machine)
+### 2. Click-to-Inspect Nodes & Edges
 
-When many DuckDB instances share a single host (`127.0.0.1:9400–9425`), the plugin automatically switches to compact multi-column cards with explicit `:port` disambiguation so dense local meshes stay readable:
+Clicking any **node** reveals **(1) Node Details** (endpoint, zone, discovery, latency/hops, Ed25519 fingerprint, auth mode, TLS, writes policy) and **(2) Available Data on this Node** (schemas, tables, and columns). Clicking any **edge** reveals **(1) Network Connection**, **(2) Tunnel** (Tailscale/NetBird/SSH if used), and **(3) Authentication & Authorization** (transport encryption, Ed25519/trust mode, `quack-oauth` SQL AuthZ):
 
-<p align="center"><img src="docs/assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host quack-mesh rendered by anofox-visualization showing hub-00, two local relays, and 15 leaf DuckDB processes on 127.0.0.1 ports 9400 to 9425 with compact multi-column layout" width="880"></p>
+<p align="center"><img src="docs/assets/viz-inspector-node.png" alt="Interactive node inspector showing plant-munich node details and available tables mes.orders and mes.lines" width="880"></p>
+<p align="center"><img src="docs/assets/viz-inspector-edge.png" alt="Interactive edge inspector showing network connection, Tailscale WireGuard tunnel details, and Ed25519 + quack-oauth authentication and authorization" width="880"></p>
 
-### 3. Dark-Mode Operations Console (KPIs, Topology & Semi-Join Byte Pruning)
+### 3. Dense Multi-Instance Single-Host Mesh (18 Equal DuckDB Peers on One Machine)
 
-Full `anofox-visualization` dashboard combining KPI summary cards, the dark-mode topology graph, and federated query metrics (`mesh_trace()` byte pruning vs. Dijkstra route cost). See [Guide 09: Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) and [`examples/09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) to run it against your own mesh:
+When many DuckDB instances share a single host (`127.0.0.1:9401–9418`), all peers group inside one `Host 127.0.0.1` zone using compact multi-column cards with explicit `:port` disambiguation and symmetric P2P links:
 
-<p align="center"><img src="docs/assets/viz-console-dark.svg" alt="Dark-mode anofox-visualization operations console for quack-mesh showing KPI summary cards, live mesh topology, semi-join byte pruning bar chart, and Dijkstra route cost breakdown" width="880"></p>
+<p align="center"><img src="docs/assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host P2P quack-mesh rendered by anofox-visualization inside Host 127.0.0.1 with compact multi-column cards, port badges, and symmetric P2P links" width="880"></p>
+
+### 4. Dark-Mode Operations Console (KPIs, P2P Topology & Semi-Join Byte Pruning)
+
+Full `anofox-visualization` dashboard combining KPI summary cards, the dark-mode network-grouped P2P topology, and federated query metrics (`mesh_trace()` byte pruning vs. Dijkstra route cost). See [Guide 09: Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) and [`examples/09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) to run it against your own mesh:
+
+<p align="center"><img src="docs/assets/viz-console-dark.svg" alt="Dark-mode anofox-visualization operations console for quack-mesh showing KPI summary cards, network-grouped P2P mesh topology, semi-join byte pruning bar chart, and Dijkstra route cost breakdown" width="880"></p>
 
 ---
 

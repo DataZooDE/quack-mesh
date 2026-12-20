@@ -1298,6 +1298,15 @@ pub fn render_mesh_svg(
         if show_edge_label {
             let lbl = truncate(&e.label, 18);
             let pw = (lbl.chars().count() as f64 * 6.0 + 12.0).max(36.0);
+            let horiz_gap_too_narrow = sp.zone_idx == tp.zone_idx
+                && sp.row_idx == tp.row_idx
+                && sp.col_idx.abs_diff(tp.col_idx) == 1
+                && (dx_c.abs() - node_w) < pw + 6.0;
+            let pill_y = if horiz_gap_too_narrow {
+                sp.y + node_h + 10.5
+            } else {
+                ly
+            };
             let lstroke = if is_flow { p.flow } else if is_bad { p.bad } else if is_dashed { p.pending } else { &p.lane_border };
             let lfg = if is_flow { p.flow } else if is_bad { p.bad } else { p.ink.as_str() };
             edge_pills.push_str(&format!(
@@ -1308,9 +1317,9 @@ pub fn render_mesh_svg(
                 escape(&e.source),
                 escape(&e.target),
                 lx - pw / 2.0,
-                ly - 8.5,
+                pill_y - 8.5,
                 p.edge_label_bg,
-                ly + 3.2,
+                pill_y + 3.2,
                 escape(&lbl),
             ));
         }
