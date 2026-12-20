@@ -23,9 +23,14 @@ pub struct MeshNode {
     pub hops: Option<i64>,
     pub source: String,
     pub endpoint: String,
+    pub fingerprint: String,
+    pub auth_mode: String,
+    pub tls: Option<bool>,
+    pub writes_allowed: Option<bool>,
+    pub available_data: Vec<Json>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct MeshEdge {
     pub source: String,
     pub target: String,
@@ -34,6 +39,46 @@ pub struct MeshEdge {
     pub style: String,
     pub status: String,
     pub tip: String,
+    pub endpoint: String,
+    pub rtt_ms: Option<f64>,
+    pub mbps: Option<f64>,
+    pub discovery: String,
+    pub tunnel_name: String,
+    pub tunnel_backend: String,
+    pub tunnel_remote_uri: String,
+    pub transport_security: String,
+    pub authentication: String,
+    pub authorization: String,
+}
+
+fn parse_available_data(val: Option<&Json>) -> Vec<Json> {
+    let Some(v) = val else {
+        return Vec::new();
+    };
+    match v {
+        Json::Array(a) => a.clone(),
+        Json::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::from_str::<Vec<Json>>(trimmed).unwrap_or_default()
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn value_to_bool(v: &Json) -> Option<bool> {
+    match v {
+        Json::Bool(b) => Some(*b),
+        Json::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 pub struct QuackMeshPlugin;
@@ -146,6 +191,11 @@ fn parse_render_input(input: &RenderInput) -> (Vec<MeshNode>, Vec<MeshEdge>) {
     let hops_c = find(&["hops"]);
     let src_c = find(&["source", "transport"]);
     let ep_c = find(&["endpoint", "listen", "advertise", "uri", "addr"]);
+    let fp_c = find(&["fingerprint", "fp"]);
+    let auth_c = find(&["auth_mode", "auth"]);
+    let tls_c = find(&["tls"]);
+    let writes_c = find(&["writes_allowed"]);
+    let data_c = find(&["available_data"]);
     let mut nodes = Vec::with_capacity(n);
     for i in 0..n {
         let Some(id) = id_col.values.get(i).and_then(Json::as_str) else {
@@ -188,6 +238,11 @@ fn parse_render_input(input: &RenderInput) -> (Vec<MeshNode>, Vec<MeshEdge>) {
             hops: hops_c.and_then(|c| c.values.get(i)).and_then(Json::as_i64),
             source: story,
             endpoint,
+            fingerprint: get_s(fp_c),
+            auth_mode: get_s(auth_c),
+            tls: tls_c.and_then(|c| c.values.get(i)).and_then(value_to_bool),
+            writes_allowed: writes_c.and_then(|c| c.values.get(i)).and_then(value_to_bool),
+            available_data: parse_available_data(data_c.and_then(|c| c.values.get(i))),
         });
     }
     let edges = input
@@ -275,6 +330,11 @@ fn parse_nodes(rows: &[Map<String, Json>]) -> Vec<MeshNode> {
                 source
             },
             endpoint,
+            fingerprint: str_field(&["fingerprint", "fp"]),
+            auth_mode: str_field(&["auth_mode", "auth"]),
+            tls: r.get("tls").and_then(value_to_bool),
+            writes_allowed: r.get("writes_allowed").and_then(value_to_bool),
+            available_data: parse_available_data(r.get("available_data")),
         });
     }
     out
@@ -328,6 +388,16 @@ fn parse_edges_option(opt: Option<&Json>) -> Vec<MeshEdge> {
                 status
             },
             tip: get_s(&["tip"]),
+            endpoint: get_s(&["endpoint", "uri"]),
+            rtt_ms: obj.get("rtt_ms").and_then(Json::as_f64),
+            mbps: obj.get("mbps").and_then(Json::as_f64),
+            discovery: get_s(&["discovery"]),
+            tunnel_name: get_s(&["tunnel_name", "via_tunnel"]),
+            tunnel_backend: get_s(&["tunnel_backend"]),
+            tunnel_remote_uri: get_s(&["tunnel_remote_uri", "remote_uri"]),
+            transport_security: get_s(&["transport_security"]),
+            authentication: get_s(&["authentication"]),
+            authorization: get_s(&["authorization"]),
         });
     }
     out
@@ -1138,16 +1208,67 @@ pub fn render_mesh_svg(
 
         let arrow_sep = if is_flow { "\u{2192}" } else { "\u{2194}" };
         let mut tip_parts = vec![format!("{} {arrow_sep} {}", e.source, e.target)];
+        if !e.endpoint.is_empty() {
+            tip_parts.push(format!("Endpoint: {}", e.endpoint));
+        }
+        if let Some(rtt) = e.rtt_ms {
+            if rtt > 0.0 {
+                tip_parts.push(format!("RTT: {rtt:.1} ms"));
+            }
+        }
+        if let Some(mbps) = e.mbps {
+            if mbps > 0.0 {
+                tip_parts.push(format!("{mbps:.1} Mbps"));
+            }
+        }
+        if !e.discovery.is_empty() {
+            tip_parts.push(format!("Discovery: {}", e.discovery));
+        }
+        if !e.tunnel_name.is_empty() || (!e.tunnel_backend.is_empty() && e.tunnel_backend != "none") {
+            let b = if e.tunnel_backend.is_empty() { "tunnel" } else { e.tunnel_backend.as_str() };
+            tip_parts.push(format!("Tunnel: {b} ({})", e.tunnel_name));
+        }
+        if !e.transport_security.is_empty() {
+            tip_parts.push(format!("Transport: {}", e.transport_security));
+        }
+        if !e.authentication.is_empty() {
+            tip_parts.push(format!("AuthN: {}", e.authentication));
+        }
+        if !e.authorization.is_empty() {
+            tip_parts.push(format!("AuthZ: {}", e.authorization));
+        }
         if !e.label.is_empty() {
             tip_parts.push(e.label.clone());
         }
         if !e.tip.is_empty() {
             tip_parts.push(e.tip.clone());
         }
-        let tip = escape(&tip_parts.join(" \u{00b7} "));
+        let tip = escape(&tip_parts.join(" \n"));
+
+        let edge_detail_json = serde_json::json!({
+            "source": e.source,
+            "target": e.target,
+            "label": e.label,
+            "style": if is_flow { "flow" } else if is_dashed { "dashed" } else { "solid" },
+            "status": status_lc,
+            "endpoint": e.endpoint,
+            "rtt_ms": e.rtt_ms,
+            "mbps": e.mbps,
+            "discovery": e.discovery,
+            "tunnel_name": e.tunnel_name,
+            "tunnel_backend": e.tunnel_backend,
+            "tunnel_remote_uri": e.tunnel_remote_uri,
+            "transport_security": e.transport_security,
+            "authentication": e.authentication,
+            "authorization": e.authorization,
+            "tip": e.tip,
+        })
+        .to_string();
+        let e_detail_attr = escape(&edge_detail_json);
+        let edge_key = escape(&format!("{}--{}", e.source, e.target));
 
         inner.push_str(&format!(
-            "<g data-edge-style=\"{}\" data-edge-from=\"{}\" data-edge-to=\"{}\"><title>{tip}</title>",
+            "<g class=\"qm-edge\" data-edge=\"{edge_key}\" data-edge-style=\"{}\" data-edge-from=\"{}\" data-edge-to=\"{}\" data-qm-edge-detail=\"{e_detail_attr}\" role=\"button\" tabindex=\"0\"><title>{tip}</title>",
             escape(if is_flow { "flow" } else if is_dashed { "dashed" } else { "solid" }),
             escape(&e.source),
             escape(&e.target),
@@ -1169,7 +1290,8 @@ pub fn render_mesh_svg(
             format!(" marker-end=\"url(#{m_end})\"")
         };
         inner.push_str(&format!(
-            "<path d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity}\"{dash} stroke-linecap=\"round\"{start_attr}{end_attr}/>"
+            "<path class=\"qm-edge-line\" d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity}\"{dash} stroke-linecap=\"round\"{start_attr}{end_attr}/>\
+<path class=\"qm-edge-hit\" d=\"{path_d}\" fill=\"none\" stroke=\"transparent\" stroke-width=\"14\" stroke-linecap=\"round\"/>"
         ));
         inner.push_str("</g>");
         let show_edge_label = !e.label.is_empty() && (!declutter_edge_labels || is_flow || is_bad);
@@ -1239,17 +1361,68 @@ pub fn render_mesh_svg(
         if let Some(hp) = n.hops {
             tip_lines.push(format!("Hops: {hp}"));
         }
+        if !n.fingerprint.is_empty() {
+            tip_lines.push(format!("Fingerprint: {}", n.fingerprint));
+        }
+        if !n.auth_mode.is_empty() {
+            tip_lines.push(format!("Auth: {}", n.auth_mode));
+        }
+        if let Some(tls) = n.tls {
+            tip_lines.push(format!("TLS: {}", if tls { "enabled" } else { "disabled" }));
+        }
+        if let Some(wa) = n.writes_allowed {
+            tip_lines.push(format!("Writes: {}", if wa { "allowed" } else { "read-only" }));
+        }
+        if !n.available_data.is_empty() {
+            let names: Vec<String> = n
+                .available_data
+                .iter()
+                .filter_map(|t| {
+                    let s = t.get("schema").and_then(Json::as_str).unwrap_or("");
+                    let tb = t.get("table").and_then(Json::as_str).unwrap_or("");
+                    if tb.is_empty() {
+                        None
+                    } else if s.is_empty() {
+                        Some(tb.to_string())
+                    } else {
+                        Some(format!("{s}.{tb}"))
+                    }
+                })
+                .collect();
+            if !names.is_empty() {
+                tip_lines.push(format!("Data: {}", names.join(", ")));
+            }
+        }
         if !n.story.is_empty() {
             tip_lines.push(n.story.clone());
         }
 
+        let node_detail_json = serde_json::json!({
+            "id": n.id,
+            "title": n.title,
+            "zone": zone_label,
+            "status": n.status,
+            "source": n.source,
+            "endpoint": ep_full.clone().unwrap_or_default(),
+            "rtt_ms": n.rtt_ms,
+            "hops": n.hops,
+            "fingerprint": n.fingerprint,
+            "auth_mode": n.auth_mode,
+            "tls": n.tls,
+            "writes_allowed": n.writes_allowed,
+            "story": n.story,
+            "available_data": n.available_data,
+        })
+        .to_string();
+
         let eid = escape(&n.id);
         let etitle = escape(&n.title);
-        let etip = escape(&tip_lines.join(" | "));
+        let etip = escape(&tip_lines.join("\n"));
+        let n_detail_attr = escape(&node_detail_json);
         let focus_attr = if is_focused { " data-qm-focus=\"1\"" } else { "" };
 
         inner.push_str(&format!(
-            "<g data-node=\"{eid}\" data-x=\"{eid}\" data-series=\"{eid}\" data-xtext=\"{etitle}\" role=\"button\" tabindex=\"0\"{focus_attr}><title>{etip}</title>"
+            "<g class=\"qm-node\" data-node=\"{eid}\" data-x=\"{eid}\" data-series=\"{eid}\" data-xtext=\"{etitle}\" data-qm-node-detail=\"{n_detail_attr}\" role=\"button\" tabindex=\"0\"{focus_attr}><title>{etip}</title>"
         ));
 
         // Subtle neo-brutalist offset shadow
@@ -1453,6 +1626,7 @@ mod tests {
                 hops: Some(0),
                 source: "self".into(),
                 endpoint: "127.0.0.1:19494".into(),
+                ..Default::default()
             },
             MeshNode {
                 id: "peer-eu".into(),
@@ -1466,6 +1640,7 @@ mod tests {
                 hops: Some(1),
                 source: "paired".into(),
                 endpoint: "10.0.0.2:19494".into(),
+                ..Default::default()
             },
             MeshNode {
                 id: "peer-vpn".into(),
@@ -1479,6 +1654,7 @@ mod tests {
                 hops: Some(1),
                 source: "tunnel".into(),
                 endpoint: "100.64.0.10:19494".into(),
+                ..Default::default()
             },
             MeshNode {
                 id: "plant-de".into(),
@@ -1492,6 +1668,7 @@ mod tests {
                 hops: Some(2),
                 source: "dns".into(),
                 endpoint: "de01.mesh.local:19494".into(),
+                ..Default::default()
             },
             MeshNode {
                 id: "plant-us".into(),
@@ -1505,6 +1682,7 @@ mod tests {
                 hops: Some(-1),
                 source: "ssh".into(),
                 endpoint: "10.2.0.5:19494".into(),
+                ..Default::default()
             },
             MeshNode {
                 id: "edge-lan".into(),
@@ -1518,6 +1696,7 @@ mod tests {
                 hops: Some(1),
                 source: "mdns".into(),
                 endpoint: "192.168.1.42:19494".into(),
+                ..Default::default()
             },
         ]
     }
@@ -1532,6 +1711,7 @@ mod tests {
                 style: "flow".into(),
                 status: "ok".into(),
                 tip: "Active semi-join pushdown".into(),
+                ..Default::default()
             },
             MeshEdge {
                 source: "peer-eu".into(),
@@ -1541,6 +1721,7 @@ mod tests {
                 style: "flow".into(),
                 status: "ok".into(),
                 tip: "Filtered orders stream".into(),
+                ..Default::default()
             },
             MeshEdge {
                 source: "hub".into(),
@@ -1550,6 +1731,7 @@ mod tests {
                 style: "solid".into(),
                 status: "ok".into(),
                 tip: "WireGuard link".into(),
+                ..Default::default()
             },
             MeshEdge {
                 source: "peer-vpn".into(),
@@ -1559,6 +1741,7 @@ mod tests {
                 style: "solid".into(),
                 status: "bad".into(),
                 tip: "Revoked trust".into(),
+                ..Default::default()
             },
             MeshEdge {
                 source: "hub".into(),
@@ -1568,6 +1751,7 @@ mod tests {
                 style: "dashed".into(),
                 status: "warn".into(),
                 tip: "Pending mDNS approval".into(),
+                ..Default::default()
             },
         ]
     }
@@ -1725,6 +1909,7 @@ mod tests {
             hops: Some(1),
             source: "paired".into(),
             endpoint: String::new(),
+            ..Default::default()
         }];
         let svg = render_mesh_svg(&nodes, &[], None, 2, 1200, 520, &light_theme()).unwrap();
         assert_svg_safe(&svg);
@@ -1847,6 +2032,7 @@ mod tests {
             style: "solid".into(),
             status: "ok".into(),
             tip: "link".into(),
+            ..Default::default()
         }];
         let svg = render_mesh_svg(&nodes, &edges, None, 2, 1000, 480, &light_theme()).unwrap();
         assert!(svg.contains("plant-05 :19505"), "expected :19505 disambiguator on card");
@@ -1916,6 +2102,7 @@ mod tests {
                 hops: Some(if i == 1 { 0 } else if i <= 4 { 1 } else { 2 }),
                 source: source.into(),
                 endpoint: format!("127.0.0.1:{port}"),
+                ..Default::default()
             });
             if i >= 2 && i <= 4 {
                 edges.push(MeshEdge {
@@ -1926,6 +2113,7 @@ mod tests {
                     style: if i == 2 { "flow" } else { "solid" }.into(),
                     status: "ok".into(),
                     tip: format!("127.0.0.1:19501 -> 127.0.0.1:{port}"),
+                    ..Default::default()
                 });
             } else if i >= 5 {
                 let relay = 2 + (i % 3);
@@ -1944,6 +2132,7 @@ mod tests {
                     .into(),
                     status: if i == 20 { "bad" } else { "ok" }.into(),
                     tip: format!("local loopback :{port}"),
+                    ..Default::default()
                 });
             }
         }
@@ -2000,5 +2189,82 @@ mod tests {
         assert!(focused.contains("data-node=\"inst-07\""));
         assert!(focused.contains("data-node=\"inst-03\""));
         assert!(!focused.contains("data-node=\"inst-25\""));
+    }
+
+    #[test]
+    fn node_and_edge_emit_click_inspector_detail_payloads_and_hit_targets() {
+        let row: Map<String, Json> = serde_json::from_value(serde_json::json!({
+            "id": "hub",
+            "title": "hub",
+            "mainstat": "127.0.0.1:19501",
+            "status": "ok",
+            "group": "self",
+            "lane": "Host 127.0.0.1",
+            "story": "127.0.0.1:19501 · This node",
+            "rtt_ms": 0.0,
+            "hops": 0,
+            "source": "self",
+            "endpoint": "quack:127.0.0.1:19501",
+            "fingerprint": "abcdef1234567890",
+            "auth_mode": "quack_oauth",
+            "tls": true,
+            "writes_allowed": false,
+            "available_data": "[{\"schema\":\"sap\",\"table\":\"mara\",\"columns\":[\"matnr\",\"maktx\"]}]"
+        }))
+        .unwrap();
+        let peer: Map<String, Json> = serde_json::from_value(serde_json::json!({
+            "id": "plant-17",
+            "title": "plant-17",
+            "status": "ok",
+            "group": "tunnel",
+            "lane": "WireGuard / Tunnel",
+            "source": "tunnel",
+            "endpoint": "quack:100.64.0.17:19494"
+        }))
+        .unwrap();
+        let mut opts = Map::new();
+        opts.insert(
+            "edges".into(),
+            serde_json::json!([{
+                "source": "hub",
+                "target": "plant-17",
+                "value": 100.0,
+                "label": "12.4 ms · tunnel",
+                "style": "dashed",
+                "status": "ok",
+                "endpoint": "quack:127.0.0.1:41234",
+                "rtt_ms": 12.4,
+                "mbps": 100.0,
+                "discovery": "tunnel",
+                "tunnel_name": "ts_prod",
+                "tunnel_backend": "tailscale",
+                "tunnel_remote_uri": "quack:100.64.0.17:19494",
+                "transport_security": "Tailscale WireGuard",
+                "authentication": "quack-oauth JWT + Ed25519",
+                "authorization": "quack-oauth SQL AuthZ"
+            }]),
+        );
+        let out = QuackMeshPlugin::render_contract(&ContractInput {
+            plot: "mesh".into(),
+            rows: vec![row, peer],
+            options: opts,
+            width: 1200,
+            height: 520,
+            theme: light_theme(),
+        })
+        .unwrap();
+        let ContractOutput::Svg(svg) = out else {
+            panic!("expected SVG");
+        };
+        assert_svg_safe(&svg);
+        assert!(svg.contains("class=\"qm-node\""));
+        assert!(svg.contains("data-qm-node-detail=\""));
+        assert!(svg.contains("class=\"qm-edge\""));
+        assert!(svg.contains("class=\"qm-edge-hit\""));
+        assert!(svg.contains("data-qm-edge-detail=\""));
+        assert!(svg.contains("sap.mara"));
+        assert!(svg.contains("abcdef1234567890"));
+        assert!(svg.contains("Tailscale WireGuard"));
+        assert!(svg.contains("quack-oauth SQL AuthZ"));
     }
 }

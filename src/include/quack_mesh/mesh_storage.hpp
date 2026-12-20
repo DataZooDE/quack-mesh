@@ -161,6 +161,9 @@ public:
 	bool GetTableStats(ClientContext &context, const string &schema, const string &table, quack_mesh::TableStats &out,
 	                   const string &column_name = "");
 
+	/// Returns already-cached remote tables as a JSON array of `{schema, table, columns}` without any network RPC.
+	string GetCachedTablesJson();
+
 private:
 	void RefreshCatalogLocked(ClientContext &context);
 	void RefreshStatsLocked(ClientContext &context);

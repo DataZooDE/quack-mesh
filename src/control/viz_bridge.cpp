@@ -197,6 +197,34 @@ string ExtractPortSuffix(const string &uri) {
 	return ":" + tail;
 }
 
+void CopyPluginInspectorAssetsBestEffort(const string &plugin_path, const string &dashboard_dir) {
+	if (plugin_path.empty() || dashboard_dir.empty()) {
+		return;
+	}
+	std::error_code ec;
+	const std::filesystem::path p(plugin_path);
+	const std::filesystem::path base = p.parent_path();
+	const std::filesystem::path candidates[] = {
+	    base / "assets",
+	    base.parent_path() / "assets",
+	    base.parent_path().parent_path() / "assets",
+	    base.parent_path().parent_path().parent_path() / "assets",
+	};
+	for (const auto &cand : candidates) {
+		const auto js_src = cand / "mesh-zoom.js";
+		const auto css_src = cand / "mesh-zoom.css";
+		if (std::filesystem::is_regular_file(js_src, ec) && std::filesystem::is_regular_file(css_src, ec)) {
+			const std::filesystem::path dst_dir = std::filesystem::path(dashboard_dir) / "assets";
+			std::filesystem::create_directories(dst_dir, ec);
+			std::filesystem::copy_file(js_src, dst_dir / "mesh-zoom.js",
+			                           std::filesystem::copy_options::overwrite_existing, ec);
+			std::filesystem::copy_file(css_src, dst_dir / "mesh-zoom.css",
+			                           std::filesystem::copy_options::overwrite_existing, ec);
+			break;
+		}
+	}
+}
+
 string CreateManagedDashboardDir(const string &node_id, int32_t port, bool use_plugin) {
 	const string base = "/tmp/quack_mesh_viz_" + SanitizeDirToken(node_id) + "_" +
 	                    std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(port);
@@ -340,6 +368,9 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	if (mode == "dashboard" && dir_to_use.empty()) {
 		dir_to_use = CreateManagedDashboardDir(node_label, port, !plugin_path.empty());
 		is_managed = true;
+	}
+	if (mode == "dashboard" && !plugin_path.empty()) {
+		CopyPluginInspectorAssetsBestEffort(plugin_path, dir_to_use);
 	}
 
 	const string port_suffix = ExtractPortSuffix(listen_uri);

@@ -1374,6 +1374,29 @@ void MeshCatalog::InvalidateCache() {
 	col_ndv.clear();
 }
 
+string MeshCatalog::GetCachedTablesJson() {
+	std::lock_guard<std::mutex> guard(cache_mu);
+	Json arr = Json::array();
+	if (!has_catalog) {
+		return arr.dump();
+	}
+	for (auto &kv : schemas) {
+		const string sname = kv.first;
+		if (!kv.second) {
+			continue;
+		}
+		kv.second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			auto &tbl = entry.Cast<TableCatalogEntry>();
+			Json cols = Json::array();
+			for (const auto &col : tbl.GetColumns().Physical()) {
+				cols.push_back(col.Name().GetIdentifierName());
+			}
+			arr.push_back({{"schema", sname}, {"table", tbl.name.GetIdentifierName()}, {"columns", std::move(cols)}});
+		});
+	}
+	return arr.dump();
+}
+
 void MeshCatalog::RefreshStatsLocked(ClientContext &context) {
 	auto &state = GetMeshState(context);
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));

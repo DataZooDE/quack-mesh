@@ -1,9 +1,13 @@
-// quack-mesh topology plugin: pan, zoom, and minimap for anofox_plot_mesh
-// drawings. The plugin wraps each topology inside
-// <g data-qm-mesh data-qm-w="..." data-qm-h="...">; this script finds those
-// groups (including panels added dynamically) and wires drag-to-pan,
-// Ctrl/Cmd + wheel zoom, corner zoom/fit buttons, and minimap navigation.
-// Far out, secondary micro-labels (.qm-s) hide via mesh-zoom.css.
+// quack-mesh topology plugin: pan, zoom, minimap, and interactive click inspector
+// for anofox_plot_mesh drawings.
+// - Clicking a node (.qm-node) opens an inspector panel with:
+//     1) Node Details (ID, zone, status, endpoint, discovery, RTT/hops, fingerprint, auth, TLS, writes)
+//     2) Available Data on Node (schema.table + columns)
+// - Clicking an edge (.qm-edge) opens an inspector panel with:
+//     1) Network Connection (endpoints, status, RTT, Mbps, discovery, type)
+//     2) Tunnel (backend, secret name, remote URI behind tunnel)
+//     3) Authentication & Authorization (transport security, AuthN, AuthZ)
+// Clicking empty SVG space, the close button, or pressing Escape dismisses the panel.
 
 const MAX_K = 4;
 const MINI_W = 172;
@@ -38,6 +42,143 @@ export function visible(v, pw, ph) {
   return { x: -v.x / v.k, y: -v.y / v.k, w: pw / v.k, h: ph / v.k };
 }
 
+export function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function kvRow(label, value, mono = false) {
+  const valStr = value === null || value === undefined || value === "" ? "\u2014" : String(value);
+  const cls = mono ? ' class="qm-insp-mono"' : "";
+  return `<tr><th>${escHtml(label)}</th><td${cls}>${escHtml(valStr)}</td></tr>`;
+}
+
+function formatTunnelBackend(backend) {
+  const b = String(backend || "").trim().toLowerCase();
+  if (b === "tailscale") return "Tailscale WireGuard";
+  if (b === "netbird") return "NetBird WireGuard";
+  if (b === "ssh") return "OpenSSH";
+  return "None (Direct)";
+}
+
+function formatEdgeType(style) {
+  const s = String(style || "").trim().toLowerCase();
+  if (s === "flow") return "Active Query Flow";
+  if (s === "dashed") return "Tunneled / Backup Link";
+  return "P2P Link";
+}
+
+export function formatNodeInspector(d) {
+  const title = d.title || d.id || "Node";
+  const status = String(d.status || "ok").toUpperCase();
+  const statusCls = status === "BAD" || status === "REVOKED" ? "bad" : status === "WARN" || status === "PENDING" ? "warn" : "ok";
+  const rttStr = typeof d.rtt_ms === "number" && d.rtt_ms > 0 ? `${d.rtt_ms.toFixed(1)} ms` : "\u2014";
+  const hopsStr = typeof d.hops === "number" && d.hops >= 0 ? String(d.hops) : "\u2014";
+  const tlsStr = d.tls === true ? "Enabled" : d.tls === false ? "Disabled" : "\u2014";
+  const writesStr = d.writes_allowed === true ? "Writes allowed" : d.writes_allowed === false ? "Read-only (default)" : "\u2014";
+
+  const nodeRows = [
+    kvRow("Node ID", d.id, true),
+    kvRow("Zone", d.zone),
+    kvRow("Status", status),
+    kvRow("Endpoint", d.endpoint, true),
+    kvRow("Discovery", d.source),
+    kvRow("Latency / Hops", `${rttStr} / ${hopsStr}`),
+    kvRow("Ed25519 FP", d.fingerprint, true),
+    kvRow("Auth Mode", d.auth_mode),
+    kvRow("TLS", tlsStr),
+    kvRow("Writes Policy", writesStr),
+  ].join("");
+
+  const tables = Array.isArray(d.available_data) ? d.available_data : [];
+  let dataHtml;
+  if (tables.length === 0) {
+    dataHtml = '<p class="qm-insp-empty">No local user tables exposed (or remote catalog not yet cached).</p>';
+  } else {
+    const items = tables
+      .map((t) => {
+        const fq = t.schema ? `${t.schema}.${t.table}` : String(t.table || "");
+        const cols = Array.isArray(t.columns) ? t.columns.join(", ") : "";
+        const rowInfo = typeof t.row_count === "number" ? ` <span class="qm-insp-muted">(${escHtml(t.row_count)} rows)</span>` : "";
+        return `<li class="qm-insp-tbl"><div class="qm-insp-tbl-name">${escHtml(fq)}${rowInfo}</div>${
+          cols ? `<div class="qm-insp-tbl-cols">${escHtml(cols)}</div>` : ""
+        }</li>`;
+      })
+      .join("");
+    dataHtml = `<ul class="qm-insp-data-list">${items}</ul>`;
+  }
+
+  return `<div class="qm-insp-head">
+    <div>
+      <div class="qm-insp-kicker">Node</div>
+      <div class="qm-insp-title">${escHtml(title)} <span class="qm-insp-badge qm-insp-${statusCls}">${escHtml(status)}</span></div>
+    </div>
+    <button type="button" class="qm-insp-close" aria-label="Close inspector">\u00d7</button>
+  </div>
+  <div class="qm-insp-section">
+    <div class="qm-insp-sec-title">1. Node Details</div>
+    <table class="qm-insp-kv">${nodeRows}</table>
+  </div>
+  <div class="qm-insp-section">
+    <div class="qm-insp-sec-title">2. Available Data on Node (${tables.length})</div>
+    ${dataHtml}
+  </div>`;
+}
+
+export function formatEdgeInspector(d) {
+  const sep = String(d.style || "").toLowerCase() === "flow" ? "\u2192" : "\u2194";
+  const status = String(d.status || "ok").toUpperCase();
+  const statusCls = status === "BAD" ? "bad" : status === "WARN" ? "warn" : "ok";
+  const rttStr = typeof d.rtt_ms === "number" && d.rtt_ms > 0 ? `${d.rtt_ms.toFixed(1)} ms` : "\u2014";
+  const mbpsStr = typeof d.mbps === "number" && d.mbps > 0 ? `${d.mbps.toFixed(1)} Mbps` : "\u2014";
+
+  const netRows = [
+    kvRow("Endpoints", `${d.source || ""} ${sep} ${d.target || ""}`, true),
+    kvRow("Endpoint URI", d.endpoint, true),
+    kvRow("Status", status),
+    kvRow("Latency", rttStr),
+    kvRow("Throughput", mbpsStr),
+    kvRow("Discovery", d.discovery),
+    kvRow("Link Type", formatEdgeType(d.style)),
+  ].join("");
+
+  const tunnelRows = [
+    kvRow("Backend", formatTunnelBackend(d.tunnel_backend)),
+    kvRow("Secret Name", d.tunnel_name || "\u2014", true),
+    kvRow("Remote URI", d.tunnel_remote_uri || "\u2014", true),
+  ].join("");
+
+  const authRows = [
+    kvRow("Transport Security", d.transport_security),
+    kvRow("Authentication", d.authentication),
+    kvRow("Authorization", d.authorization),
+  ].join("");
+
+  return `<div class="qm-insp-head">
+    <div>
+      <div class="qm-insp-kicker">Connection</div>
+      <div class="qm-insp-title">${escHtml(d.source || "")} ${sep} ${escHtml(d.target || "")} <span class="qm-insp-badge qm-insp-${statusCls}">${escHtml(status)}</span></div>
+    </div>
+    <button type="button" class="qm-insp-close" aria-label="Close inspector">\u00d7</button>
+  </div>
+  <div class="qm-insp-section">
+    <div class="qm-insp-sec-title">1. Network Connection</div>
+    <table class="qm-insp-kv">${netRows}</table>
+  </div>
+  <div class="qm-insp-section">
+    <div class="qm-insp-sec-title">2. Tunnel</div>
+    <table class="qm-insp-kv">${tunnelRows}</table>
+  </div>
+  <div class="qm-insp-section">
+    <div class="qm-insp-sec-title">3. Authentication &amp; Authorization</div>
+    <table class="qm-insp-kv">${authRows}</table>
+  </div>`;
+}
+
 function el(name, attrs, parent) {
   const e = document.createElementNS(SVGNS, name);
   for (const [k, val] of Object.entries(attrs)) e.setAttribute(k, String(val));
@@ -57,6 +198,83 @@ function wire(g) {
   const h = parseFloat(g.getAttribute("data-qm-h")) || ph;
   const minK = fitK(w, h, pw, ph);
   let v = { k: 1, x: 0, y: 0 };
+
+  // Ensure chart host can anchor the floating/docked inspector panel
+  const host = svg.parentElement;
+  let inspector = null;
+  if (host) {
+    if (getComputedStyle(host).position === "static") {
+      host.style.position = "relative";
+    }
+    inspector = document.createElement("aside");
+    inspector.className = "qm-inspector";
+    inspector.hidden = true;
+    inspector.setAttribute("aria-live", "polite");
+    host.appendChild(inspector);
+  }
+
+  function clearSelection() {
+    svg.querySelectorAll(".qm-selected, .qm-incident").forEach((node) => {
+      node.classList.remove("qm-selected", "qm-incident");
+    });
+    if (inspector) {
+      inspector.hidden = true;
+      inspector.innerHTML = "";
+    }
+  }
+
+  function showInspector(html) {
+    if (!inspector) return;
+    inspector.innerHTML = html;
+    inspector.hidden = false;
+    const btn = inspector.querySelector(".qm-insp-close");
+    if (btn) {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        clearSelection();
+      });
+    }
+  }
+
+  function selectNode(nodeEl) {
+    clearSelection();
+    const raw = nodeEl.getAttribute("data-qm-node-detail");
+    if (!raw) return;
+    let detail;
+    try {
+      detail = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    nodeEl.classList.add("qm-selected");
+    const nid = detail.id;
+    svg.querySelectorAll("g.qm-edge").forEach((edgeEl) => {
+      if (edgeEl.getAttribute("data-edge-from") === nid || edgeEl.getAttribute("data-edge-to") === nid) {
+        edgeEl.classList.add("qm-incident");
+      }
+    });
+    showInspector(formatNodeInspector(detail));
+  }
+
+  function selectEdge(edgeEl) {
+    clearSelection();
+    const raw = edgeEl.getAttribute("data-qm-edge-detail");
+    if (!raw) return;
+    let detail;
+    try {
+      detail = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    edgeEl.classList.add("qm-selected");
+    const src = detail.source;
+    const dst = detail.target;
+    svg.querySelectorAll("g.qm-node").forEach((nodeEl) => {
+      const id = nodeEl.getAttribute("data-node");
+      if (id === src || id === dst) nodeEl.classList.add("qm-incident");
+    });
+    showInspector(formatEdgeInspector(detail));
+  }
 
   let frame = null;
   {
@@ -156,6 +374,7 @@ function wire(g) {
   };
   svg.addEventListener("pointerup", end);
   svg.addEventListener("pointercancel", end);
+
   svg.addEventListener(
     "click",
     (e) => {
@@ -163,10 +382,32 @@ function wire(g) {
         e.stopPropagation();
         e.preventDefault();
         dragged = false;
+        return;
       }
+      const nodeEl = e.target.closest?.("g.qm-node");
+      if (nodeEl && svg.contains(nodeEl)) {
+        selectNode(nodeEl);
+        return;
+      }
+      const edgeEl = e.target.closest?.("g.qm-edge");
+      if (edgeEl && svg.contains(edgeEl)) {
+        selectEdge(edgeEl);
+        return;
+      }
+      if (e.target.closest?.("g.qm-bar, g.qm-mini")) return;
+      clearSelection();
     },
     true
   );
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && inspector && !inspector.hidden) {
+        clearSelection();
+      }
+    });
+  }
+
   svg.addEventListener(
     "wheel",
     (e) => {

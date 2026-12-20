@@ -13,6 +13,9 @@
 #include "quack_mesh/invite_token.hpp"
 #include "quack_mesh/reconcile_plan.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -22,9 +25,11 @@
 #include "duckdb/common/vector_operations/ternary_executor.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
@@ -2071,12 +2076,169 @@ string InferMeshZone(const string &uri, const string &source, const string &dns_
 	return "Paired Mesh";
 }
 
+string FormatAuthModeLabel(const string &auth_mode, const string &dns_trust, const string &source,
+                           bool flat_discovery_active) {
+	if (auth_mode == "quack_oauth") {
+		return "quack_oauth";
+	}
+	if (source == "paired" || source == "lsdb") {
+		return "mesh_key (paired)";
+	}
+	if (flat_discovery_active && !dns_trust.empty() && dns_trust != "auto") {
+		return "mesh_key (" + dns_trust + ")";
+	}
+	return "mesh_key (" + (source.empty() || source == "self" ? "paired" : source) + ")";
+}
+
+string InferTunnelBackend(const string &via_tunnel, const string &source) {
+	if (via_tunnel.empty() && source != "tunnel" && source != "ssh") {
+		return "none";
+	}
+	const string low = StringUtil::Lower(via_tunnel);
+	if (source == "ssh" || low.find("ssh") != string::npos || low.find("bastion") != string::npos) {
+		return "ssh";
+	}
+	if (low.find("netbird") != string::npos || low.find("nb") != string::npos) {
+		return "netbird";
+	}
+	if (source == "tunnel" || low.find("tailscale") != string::npos || low.find("headscale") != string::npos ||
+	    low.find("ts") != string::npos) {
+		return "tailscale";
+	}
+	return "ssh";
+}
+
+string FormatTransportSecurity(bool effective_tls, bool has_ca, const string &tunnel_backend) {
+	if (tunnel_backend == "tailscale") {
+		return "Tailscale WireGuard";
+	}
+	if (tunnel_backend == "netbird") {
+		return "NetBird WireGuard";
+	}
+	if (tunnel_backend == "ssh") {
+		return "SSH tunnel";
+	}
+	if (effective_tls) {
+		return has_ca ? "TLS (CA verified)" : "TLS";
+	}
+	return "Plaintext (disable_ssl)";
+}
+
+string FormatEdgeAuthentication(const string &auth_mode, const string &dns_trust, const string &source,
+                                const string &pubkey_b64) {
+	string fp12;
+	if (!pubkey_b64.empty()) {
+		string fp;
+		if (quack_mesh::KeyFingerprintSha256FromB64Url(pubkey_b64, fp) && fp.size() >= 12) {
+			fp12 = " · fp:" + fp.substr(0, 12);
+		}
+	}
+	if (auth_mode == "quack_oauth") {
+		return "quack-oauth JWT + Ed25519" + fp12;
+	}
+	if (source == "paired" || source == "lsdb") {
+		return "Ed25519 signed envelope" + fp12 + " · paired invite";
+	}
+	if (dns_trust == "dns_txt") {
+		return "Ed25519 + DNS TXT pin" + fp12;
+	}
+	if (dns_trust == "tofu") {
+		return "Ed25519 + TOFU + cluster_token" + fp12;
+	}
+	if (dns_trust == "network") {
+		return "WireGuard ACL (network trust)" + fp12;
+	}
+	return "Ed25519 signed envelope" + fp12;
+}
+
+string FormatEdgeAuthorization(const string &auth_mode, bool writes_allowed) {
+	if (auth_mode == "quack_oauth") {
+		return "quack-oauth SQL AuthZ";
+	}
+	return writes_allowed ? "Ed25519 link-caller binding · writes enabled"
+	                      : "Ed25519 link-caller binding · read-only";
+}
+
+string FingerprintFromPubkeySafe(const string &pubkey_b64) {
+	if (pubkey_b64.empty()) {
+		return "";
+	}
+	string fp;
+	if (quack_mesh::KeyFingerprintSha256FromB64Url(pubkey_b64, fp)) {
+		return fp;
+	}
+	return "";
+}
+
+string CollectLocalAvailableDataJson(ClientContext &context) {
+	nlohmann::json arr = nlohmann::json::array();
+	auto &db_mgr = DatabaseManager::Get(*context.db);
+	for (auto &adb : db_mgr.GetDatabases()) {
+		if (!adb) {
+			continue;
+		}
+		auto &cat = adb->GetCatalog();
+		const string cat_type = StringUtil::Lower(cat.GetCatalogType());
+		if (cat_type == "mesh") {
+			continue;
+		}
+		const string db_name = StringUtil::Lower(adb->GetName().GetIdentifierName());
+		if (db_name == "system" || db_name == "temp") {
+			continue;
+		}
+		try {
+			cat.ScanSchemas(context, [&](SchemaCatalogEntry &schema_entry) {
+				const string sname = schema_entry.name.GetIdentifierName();
+				const string ls = StringUtil::Lower(sname);
+				if (ls == "_quack_mesh" || ls == "mesh_tmp" || ls == "information_schema" || ls == "pg_catalog") {
+					return;
+				}
+				schema_entry.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (entry.type != CatalogType::TABLE_ENTRY && entry.type != CatalogType::VIEW_ENTRY) {
+						return;
+					}
+					auto &tbl = entry.Cast<TableCatalogEntry>();
+					nlohmann::json cols = nlohmann::json::array();
+					for (const auto &col : tbl.GetColumns().Physical()) {
+						cols.push_back(col.Name().GetIdentifierName());
+					}
+					arr.push_back(
+					    {{"schema", sname}, {"table", tbl.name.GetIdentifierName()}, {"columns", std::move(cols)}});
+				});
+			});
+		} catch (...) {
+			// Skip unreadable/uninitialized attached catalogs cleanly without failing inspection.
+		}
+	}
+	return arr.dump();
+}
+
+std::unordered_map<string, string> CollectRemoteCachedAvailableData(ClientContext &context) {
+	std::unordered_map<string, string> out;
+	auto &db_mgr = DatabaseManager::Get(*context.db);
+	for (auto &adb : db_mgr.GetDatabases()) {
+		if (!adb) {
+			continue;
+		}
+		auto &cat = adb->GetCatalog();
+		if (StringUtil::Lower(cat.GetCatalogType()) != "mesh") {
+			continue;
+		}
+		auto &mcat = cat.Cast<MeshCatalog>();
+		out[mcat.remote_node_id] = mcat.GetCachedTablesJson();
+	}
+	return out;
+}
+
 unique_ptr<FunctionData> MeshTopologyNodesBind(ClientContext &, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE,
-	                LogicalType::INTEGER, LogicalType::VARCHAR};
-	names = {"id", "title", "mainstat", "status", "group", "lane", "story", "rtt_ms", "hops", "source"};
+	                LogicalType::INTEGER, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR};
+	names = {"id",     "title",          "mainstat",    "status",   "group",          "lane",
+	         "story",  "rtt_ms",         "hops",        "source",   "endpoint",       "fingerprint",
+	         "auth_mode", "tls",         "writes_allowed", "available_data"};
 	return CallArgsBindData::Capture(input);
 }
 
@@ -2084,11 +2246,25 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 	auto &state = GetMeshState(context);
 	auto gs = make_uniq<VectorRowsGlobalState>();
 
+	// Collect catalog metadata outside state.mu (zero network RPCs, zero nested SQL).
+	const string self_available_data = CollectLocalAvailableDataJson(context);
+	const auto remote_cached_data = CollectRemoteCachedAvailableData(context);
+	bool self_writes_allowed = false;
+	{
+		Value aw_val;
+		if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
+			self_writes_allowed = aw_val.GetValue<bool>();
+		}
+	}
+
 	std::lock_guard<std::mutex> guard(state.mu);
 	if (!state.initialized) {
 		return std::move(gs);
 	}
 	RecomputeRoutingTableLocked(state);
+
+	const bool flat_discovery_active =
+	    !state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled;
 
 	// Count hosts across self and peer links so multi-instance hosts group into "Host <host>" zones.
 	std::unordered_map<string, size_t> host_counts;
@@ -2109,13 +2285,32 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		}
 	}
 
+	auto remote_data_for = [&](const string &nid) -> string {
+		auto it = remote_cached_data.find(nid);
+		return (it != remote_cached_data.end()) ? it->second : "[]";
+	};
+
 	std::unordered_map<string, size_t> emitted_idx;
 	auto upsert_node = [&](const string &id, const string &title, const string &mainstat, const string &status,
 	                       const string &group, const string &lane, const string &story, double rtt_ms, int32_t hops,
-	                       const string &source) {
-		vector<Value> row = {Value(id),     Value(title),  Value(mainstat),     Value(status),
-		                     Value(group),  Value(lane),   Value(story),        Value::DOUBLE(rtt_ms),
-		                     Value::INTEGER(hops), Value(source)};
+	                       const string &source, const string &endpoint, const string &fingerprint,
+	                       const string &auth_mode, bool tls, bool writes_allowed, const string &available_data) {
+		vector<Value> row = {Value(id),
+		                     Value(title),
+		                     Value(mainstat),
+		                     Value(status),
+		                     Value(group),
+		                     Value(lane),
+		                     Value(story),
+		                     Value::DOUBLE(rtt_ms),
+		                     Value::INTEGER(hops),
+		                     Value(source),
+		                     Value(endpoint),
+		                     Value(fingerprint),
+		                     Value(auth_mode),
+		                     Value::BOOLEAN(tls),
+		                     Value::BOOLEAN(writes_allowed),
+		                     Value(available_data)};
 		auto it = emitted_idx.find(id);
 		if (it != emitted_idx.end()) {
 			gs->rows[it->second] = std::move(row);
@@ -2126,13 +2321,18 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 	};
 
 	// 1. Local session node (equal peer placed in its real network/host zone)
+	const string self_pub_ep = !state.advertise.empty() ? state.advertise : state.listen;
 	const string self_hp = ExtractHostPortDisplay(self_endpoint);
 	const string self_stat = self_hp.empty() ? "local" : self_hp;
 	const string self_story = self_hp.empty() ? ("This node (" + state.auth_mode + ")")
 	                                          : (self_hp + " · This node (" + state.auth_mode + ")");
 	const string self_zone = InferMeshZone(self_endpoint, "self", state.dns_domain, state.tunnel_secret,
 	                                       state.mdns_enabled, host_counts, true);
-	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", self_zone, self_story, 0.0, 0, "self");
+	const string self_fp = !state.identity_fingerprint.empty() ? state.identity_fingerprint
+	                                                           : FingerprintFromPubkeySafe(state.identity_pubkey_b64);
+	const string self_auth_mode = FormatAuthModeLabel(state.auth_mode, state.dns_trust, "self", flat_discovery_active);
+	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", self_zone, self_story, 0.0, 0, "self",
+	            self_pub_ep, self_fp, self_auth_mode, !state.disable_ssl, self_writes_allowed, self_available_data);
 
 	// 2. Direct links
 	for (const auto &kv : state.links) {
@@ -2155,7 +2355,11 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		if (!l.via_tunnel.empty()) {
 			story += " via " + l.via_tunnel;
 		}
-		upsert_node(l.peer_id, l.peer_id, mainstat, status, src, zone, story, l.rtt_ms, hops, src);
+		const string fp = FingerprintFromPubkeySafe(l.pubkey);
+		const string auth_lbl = FormatAuthModeLabel(state.auth_mode, state.dns_trust, src, flat_discovery_active);
+		const bool tls = !EffectiveLinkDisableSsl(state, l);
+		upsert_node(l.peer_id, l.peer_id, mainstat, status, src, zone, story, l.rtt_ms, hops, src, display_uri, fp,
+		            auth_lbl, tls, false, remote_data_for(l.peer_id));
 	}
 
 	// 3. Multi-hop LSDB peers not directly linked
@@ -2186,7 +2390,10 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		                                  host_counts, false);
 		const string mainstat = reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
 		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
-		upsert_node(nid, nid, mainstat, status, "lsdb", zone, story, cost, hops, "lsdb");
+		const string fp = FingerprintFromPubkeySafe(kv.second.pubkey);
+		const string auth_lbl = FormatAuthModeLabel(state.auth_mode, state.dns_trust, "lsdb", flat_discovery_active);
+		upsert_node(nid, nid, mainstat, status, "lsdb", zone, story, cost, hops, "lsdb", "", fp, auth_lbl,
+		            !state.disable_ssl, false, remote_data_for(nid));
 	}
 
 	// 3b. Reachable routed destinations referenced by a peer LSA before their own LSA arrives
@@ -2207,7 +2414,9 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		                                  host_counts, false);
 		const string mainstat = rt.reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
 		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
-		upsert_node(rt.dest, rt.dest, mainstat, status, "lsdb", zone, story, rt.cost, hops, "lsdb");
+		const string auth_lbl = FormatAuthModeLabel(state.auth_mode, state.dns_trust, "lsdb", flat_discovery_active);
+		upsert_node(rt.dest, rt.dest, mainstat, status, "lsdb", zone, story, rt.cost, hops, "lsdb", "", "", auth_lbl,
+		            !state.disable_ssl, false, remote_data_for(rt.dest));
 	}
 
 	// 4. Pending peers awaiting approval
@@ -2216,8 +2425,10 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		if (p.node_id == state.node_id || emitted_idx.count(p.node_id) != 0) {
 			continue;
 		}
+		const string fp = FingerprintFromPubkeySafe(p.pubkey);
 		upsert_node(p.node_id, p.node_id, p.status, "warn", "pending", "Pending",
-		            p.advertise_uri.empty() ? "Awaiting approval" : p.advertise_uri, 0.0, -1, "pending");
+		            p.advertise_uri.empty() ? "Awaiting approval" : p.advertise_uri, 0.0, -1, "pending",
+		            p.advertise_uri, fp, "pending approval", false, false, "[]");
 	}
 
 	// 5. Revoked nodes (always override status to 'bad')
@@ -2227,7 +2438,8 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 			continue;
 		}
 		const string reason = kv.second.empty() ? "revoked" : kv.second;
-		upsert_node(nid, nid, "REVOKED", "bad", "revoked", "Revoked", reason, 0.0, -1, "revoked");
+		upsert_node(nid, nid, "REVOKED", "bad", "revoked", "Revoked", reason, 0.0, -1, "revoked", "", "",
+		            "revoked", false, false, "[]");
 	}
 
 	// Deterministic ordering (lane, id) prevents visual layout jitter across refreshes.
@@ -2245,9 +2457,14 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 
 unique_ptr<FunctionData> MeshTopologyEdgesBind(ClientContext &, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE, LogicalType::VARCHAR,
-	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
-	names = {"source", "target", "value", "label", "style", "status", "tip"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::DOUBLE,  LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::DOUBLE,  LogicalType::DOUBLE,  LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::VARCHAR};
+	names = {"source",         "target",       "value",          "label",              "style",          "status",
+	         "tip",            "endpoint",     "rtt_ms",         "mbps",               "discovery",      "tunnel_name",
+	         "tunnel_backend", "tunnel_remote_uri", "transport_security", "authentication", "authorization"};
 	return CallArgsBindData::Capture(input);
 }
 
@@ -2256,12 +2473,24 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 	const auto &args = init_input.bind_data->Cast<CallArgsBindData>();
 	const bool include_trace = GetBoolParam(args, "include_trace", false);
 
+	bool writes_allowed = false;
+	{
+		Value aw_val;
+		if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
+			writes_allowed = aw_val.GetValue<bool>();
+		}
+	}
+
 	auto &state = GetMeshState(context);
 	auto gs = make_uniq<VectorRowsGlobalState>();
 
 	string self_id;
 	string state_catalog;
 	string trace_qid;
+	string auth_mode;
+	string dns_trust;
+	bool has_ca = false;
+	bool state_disable_ssl = true;
 	bool initialized = false;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -2272,6 +2501,10 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 		self_id = state.node_id;
 		state_catalog = state.state_catalog;
 		trace_qid = state.last_query_info.qid;
+		auth_mode = state.auth_mode;
+		dns_trust = state.dns_trust;
+		has_ca = !state.ssl_ca_file.empty();
+		state_disable_ssl = state.disable_ssl;
 
 		// 1. Direct outbound links from self
 		for (const auto &kv : state.links) {
@@ -2289,8 +2522,17 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 			if (l.failures > 0) {
 				tip += StringUtil::Format(" · failures=%d", l.failures);
 			}
+			const string tunnel_name =
+			    !l.via_tunnel.empty() ? l.via_tunnel : (src == "tunnel" ? state.tunnel_secret : "");
+			const string tunnel_backend = InferTunnelBackend(tunnel_name, src);
+			const bool eff_tls = !EffectiveLinkDisableSsl(state, l);
+			const string tsec = FormatTransportSecurity(eff_tls, has_ca, tunnel_backend);
+			const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, src, l.pubkey);
+			const string authz = FormatEdgeAuthorization(auth_mode, writes_allowed);
 			gs->rows.push_back({Value(self_id), Value(l.peer_id), Value::DOUBLE(val), Value(label),
-			                    Value(style), Value(status), Value(tip)});
+			                    Value(style), Value(status), Value(tip), Value(l.uri), Value::DOUBLE(l.rtt_ms),
+			                    Value::DOUBLE(l.mbps), Value(src), Value(tunnel_name), Value(tunnel_backend),
+			                    Value(l.remote_uri), Value(tsec), Value(authn), Value(authz)});
 		}
 
 		// 2. Peer-advertised links from LSDB
@@ -2326,8 +2568,13 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 				const double val = mbps > 0.0 ? mbps : 1.0;
 				const string status = MapLinkStateToBadge(st);
 				const string label = rtt_ms > 0.0 ? StringUtil::Format("%.1f ms · lsdb", rtt_ms) : "lsdb";
+				const string tsec = FormatTransportSecurity(!state_disable_ssl, has_ca, "none");
+				const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, "lsdb", kv.second.pubkey);
+				const string authz = FormatEdgeAuthorization(auth_mode, false);
 				gs->rows.push_back({Value(kv.first), Value(target), Value::DOUBLE(val), Value(label),
-				                    Value("solid"), Value(status), Value(uri)});
+				                    Value("solid"), Value(status), Value(uri), Value(uri), Value::DOUBLE(rtt_ms),
+				                    Value::DOUBLE(mbps), Value("lsdb"), Value(""), Value("none"), Value(""),
+				                    Value(tsec), Value(authn), Value(authz)});
 			}
 		}
 	}
@@ -2365,8 +2612,13 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 						                                        static_cast<long long>(bytes));
 						const string status = err.empty() ? "ok" : "bad";
 						const string tip = err.empty() ? ("qid=" + trace_qid) : ("qid=" + trace_qid + " err=" + err);
+						const string tsec = FormatTransportSecurity(!state_disable_ssl, has_ca, "none");
+						const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, "paired", "");
+						const string authz = FormatEdgeAuthorization(auth_mode, writes_allowed);
 						gs->rows.push_back({Value(src), Value(dst), Value::DOUBLE(static_cast<double>(bytes)),
-						                    Value(label), Value("flow"), Value(status), Value(tip)});
+						                    Value(label), Value("flow"), Value(status), Value(tip), Value(""),
+						                    Value::DOUBLE(0.0), Value::DOUBLE(0.0), Value("trace"), Value(""),
+						                    Value("none"), Value(""), Value(tsec), Value(authn), Value(authz)});
 					}
 				}
 			}

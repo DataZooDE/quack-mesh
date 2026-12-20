@@ -57,11 +57,14 @@ You can query the graph-contract views directly from SQL or pass them straight t
 ```sql
 -- check:synopsis
 -- Inspect equal peers grouped by network / host zone (e.g. 'Host 127.0.0.1', 'Local LAN (mDNS)', 'WireGuard / Tunnel', 'Pending', 'Revoked')
-SELECT id, status, "group", lane, rtt_ms, hops, story
+SELECT id, status, "group", lane, rtt_ms, hops, endpoint, auth_mode, tls, writes_allowed, available_data
 FROM mesh_topology_nodes();
 
 -- Inspect edges (pass include_trace := true to overlay active byte-flow edges)
-SELECT source, target, value, label, style, status, tip
+SELECT source, target, value, label, style, status,
+       endpoint, rtt_ms, mbps, discovery,
+       tunnel_name, tunnel_backend, tunnel_remote_uri,
+       transport_security, authentication, "authorization"
 FROM mesh_topology_edges(include_trace := true);
 ```
 
@@ -82,8 +85,12 @@ With the plugin loaded, `anofox_plot_mesh(...)` automatically:
 - displays `:port` on every node card so `127.0.0.1:19501..19525` stay distinguishable,
 - wraps lanes with >5 nodes into multi-column grids and switches to compact cards at >12 nodes,
 - declutters non-flow/non-bad edge pills at >14 edges (keeping full RTT/Mbps/source in `<title>` tooltips),
-- layers edge label pills cleanly above all edge strokes (below node cards), and
-- supports light & dark themes, `focus` + `hops` ego-graph filtering, and `assets/mesh-zoom.{js,css}`.
+- layers edge label pills cleanly above all edge strokes (below node cards),
+- supports **interactive click-to-inspect** via `assets/mesh-zoom.{js,css}` (zero `<script>`/`onclick=` inside SVG):
+  - clicking a node opens **(1) Node Details** (ID, lane, endpoint, fingerprint, auth mode, TLS, writes allowed, status, RTT, hops) and **(2) Available Data on Node** (live local tables/columns for `self`, read-only cached catalog tables for remote peers),
+  - clicking an edge (with a wide transparent hit path for easy clicking) opens **(1) Network Connection** (endpoint, RTT, bandwidth, discovery source, style/status), **(2) Tunnel** (secret name, backend, remote URI when used), and **(3) Authentication & Authorization** (transport security, auth mechanism, authorization scope),
+  - clicking empty canvas, pressing `×`, or pressing `Escape` dismisses the inspector panel, and
+- supports light & dark themes, `focus` + `hops` ego-graph filtering, and pan/zoom minimap controls.
 
 #### Rendered Output Examples
 

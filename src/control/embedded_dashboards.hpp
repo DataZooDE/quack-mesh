@@ -130,11 +130,20 @@ WHERE (COALESCE(getvariable('status_filter'), 'All') = 'All' OR status = getvari
   AND (COALESCE(getvariable('source_filter'), 'All') = 'All' OR "group" = getvariable('source_filter'))
   AND (COALESCE(hops, 0) <= CAST(COALESCE(NULLIF(getvariable('hop_radius'), ''), '99') AS INTEGER));
 
-SELECT id, title, lane, "group" AS source, status, mainstat, rtt_ms, hops, story,
-       'Selected Node Inspector'::TITLE
+SELECT id, lane, endpoint, fingerprint, auth_mode, tls, writes_allowed, available_data,
+       'Node Details & Available Data'::TITLE
 FROM mesh_topology_nodes()
 WHERE getvariable('selected') IS NULL OR id = getvariable('selected')
 ORDER BY hops NULLS LAST, id;
+
+SELECT source, target, endpoint, rtt_ms, mbps, discovery,
+       tunnel_name, tunnel_backend, tunnel_remote_uri,
+       transport_security, authentication, "authorization",
+       'Edge Connections (Network · Tunnel · AuthN/AuthZ)'::TITLE
+FROM mesh_topology_edges()
+WHERE style <> 'flow'
+  AND (getvariable('selected') IS NULL OR source = getvariable('selected') OR target = getvariable('selected'))
+ORDER BY source, target;
 
 SELECT dest, path, cost, hops, alt_path, reachable,
        'Active Routing Table'::TITLE
@@ -427,7 +436,17 @@ SELECT anofox_plot_mesh(
         'label': label,
         'style': style,
         'status': status,
-        'tip': tip
+        'tip': tip,
+        'endpoint': endpoint,
+        'rtt_ms': rtt_ms,
+        'mbps': mbps,
+        'discovery': discovery,
+        'tunnel_name': tunnel_name,
+        'tunnel_backend': tunnel_backend,
+        'tunnel_remote_uri': tunnel_remote_uri,
+        'transport_security': transport_security,
+        'authentication': authentication,
+        'authorization': "authorization"
     }) FROM mesh_topology_edges()),
     focus  := getvariable('selected'),
     hops   := CAST(COALESCE(NULLIF(getvariable('hop_radius'), ''), '2') AS INTEGER),
@@ -438,11 +457,20 @@ FROM mesh_topology_nodes() n
 WHERE (COALESCE(getvariable('status_filter'), 'All') = 'All' OR n.status = getvariable('status_filter'))
   AND (COALESCE(getvariable('source_filter'), 'All') = 'All' OR n."group" = getvariable('source_filter'));
 
-SELECT id, title, lane, "group" AS source, status, mainstat, rtt_ms, hops, story,
-       'Selected Node Inspector'::TITLE
+SELECT id, lane, endpoint, fingerprint, auth_mode, tls, writes_allowed, available_data,
+       'Node Details & Available Data'::TITLE
 FROM mesh_topology_nodes()
 WHERE getvariable('selected') IS NULL OR id = getvariable('selected')
 ORDER BY hops NULLS LAST, id;
+
+SELECT source, target, endpoint, rtt_ms, mbps, discovery,
+       tunnel_name, tunnel_backend, tunnel_remote_uri,
+       transport_security, authentication, "authorization",
+       'Edge Connections (Network · Tunnel · AuthN/AuthZ)'::TITLE
+FROM mesh_topology_edges()
+WHERE style <> 'flow'
+  AND (getvariable('selected') IS NULL OR source = getvariable('selected') OR target = getvariable('selected'))
+ORDER BY source, target;
 
 SELECT dest, path, cost, hops, alt_path, reachable,
        'Active Routing Table'::TITLE

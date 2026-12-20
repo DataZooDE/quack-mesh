@@ -75,8 +75,8 @@ Never overwrites an explicitly paired link (`source = 'paired'`).
 
 Graph-contract table functions compatible with `anofox-visualization` (`::DIAGRAM`, `::EDGES`, `anofox_plot_diagram`, and `anofox_plot_mesh`). Sorted deterministically by `(lane, id)` and `(source, target, style)` with `host:port` included in `story`/`tip`. Every active node is represented as an equal peer grouped by its network/host zone in `lane` (`Host <host>`, `Local LAN (mDNS)`, `WireGuard / Tunnel`, `SSH Tunnel`, `DNS · <domain>`, `Paired Mesh`, `Pending`, `Revoked`) — `self` is marked only by `source = 'self'` / `"group" = 'self'`, never a hierarchy tier.
 
-- **`mesh_topology_nodes()`** returns: `id VARCHAR, title VARCHAR, mainstat VARCHAR, status VARCHAR, "group" VARCHAR, lane VARCHAR, story VARCHAR, rtt_ms DOUBLE, hops INTEGER, source VARCHAR`
-- **`mesh_topology_edges(include_trace := BOOLEAN)`** (default `false`) returns: `source VARCHAR, target VARCHAR, value DOUBLE, label VARCHAR, style VARCHAR, status VARCHAR, tip VARCHAR` (overlays active `mesh_trace()` edges with `style = 'flow'` when `include_trace := true`).
+- **`mesh_topology_nodes()`** returns: `id VARCHAR, title VARCHAR, mainstat VARCHAR, status VARCHAR, "group" VARCHAR, lane VARCHAR, story VARCHAR, rtt_ms DOUBLE, hops INTEGER, source VARCHAR, endpoint VARCHAR, fingerprint VARCHAR, auth_mode VARCHAR, tls BOOLEAN, writes_allowed BOOLEAN, available_data VARCHAR` (`available_data` is a JSON array `[{"schema":...,"table":...,"columns":[...]}]` — live local user catalog scan for `self`, read-only cached `MeshCatalog` tables for remote peers, zero network RPCs).
+- **`mesh_topology_edges(include_trace := BOOLEAN)`** (default `false`) returns: `source VARCHAR, target VARCHAR, value DOUBLE, label VARCHAR, style VARCHAR, status VARCHAR, tip VARCHAR, endpoint VARCHAR, rtt_ms DOUBLE, mbps DOUBLE, discovery VARCHAR, tunnel_name VARCHAR, tunnel_backend VARCHAR, tunnel_remote_uri VARCHAR, transport_security VARCHAR, authentication VARCHAR, "authorization" VARCHAR` (overlays active `mesh_trace()` edges with `style = 'flow'` when `include_trace := true`).
 
 ---
 

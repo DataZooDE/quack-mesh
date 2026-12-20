@@ -42,10 +42,16 @@ INSERT INTO _quack_mesh.trace_local (qid, attempt, hop, node_id, role, peer_in, 
 VALUES ('q-trace-1', 1, 0, 'hub', 'coordinator', '', 'region', 1000, 1010, 1050, 4000, 80000, '');
 
 statement ok
+CREATE SCHEMA IF NOT EXISTS sap;
+
+statement ok
+CREATE TABLE IF NOT EXISTS sap.mara (matnr VARCHAR, maktx VARCHAR);
+
+statement ok
 CALL mesh_up();
 
 # ---------------------------------------------------------------------------
-# 2. mesh_topology_nodes() graph contract
+# 2. mesh_topology_nodes() graph contract + Node & Available Data details
 # ---------------------------------------------------------------------------
 query TTTTIT
 SELECT id, status, "group", lane, hops, source
@@ -58,6 +64,20 @@ old_node	bad	revoked	Revoked	-1	revoked
 plant_17	ok	lsdb	Paired Mesh	2	lsdb
 plant_18	warn	pending	Pending	-1	pending
 region	ok	paired	Paired Mesh	1	paired
+
+query TTTTTT
+SELECT id, endpoint, (length(fingerprint) > 10)::VARCHAR, auth_mode, tls::VARCHAR, writes_allowed::VARCHAR
+FROM mesh_topology_nodes()
+WHERE id = 'hub';
+----
+hub	quack:hub.internal:19501	true	mesh_key (paired)	false	false
+
+query T
+SELECT (available_data LIKE '%"schema":"sap"%' AND available_data LIKE '%"table":"mara"%' AND available_data LIKE '%"matnr"%')::VARCHAR
+FROM mesh_topology_nodes()
+WHERE id = 'hub';
+----
+true
 
 # ---------------------------------------------------------------------------
 # 3. mesh_topology_edges() and include_trace := true overlay
@@ -80,6 +100,18 @@ WHERE style = 'flow'
 ORDER BY source, target;
 ----
 hub	region	flow	80000.0
+
+query TTRRTTTTTT
+SELECT source, target, round(rtt_ms, 1), round(mbps, 1), discovery,
+       COALESCE(NULLIF(tunnel_name, ''), '-'), tunnel_backend,
+       COALESCE(NULLIF(tunnel_remote_uri, ''), '-'), transport_security,
+       (authentication <> '' AND "authorization" <> '')::VARCHAR
+FROM mesh_topology_edges()
+WHERE source = 'hub'
+ORDER BY target;
+----
+hub	bastion_peer	45.0	50.0	tunnel	ssh_prod	ssh	quack:bastion.internal:19509	SSH tunnel	true
+hub	region	12.4	250.0	paired	-	none	-	Plaintext (disable_ssl)	true
 
 # ---------------------------------------------------------------------------
 # 4. mesh_visualize*() validation and MESH_VIZ_EXTENSION_MISSING

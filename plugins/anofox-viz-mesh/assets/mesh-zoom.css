@@ -1,4 +1,4 @@
-/* quack-mesh topology pan/zoom controls, minimap, and hover polish. */
+/* quack-mesh topology pan/zoom controls, minimap, hover polish, and click inspector. */
 svg.qm-zoomable { cursor: grab; touch-action: none; }
 svg.qm-zoomable.qm-panning { cursor: grabbing; }
 g[data-qm-far] .qm-s { display: none; }
@@ -9,5 +9,63 @@ g[data-qm-far] .qm-s { display: none; }
 .qm-btn rect { fill: var(--ax-card, #FFFDF5); stroke: var(--ax-line, #1A1A1A); stroke-width: 1; }
 .qm-btn text { font: 600 13px system-ui, -apple-system, sans-serif; fill: var(--ax-ink, #1A1A1A); pointer-events: none; }
 .qm-btn:hover rect, .qm-btn:focus rect { stroke: var(--ax-accent, #E65100); }
-g[data-node] { cursor: pointer; }
-g[data-node]:hover rect.qm-card { stroke-width: 2.8; }
+
+/* Node & edge clickability + selection highlights */
+g.qm-node, g[data-node] { cursor: pointer; }
+g.qm-node:hover rect.qm-card, g[data-node]:hover rect.qm-card { stroke-width: 2.8; }
+g.qm-node.qm-selected rect.qm-card { stroke: var(--ax-accent, #E65100); stroke-width: 3.2; }
+g.qm-node.qm-incident rect.qm-card { stroke: var(--ax-accent, #E65100); stroke-width: 2.4; }
+g.qm-edge { cursor: pointer; }
+g.qm-edge path.qm-edge-hit { pointer-events: stroke; }
+g.qm-edge:hover path.qm-edge-line { stroke-width: 3.4; opacity: 1; }
+g.qm-edge.qm-selected path.qm-edge-line { stroke: var(--ax-accent, #E65100); stroke-width: 3.8; opacity: 1; }
+g.qm-edge.qm-incident path.qm-edge-line { opacity: 1; stroke-width: 2.8; }
+
+/* Docked / floating inspector panel (theme-aware via --ax-* CSS vars) */
+.qm-inspector {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  width: min(360px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow-y: auto;
+  z-index: 20;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--ax-card, #FFFDF5);
+  color: var(--ax-ink, #1A1A1A);
+  border: 1.5px solid var(--ax-line, #1A1A1A);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  font: 12px/1.45 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+}
+.qm-inspector[hidden] { display: none; }
+.qm-insp-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 10px; }
+.qm-insp-kicker { font-size: 10px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ax-muted, #5C5546); }
+.qm-insp-title { font-size: 14px; font-weight: 700; display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.qm-insp-close {
+  border: 1px solid var(--ax-line, #1A1A1A);
+  background: transparent;
+  color: var(--ax-ink, #1A1A1A);
+  border-radius: 6px;
+  width: 24px;
+  height: 24px;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.qm-insp-close:hover { border-color: var(--ax-accent, #E65100); color: var(--ax-accent, #E65100); }
+.qm-insp-badge { font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px; }
+.qm-insp-ok { background: #D1FAE5; color: #065F46; }
+.qm-insp-warn { background: #FEF3C7; color: #92400E; }
+.qm-insp-bad { background: #FEE2E2; color: #991B1B; }
+.qm-insp-section { margin-top: 10px; padding-top: 8px; border-top: 1px solid rgba(128, 128, 128, 0.25); }
+.qm-insp-sec-title { font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ax-muted, #5C5546); margin-bottom: 5px; }
+.qm-insp-kv { width: 100%; border-collapse: collapse; }
+.qm-insp-kv th { text-align: left; font-weight: 600; color: var(--ax-muted, #5C5546); padding: 2px 8px 2px 0; vertical-align: top; white-space: nowrap; width: 38%; }
+.qm-insp-kv td { padding: 2px 0; word-break: break-word; }
+.qm-insp-mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
+.qm-insp-data-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.qm-insp-tbl { padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(128, 128, 128, 0.25); background: rgba(128, 128, 128, 0.06); }
+.qm-insp-tbl-name { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 700; font-size: 11.5px; }
+.qm-insp-tbl-cols { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--ax-muted, #5C5546); margin-top: 2px; }
+.qm-insp-empty, .qm-insp-muted { color: var(--ax-muted, #5C5546); font-size: 11px; margin: 0; }
