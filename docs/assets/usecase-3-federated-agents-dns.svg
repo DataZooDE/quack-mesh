@@ -1,0 +1,283 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="552" viewBox="0 0 1220 552" data-theme="light" data-variant="light"><rect width="1220" height="552" fill="#f4f5f7"/><rect x="16.0" y="16.0" width="1188.0" height="520.0" rx="6" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/><svg x="16.0" y="16.0" width="1188" height="520" viewBox="0 0 1188 520"><text x="14" y="20" font-family="&#39;Hanken Grotesk&#39;,system-ui,-apple-system,&#39;Segoe UI&#39;,sans-serif" font-size="14" font-weight="700" fill="#0a0a0a"></text><g transform="translate(0,26)"><svg xmlns="http://www.w3.org/2000/svg" width="1188" height="494" viewBox="0 0 1188 494"><defs><pattern id="qm-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#E5D9B6" opacity="0.45"/></pattern><marker id="qm-dot-solid" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#475569"/></marker><marker id="qm-dot-dashed" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#F59E0B"/></marker><marker id="qm-dot-bad" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#C62828"/></marker><marker id="qm-arrow-flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 1 L9.5 5 L0 9 Z" fill="#E65100"/></marker></defs><rect x="0.5" y="0.5" width="1187.0" height="493.0" rx="10" fill="#FFF8E1" stroke="#E0D4B0" stroke-width="1"/><rect x="1" y="1" width="1186.0" height="492.0" rx="10" fill="url(#qm-dots)" opacity="0.75"/><rect x="18" y="14" width="8" height="22" rx="3" fill="#FDD835"/><text x="34" y="29.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="15" font-weight="700" fill="#0a0a0a">quack-mesh Topology</text><text x="1170.0" y="29" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" fill="#6b7280">7 nodes · 11 links · 1 flow</text><g data-qm-mesh="1" data-qm-w="1000" data-qm-h="246"><g transform="translate(94.0 125.0) scale(1.0000)"><rect data-zone="DNS · agents.svc.cluster.local" x="0.0" y="0.0" width="464.0" height="246.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1.2"/><rect x="12.0" y="8.0" width="440.0" height="19" rx="9.5" fill="#EFE2B8" fill-opacity="1"/><text x="232.0" y="21.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#6b7280">DNS · agents.svc.cluster.local (4)</text><rect data-zone="DNS · domains.tail12345.ts.net" x="536.0" y="0.0" width="464.0" height="246.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1.2"/><rect x="548.0" y="8.0" width="440.0" height="19" rx="9.5" fill="#EFE2B8" fill-opacity="1"/><text x="768.0" y="21.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#6b7280">DNS · domains.tail12345.ts.net (3)</text><g class="qm-edge" data-edge="planner-agent--forecast-agent" data-edge-style="solid" data-edge-from="planner-agent" data-edge-to="forecast-agent" data-qm-edge-detail="{&quot;source&quot;:&quot;planner-agent&quot;,&quot;target&quot;:&quot;forecast-agent&quot;,&quot;label&quot;:&quot;1.8ms · DNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.11:9494&quot;,&quot;rtt_ms&quot;:1.8,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;dns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Lazy K8s CoreDNS resolution (0 B/s idle gossip)&quot;}" role="button" tabindex="0"><title>planner-agent ↔ forecast-agent 
+Endpoint: quack:10.30.1.11:9494 
+RTT: 1.8 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.8ms · DNS 
+Lazy K8s CoreDNS resolution (0 B/s idle gossip)</title><path class="qm-edge-line" d="M343.0 144.0 C343.0 124.0 343.0 140.0 343.0 120.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M343.0 144.0 C343.0 124.0 343.0 140.0 343.0 120.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="planner-agent--inventory-agent" data-edge-style="solid" data-edge-from="planner-agent" data-edge-to="inventory-agent" data-qm-edge-detail="{&quot;source&quot;:&quot;planner-agent&quot;,&quot;target&quot;:&quot;inventory-agent&quot;,&quot;label&quot;:&quot;2.1ms · DNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.12:9494&quot;,&quot;rtt_ms&quot;:2.1,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;dns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + dns_txt key pin&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Lazy K8s CoreDNS resolution (dns_txt pinned)&quot;}" role="button" tabindex="0"><title>planner-agent ↔ inventory-agent 
+Endpoint: quack:10.30.1.12:9494 
+RTT: 2.1 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.1ms · DNS 
+Lazy K8s CoreDNS resolution (dns_txt pinned)</title><path class="qm-edge-line" d="M244.0 185.0 C224.0 185.0 240.0 185.0 220.0 185.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M244.0 185.0 C224.0 185.0 240.0 185.0 220.0 185.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="forecast-agent--audit-agent" data-edge-style="solid" data-edge-from="forecast-agent" data-edge-to="audit-agent" data-qm-edge-detail="{&quot;source&quot;:&quot;forecast-agent&quot;,&quot;target&quot;:&quot;audit-agent&quot;,&quot;label&quot;:&quot;1.5ms · DNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.13:9494&quot;,&quot;rtt_ms&quot;:1.5,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;dns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Peer-to-peer CoreDNS link&quot;}" role="button" tabindex="0"><title>forecast-agent ↔ audit-agent 
+Endpoint: quack:10.30.1.13:9494 
+RTT: 1.5 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.5ms · DNS 
+Peer-to-peer CoreDNS link</title><path class="qm-edge-line" d="M244.0 79.0 C224.0 79.0 240.0 79.0 220.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M244.0 79.0 C224.0 79.0 240.0 79.0 220.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="inventory-agent--audit-agent" data-edge-style="solid" data-edge-from="inventory-agent" data-edge-to="audit-agent" data-qm-edge-detail="{&quot;source&quot;:&quot;inventory-agent&quot;,&quot;target&quot;:&quot;audit-agent&quot;,&quot;label&quot;:&quot;1.6ms · DNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.13:9494&quot;,&quot;rtt_ms&quot;:1.6,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;dns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Peer-to-peer CoreDNS link&quot;}" role="button" tabindex="0"><title>inventory-agent ↔ audit-agent 
+Endpoint: quack:10.30.1.13:9494 
+RTT: 1.6 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.6ms · DNS 
+Peer-to-peer CoreDNS link</title><path class="qm-edge-line" d="M121.0 144.0 C121.0 124.0 121.0 140.0 121.0 120.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M121.0 144.0 C121.0 124.0 121.0 140.0 121.0 120.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="planner-agent--supply-chain" data-edge-style="solid" data-edge-from="planner-agent" data-edge-to="supply-chain" data-qm-edge-detail="{&quot;source&quot;:&quot;planner-agent&quot;,&quot;target&quot;:&quot;supply-chain&quot;,&quot;label&quot;:&quot;7.2ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.11:9494&quot;,&quot;rtt_ms&quot;:7.2,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Flat MagicDNS SRV link to supply-chain catalog&quot;}" role="button" tabindex="0"><title>planner-agent ↔ supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 7.2 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+7.2ms · SRV 
+Flat MagicDNS SRV link to supply-chain catalog</title><path class="qm-edge-line" d="M442.0 185.0 C494.2 185.0 505.8 185.0 558.0 185.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M442.0 185.0 C494.2 185.0 505.8 185.0 558.0 185.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="forecast-agent--finance-db" data-edge-style="solid" data-edge-from="forecast-agent" data-edge-to="finance-db" data-qm-edge-detail="{&quot;source&quot;:&quot;forecast-agent&quot;,&quot;target&quot;:&quot;finance-db&quot;,&quot;label&quot;:&quot;8.4ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.10:9494&quot;,&quot;rtt_ms&quot;:8.4,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Flat MagicDNS SRV link to finance catalog&quot;}" role="button" tabindex="0"><title>forecast-agent ↔ finance-db 
+Endpoint: quack:100.64.9.10:9494 
+RTT: 8.4 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+8.4ms · SRV 
+Flat MagicDNS SRV link to finance catalog</title><path class="qm-edge-line" d="M442.0 79.0 C494.2 79.0 505.8 79.0 558.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M442.0 79.0 C494.2 79.0 505.8 79.0 558.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="planner-agent--finance-db" data-edge-style="solid" data-edge-from="planner-agent" data-edge-to="finance-db" data-qm-edge-detail="{&quot;source&quot;:&quot;planner-agent&quot;,&quot;target&quot;:&quot;finance-db&quot;,&quot;label&quot;:&quot;8.9ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.10:9494&quot;,&quot;rtt_ms&quot;:8.9,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Flat MagicDNS SRV link to finance catalog&quot;}" role="button" tabindex="0"><title>planner-agent ↔ finance-db 
+Endpoint: quack:100.64.9.10:9494 
+RTT: 8.9 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+8.9ms · SRV 
+Flat MagicDNS SRV link to finance catalog</title><path class="qm-edge-line" d="M442.0 185.0 C494.2 185.0 505.8 79.0 558.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M442.0 185.0 C494.2 185.0 505.8 79.0 558.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="finance-db--supply-chain" data-edge-style="solid" data-edge-from="finance-db" data-edge-to="supply-chain" data-qm-edge-detail="{&quot;source&quot;:&quot;finance-db&quot;,&quot;target&quot;:&quot;supply-chain&quot;,&quot;label&quot;:&quot;2.0ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.11:9494&quot;,&quot;rtt_ms&quot;:2.0,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Intra-tailnet domain peer link&quot;}" role="button" tabindex="0"><title>finance-db ↔ supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 2.0 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+2.0ms · SRV 
+Intra-tailnet domain peer link</title><path class="qm-edge-line" d="M657.0 120.0 C657.0 140.0 657.0 124.0 657.0 144.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M657.0 120.0 C657.0 140.0 657.0 124.0 657.0 144.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="finance-db--quality-lims" data-edge-style="solid" data-edge-from="finance-db" data-edge-to="quality-lims" data-qm-edge-detail="{&quot;source&quot;:&quot;finance-db&quot;,&quot;target&quot;:&quot;quality-lims&quot;,&quot;label&quot;:&quot;2.4ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.12:9494&quot;,&quot;rtt_ms&quot;:2.4,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + dns_txt key pin&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Intra-tailnet domain peer link&quot;}" role="button" tabindex="0"><title>finance-db ↔ quality-lims 
+Endpoint: quack:100.64.9.12:9494 
+RTT: 2.4 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.4ms · SRV 
+Intra-tailnet domain peer link</title><path class="qm-edge-line" d="M756.0 79.0 C776.0 79.0 760.0 79.0 780.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M756.0 79.0 C776.0 79.0 760.0 79.0 780.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="supply-chain--quality-lims" data-edge-style="solid" data-edge-from="supply-chain" data-edge-to="quality-lims" data-qm-edge-detail="{&quot;source&quot;:&quot;supply-chain&quot;,&quot;target&quot;:&quot;quality-lims&quot;,&quot;label&quot;:&quot;2.8ms · SRV&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.12:9494&quot;,&quot;rtt_ms&quot;:2.8,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;srv&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + dns_txt key pin&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Intra-tailnet domain peer link&quot;}" role="button" tabindex="0"><title>supply-chain ↔ quality-lims 
+Endpoint: quack:100.64.9.12:9494 
+RTT: 2.8 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.8ms · SRV 
+Intra-tailnet domain peer link</title><path class="qm-edge-line" d="M756.0 185.0 C776.0 185.0 760.0 79.0 780.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M756.0 185.0 C776.0 185.0 760.0 79.0 780.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="planner-agent--supply-chain" data-edge-style="flow" data-edge-from="planner-agent" data-edge-to="supply-chain" data-qm-edge-detail="{&quot;source&quot;:&quot;planner-agent&quot;,&quot;target&quot;:&quot;supply-chain&quot;,&quot;label&quot;:&quot;2,400r · 52KB&quot;,&quot;style&quot;:&quot;flow&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.11:9494&quot;,&quot;rtt_ms&quot;:7.2,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;trace&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;WireGuard (MagicDNS)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Active lazy pre-bind join against supply-chain.erp.stock&quot;}" role="button" tabindex="0"><title>planner-agent → supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 7.2 ms 
+800.0 Mbps 
+Discovery: trace 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+2,400r · 52KB 
+Active lazy pre-bind join against supply-chain.erp.stock</title><path d="M442.0 180.0 C494.2 180.0 505.8 180.0 558.0 180.0" fill="none" stroke="#E65100" stroke-width="10.1" opacity="0.20" stroke-linecap="round"/><path class="qm-edge-line" d="M442.0 180.0 C494.2 180.0 505.8 180.0 558.0 180.0" fill="none" stroke="#E65100" stroke-width="5.1" opacity="0.96" stroke-linecap="round" marker-end="url(#qm-arrow-flow)"/><path class="qm-edge-hit" d="M442.0 180.0 C494.2 180.0 505.8 180.0 558.0 180.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-s" data-edge-label="planner-agent->forecast-agent"><title>planner-agent ↔ forecast-agent 
+Endpoint: quack:10.30.1.11:9494 
+RTT: 1.8 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.8ms · DNS 
+Lazy K8s CoreDNS resolution (0 B/s idle gossip)</title><rect x="304.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="343.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">1.8ms · DNS</text></g><g class="qm-s" data-edge-label="planner-agent->inventory-agent"><title>planner-agent ↔ inventory-agent 
+Endpoint: quack:10.30.1.12:9494 
+RTT: 2.1 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.1ms · DNS 
+Lazy K8s CoreDNS resolution (dns_txt pinned)</title><rect x="193.0" y="228.0" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="232.0" y="239.7" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">2.1ms · DNS</text></g><g class="qm-s" data-edge-label="forecast-agent->audit-agent"><title>forecast-agent ↔ audit-agent 
+Endpoint: quack:10.30.1.13:9494 
+RTT: 1.5 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.5ms · DNS 
+Peer-to-peer CoreDNS link</title><rect x="193.0" y="122.0" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="232.0" y="133.7" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">1.5ms · DNS</text></g><g class="qm-s" data-edge-label="inventory-agent->audit-agent"><title>inventory-agent ↔ audit-agent 
+Endpoint: quack:10.30.1.13:9494 
+RTT: 1.6 ms 
+1000.0 Mbps 
+Discovery: dns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+1.6ms · DNS 
+Peer-to-peer CoreDNS link</title><rect x="82.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="121.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">1.6ms · DNS</text></g><g class="qm-s" data-edge-label="planner-agent->supply-chain"><title>planner-agent ↔ supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 7.2 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+7.2ms · SRV 
+Flat MagicDNS SRV link to supply-chain catalog</title><rect x="461.0" y="176.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="500.0" y="188.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">7.2ms · SRV</text></g><g class="qm-s" data-edge-label="forecast-agent->finance-db"><title>forecast-agent ↔ finance-db 
+Endpoint: quack:100.64.9.10:9494 
+RTT: 8.4 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+8.4ms · SRV 
+Flat MagicDNS SRV link to finance catalog</title><rect x="461.0" y="70.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="500.0" y="82.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">8.4ms · SRV</text></g><g class="qm-s" data-edge-label="planner-agent->finance-db"><title>planner-agent ↔ finance-db 
+Endpoint: quack:100.64.9.10:9494 
+RTT: 8.9 ms 
+800.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+8.9ms · SRV 
+Flat MagicDNS SRV link to finance catalog</title><rect x="461.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="500.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">8.9ms · SRV</text></g><g class="qm-s" data-edge-label="finance-db->supply-chain"><title>finance-db ↔ supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 2.0 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+2.0ms · SRV 
+Intra-tailnet domain peer link</title><rect x="618.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="657.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">2.0ms · SRV</text></g><g class="qm-s" data-edge-label="finance-db->quality-lims"><title>finance-db ↔ quality-lims 
+Endpoint: quack:100.64.9.12:9494 
+RTT: 2.4 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.4ms · SRV 
+Intra-tailnet domain peer link</title><rect x="729.0" y="122.0" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="768.0" y="133.7" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">2.4ms · SRV</text></g><g class="qm-s" data-edge-label="supply-chain->quality-lims"><title>supply-chain ↔ quality-lims 
+Endpoint: quack:100.64.9.12:9494 
+RTT: 2.8 ms 
+1000.0 Mbps 
+Discovery: srv 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + dns_txt key pin 
+AuthZ: Ed25519 link-caller binding · read-only 
+2.8ms · SRV 
+Intra-tailnet domain peer link</title><rect x="729.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="768.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">2.8ms · SRV</text></g><g class="qm-s" data-edge-label="planner-agent->supply-chain"><title>planner-agent → supply-chain 
+Endpoint: quack:100.64.9.11:9494 
+RTT: 7.2 ms 
+800.0 Mbps 
+Discovery: trace 
+Transport: WireGuard (MagicDNS) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+2,400r · 52KB 
+Active lazy pre-bind join against supply-chain.erp.stock</title><rect x="455.0" y="171.5" width="90.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E65100" stroke-width="1.1"/><text x="500.0" y="183.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#E65100">2,400r · 52KB</text></g><g class="qm-node" data-node="audit-agent" data-x="audit-agent" data-series="audit-agent" data-xtext="audit-agent" data-qm-node-detail="{&quot;id&quot;:&quot;audit-agent&quot;,&quot;title&quot;:&quot;audit-agent&quot;,&quot;zone&quot;:&quot;DNS · agents.svc.cluster.local&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;dns&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.13:9494&quot;,&quot;rtt_ms&quot;:2.4,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;dd04e5f607080904&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Audit agent · K8s CoreDNS · read-only · quack:10.30.1.13:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;audit&quot;,&quot;table&quot;:&quot;queries&quot;,&quot;columns&quot;:[&quot;query_id&quot;,&quot;caller&quot;,&quot;rows&quot;]}]}" role="button" tabindex="0"><title>audit-agent (audit-agent)
+Endpoint: quack:10.30.1.13:9494
+Zone: DNS · agents.svc.cluster.local · Status: ok
+Source: dns
+Metric: 2.4 ms
+RTT: 2.4 ms
+Hops: 1
+Fingerprint: dd04e5f607080904
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: audit.queries
+Audit agent · K8s CoreDNS · read-only · quack:10.30.1.13:9494</title><rect x="24.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="22.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="34.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="45.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 58.5 V67.5 C38.8 69.9 51.2 69.9 51.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 63.0 C38.8 65.4 51.2 65.4 51.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="208.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="63.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">audit-agent</text><text class="qm-s" x="63.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">audit-agent :9494</text><line x1="32.0" y1="86.0" x2="210.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="32.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">2.4 ms</text><rect x="177.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#1565C0"/><text x="194.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">DNS</text></g><g class="qm-node" data-node="finance-db" data-x="finance-db" data-series="finance-db" data-xtext="finance-db" data-qm-node-detail="{&quot;id&quot;:&quot;finance-db&quot;,&quot;title&quot;:&quot;finance-db&quot;,&quot;zone&quot;:&quot;DNS · domains.tail12345.ts.net&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;srv&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.10:9494&quot;,&quot;rtt_ms&quot;:8.4,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;ee05f60708091005&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Finance domain catalog · Tailscale MagicDNS SRV · quack:100.64.9.10:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;fin&quot;,&quot;table&quot;:&quot;gl_summary&quot;,&quot;columns&quot;:[&quot;account&quot;,&quot;period&quot;,&quot;amount&quot;]}]}" role="button" tabindex="0"><title>finance-db (finance-db)
+Endpoint: quack:100.64.9.10:9494
+Zone: DNS · domains.tail12345.ts.net · Status: ok
+Source: srv
+Metric: 8.4 ms
+RTT: 8.4 ms
+Hops: 1
+Fingerprint: ee05f60708091005
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: fin.gl_summary
+Finance domain catalog · Tailscale MagicDNS SRV · quack:100.64.9.10:9494</title><rect x="560.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="558.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="570.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="581.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 58.5 V67.5 C574.8 69.9 587.2 69.9 587.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 63.0 C574.8 65.4 587.2 65.4 587.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="744.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="599.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">finance-db</text><text class="qm-s" x="599.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">finance-db :9494</text><line x1="568.0" y1="86.0" x2="746.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="568.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">8.4 ms</text><rect x="713.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#283593"/><text x="730.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">SRV</text></g><g class="qm-node" data-node="forecast-agent" data-x="forecast-agent" data-series="forecast-agent" data-xtext="forecast-agent" data-qm-node-detail="{&quot;id&quot;:&quot;forecast-agent&quot;,&quot;title&quot;:&quot;forecast-agent&quot;,&quot;zone&quot;:&quot;DNS · agents.svc.cluster.local&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;dns&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.11:9494&quot;,&quot;rtt_ms&quot;:1.8,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;bb02c3d4e5f60702&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Forecast agent · anofox_forecast · K8s CoreDNS · quack:10.30.1.11:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;fcst&quot;,&quot;table&quot;:&quot;demand&quot;,&quot;columns&quot;:[&quot;sku&quot;,&quot;week&quot;,&quot;yhat&quot;,&quot;p95&quot;]}]}" role="button" tabindex="0"><title>forecast-agent (forecast-agent)
+Endpoint: quack:10.30.1.11:9494
+Zone: DNS · agents.svc.cluster.local · Status: ok
+Source: dns
+Metric: 1.8 ms
+RTT: 1.8 ms
+Hops: 1
+Fingerprint: bb02c3d4e5f60702
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: fcst.demand
+Forecast agent · anofox_forecast · K8s CoreDNS · quack:10.30.1.11:9494</title><rect x="246.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="244.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="256.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="267.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M260.8 58.5 V67.5 C260.8 69.9 273.2 69.9 273.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M260.8 63.0 C260.8 65.4 273.2 65.4 273.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="430.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="285.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">forecast-agent</text><text class="qm-s" x="285.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">forecast-agent :9494</text><line x1="254.0" y1="86.0" x2="432.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="254.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">1.8 ms</text><rect x="399.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#1565C0"/><text x="416.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">DNS</text></g><g class="qm-node" data-node="inventory-agent" data-x="inventory-agent" data-series="inventory-agent" data-xtext="inventory-agent" data-qm-node-detail="{&quot;id&quot;:&quot;inventory-agent&quot;,&quot;title&quot;:&quot;inventory-agent&quot;,&quot;zone&quot;:&quot;DNS · agents.svc.cluster.local&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;dns&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.12:9494&quot;,&quot;rtt_ms&quot;:2.1,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;cc03d4e5f6070803&quot;,&quot;auth_mode&quot;:&quot;dns_txt&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Inventory agent · K8s CoreDNS · dns_txt pin · quack:10.30.1.12:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;inv&quot;,&quot;table&quot;:&quot;reorder&quot;,&quot;columns&quot;:[&quot;sku&quot;,&quot;qty&quot;,&quot;urgency&quot;]}]}" role="button" tabindex="0"><title>inventory-agent (inventory-agent)
+Endpoint: quack:10.30.1.12:9494
+Zone: DNS · agents.svc.cluster.local · Status: ok
+Source: dns
+Metric: 2.1 ms
+RTT: 2.1 ms
+Hops: 1
+Fingerprint: cc03d4e5f6070803
+Auth: dns_txt
+TLS: enabled
+Writes: read-only
+Data: inv.reorder
+Inventory agent · K8s CoreDNS · dns_txt pin · quack:10.30.1.12:9494</title><rect x="24.5" y="147.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="22.0" y="144.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="34.0" y="158.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="45.0" cy="164.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 164.5 V173.5 C38.8 175.9 51.2 175.9 51.2 173.5 V164.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 169.0 C38.8 171.4 51.2 171.4 51.2 169.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="208.0" cy="159.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="63.0" y="168.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">inventory-agent</text><text class="qm-s" x="63.0" y="181.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">inventory-agent :9494</text><line x1="32.0" y1="192.0" x2="210.0" y2="192.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="32.0" y="211.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">2.1 ms</text><rect x="177.0" y="199.0" width="34.0" height="16.5" rx="4.5" fill="#1565C0"/><text x="194.0" y="210.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">DNS</text></g><g class="qm-node" data-node="planner-agent" data-x="planner-agent" data-series="planner-agent" data-xtext="planner-agent" data-qm-node-detail="{&quot;id&quot;:&quot;planner-agent&quot;,&quot;title&quot;:&quot;planner-agent&quot;,&quot;zone&quot;:&quot;DNS · agents.svc.cluster.local&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;self&quot;,&quot;endpoint&quot;:&quot;quack:10.30.1.10:9494&quot;,&quot;rtt_ms&quot;:0.0,&quot;hops&quot;:0,&quot;fingerprint&quot;:&quot;aa01b2c3d4e5f601&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Local planner AI agent · dns_domain · 0 B/s gossip · quack:10.30.1.10:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;plan&quot;,&quot;table&quot;:&quot;actions&quot;,&quot;columns&quot;:[&quot;action_id&quot;,&quot;domain&quot;,&quot;status&quot;]}]}" role="button" tabindex="0"><title>planner-agent (planner-agent)
+Endpoint: quack:10.30.1.10:9494
+Zone: DNS · agents.svc.cluster.local · Status: ok
+Source: self
+Metric: 0.0 ms
+RTT: 0.0 ms
+Hops: 0
+Fingerprint: aa01b2c3d4e5f601
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: plan.actions
+Local planner AI agent · dns_domain · 0 B/s gossip · quack:10.30.1.10:9494</title><rect x="246.5" y="147.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="244.0" y="144.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#FDD835" stroke-width="2.6"/><rect x="256.0" y="145.5" width="174.0" height="4" rx="2" fill="#FDD835"/><rect x="256.0" y="158.0" width="22" height="22" rx="6" fill="#FDD835"/><ellipse cx="267.0" cy="164.5" rx="6.2" ry="2.4" fill="none" stroke="#2E1E00" stroke-width="1.6"/><path d="M260.8 164.5 V173.5 C260.8 175.9 273.2 175.9 273.2 173.5 V164.5" fill="none" stroke="#2E1E00" stroke-width="1.6"/><path d="M260.8 169.0 C260.8 171.4 273.2 171.4 273.2 169.0" fill="none" stroke="#2E1E00" stroke-width="1.4"/><circle cx="430.0" cy="159.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="285.0" y="168.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">planner-agent</text><text class="qm-s" x="285.0" y="181.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">planner-agent :9494</text><line x1="254.0" y1="192.0" x2="432.0" y2="192.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="254.0" y="211.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">0.0 ms</text><rect x="370.8" y="199.0" width="62.2" height="16.5" rx="4.5" fill="#FDD835"/><text x="401.9" y="210.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#2E1E00">THIS NODE</text></g><g class="qm-node" data-node="quality-lims" data-x="quality-lims" data-series="quality-lims" data-xtext="quality-lims" data-qm-node-detail="{&quot;id&quot;:&quot;quality-lims&quot;,&quot;title&quot;:&quot;quality-lims&quot;,&quot;zone&quot;:&quot;DNS · domains.tail12345.ts.net&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;srv&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.12:9494&quot;,&quot;rtt_ms&quot;:9.1,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;1107080910111207&quot;,&quot;auth_mode&quot;:&quot;dns_txt&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Quality LIMS domain catalog · MagicDNS SRV · quack:100.64.9.12:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;lims&quot;,&quot;table&quot;:&quot;lots&quot;,&quot;columns&quot;:[&quot;lot_id&quot;,&quot;sku&quot;,&quot;spec_ok&quot;]}]}" role="button" tabindex="0"><title>quality-lims (quality-lims)
+Endpoint: quack:100.64.9.12:9494
+Zone: DNS · domains.tail12345.ts.net · Status: ok
+Source: srv
+Metric: 9.1 ms
+RTT: 9.1 ms
+Hops: 1
+Fingerprint: 1107080910111207
+Auth: dns_txt
+TLS: enabled
+Writes: read-only
+Data: lims.lots
+Quality LIMS domain catalog · MagicDNS SRV · quack:100.64.9.12:9494</title><rect x="782.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="780.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="792.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="803.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M796.8 58.5 V67.5 C796.8 69.9 809.2 69.9 809.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M796.8 63.0 C796.8 65.4 809.2 65.4 809.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="966.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="821.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">quality-lims</text><text class="qm-s" x="821.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">quality-lims :9494</text><line x1="790.0" y1="86.0" x2="968.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="790.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">9.1 ms</text><rect x="935.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#283593"/><text x="952.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">SRV</text></g><g class="qm-node" data-node="supply-chain" data-x="supply-chain" data-series="supply-chain" data-xtext="supply-chain" data-qm-node-detail="{&quot;id&quot;:&quot;supply-chain&quot;,&quot;title&quot;:&quot;supply-chain&quot;,&quot;zone&quot;:&quot;DNS · domains.tail12345.ts.net&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;srv&quot;,&quot;endpoint&quot;:&quot;quack:100.64.9.11:9494&quot;,&quot;rtt_ms&quot;:7.2,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;ff06070809101106&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Supply-chain domain catalog · MagicDNS SRV · quack:100.64.9.11:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;erp&quot;,&quot;table&quot;:&quot;stock&quot;,&quot;columns&quot;:[&quot;sku&quot;,&quot;site&quot;,&quot;on_hand&quot;]}]}" role="button" tabindex="0"><title>supply-chain (supply-chain)
+Endpoint: quack:100.64.9.11:9494
+Zone: DNS · domains.tail12345.ts.net · Status: ok
+Source: srv
+Metric: 7.2 ms
+RTT: 7.2 ms
+Hops: 1
+Fingerprint: ff06070809101106
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: erp.stock
+Supply-chain domain catalog · MagicDNS SRV · quack:100.64.9.11:9494</title><rect x="560.5" y="147.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="558.0" y="144.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="570.0" y="158.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="581.0" cy="164.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 164.5 V173.5 C574.8 175.9 587.2 175.9 587.2 173.5 V164.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 169.0 C574.8 171.4 587.2 171.4 587.2 169.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="744.0" cy="159.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="599.0" y="168.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">supply-chain</text><text class="qm-s" x="599.0" y="181.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">supply-chain :9494</text><line x1="568.0" y1="192.0" x2="746.0" y2="192.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="568.0" y="211.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">7.2 ms</text><rect x="713.0" y="199.0" width="34.0" height="16.5" rx="4.5" fill="#283593"/><text x="730.0" y="210.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">SRV</text></g></g></g><rect x="16" y="458.0" width="1156.0" height="26" rx="7" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1"/><rect x="28.0" y="465.5" width="11" height="11" rx="2.5" fill="#FDD835" stroke="#1A1A1A" stroke-width="1.2"/><text x="43.5" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">This Node (local session)</text><rect x="221.0" y="465.5" width="11" height="11" rx="2.5" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.2"/><text x="236.5" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Mesh Peer</text><rect x="313.2" y="465.5" width="11" height="11" rx="2.5" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="3,2"/><text x="328.7" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Pending</text><circle cx="398.3" cy="471.0" r="5" fill="none" stroke="#C62828" stroke-width="2.1"/><text x="408.3" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Revoked / Down</text><line x1="516.5" y1="471.0" x2="530.5" y2="471.0" stroke="#475569" stroke-width="2"/><text x="535.5" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">P2P Link</text><line x1="605.9" y1="471.0" x2="619.9" y2="471.0" stroke="#E65100" stroke-width="3" stroke-linecap="round"/><text x="624.9" y="474.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Active Query Flow</text></svg></g></svg></svg>

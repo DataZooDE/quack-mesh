@@ -1,0 +1,249 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1220" height="592" viewBox="0 0 1220 592" data-theme="light" data-variant="light"><rect width="1220" height="592" fill="#f4f5f7"/><rect x="16.0" y="16.0" width="1188.0" height="560.0" rx="6" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/><svg x="16.0" y="16.0" width="1188" height="560" viewBox="0 0 1188 560"><text x="14" y="20" font-family="&#39;Hanken Grotesk&#39;,system-ui,-apple-system,&#39;Segoe UI&#39;,sans-serif" font-size="14" font-weight="700" fill="#0a0a0a"></text><g transform="translate(0,26)"><svg xmlns="http://www.w3.org/2000/svg" width="1188" height="534" viewBox="0 0 1188 534"><defs><pattern id="qm-dots" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#E5D9B6" opacity="0.45"/></pattern><marker id="qm-dot-solid" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#475569"/></marker><marker id="qm-dot-dashed" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#F59E0B"/></marker><marker id="qm-dot-bad" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6" markerUnits="userSpaceOnUse"><circle cx="4" cy="4" r="2.8" fill="#C62828"/></marker><marker id="qm-arrow-flow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="12" markerHeight="12" markerUnits="userSpaceOnUse" orient="auto-start-reverse"><path d="M0 1 L9.5 5 L0 9 Z" fill="#E65100"/></marker></defs><rect x="0.5" y="0.5" width="1187.0" height="533.0" rx="10" fill="#FFF8E1" stroke="#E0D4B0" stroke-width="1"/><rect x="1" y="1" width="1186.0" height="532.0" rx="10" fill="url(#qm-dots)" opacity="0.75"/><rect x="18" y="14" width="8" height="22" rx="3" fill="#FDD835"/><text x="34" y="29.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="15" font-weight="700" fill="#0a0a0a">quack-mesh Topology</text><text x="1170.0" y="29" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" fill="#6b7280">7 nodes · 9 links · 1 flow · 1 pending</text><g data-qm-mesh="1" data-qm-w="778" data-qm-h="448"><g transform="translate(215.4 50.0) scale(0.9732)"><rect data-zone="Local LAN (mDNS)" x="0.0" y="0.0" width="464.0" height="246.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1.2"/><rect x="12.0" y="8.0" width="440.0" height="19" rx="9.5" fill="#EFE2B8" fill-opacity="1"/><text x="232.0" y="21.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#6b7280">Local LAN (mDNS) (3)</text><rect data-zone="Remote · WireGuard / Tunnel" x="536.0" y="0.0" width="242.0" height="246.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1.2"/><rect x="548.0" y="8.0" width="218.0" height="19" rx="9.5" fill="#EFE2B8" fill-opacity="1"/><text x="657.0" y="21.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#6b7280">Remote · WireGuard / Tunnel (2)</text><rect data-zone="SSH Tunnel" x="0.0" y="308.0" width="464.0" height="140.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1.2"/><rect x="12.0" y="316.0" width="440.0" height="19" rx="9.5" fill="#EFE2B8" fill-opacity="1"/><text x="232.0" y="329.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#6b7280">SSH Tunnel (1)</text><rect data-zone="Pending" x="536.0" y="308.0" width="242.0" height="140.0" rx="12" fill="#FFF3CC" fill-opacity="1" stroke="#F59E0B" stroke-opacity="0.85" stroke-width="1.2" stroke-dasharray="5,4"/><rect x="548.0" y="316.0" width="218.0" height="19" rx="9.5" fill="#FEF3C7" fill-opacity="1"/><text x="657.0" y="329.0" text-anchor="middle" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.2" font-weight="700" letter-spacing="0.35" fill="#92400E">Pending (1)</text><g class="qm-edge" data-edge="plant-munich--plant-stuttgart" data-edge-style="solid" data-edge-from="plant-munich" data-edge-to="plant-stuttgart" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-munich&quot;,&quot;target&quot;:&quot;plant-stuttgart&quot;,&quot;label&quot;:&quot;1.2ms · mDNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.18:9494&quot;,&quot;rtt_ms&quot;:1.2,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;mdns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + TOFU · fp:44fd8b21&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Zero-gossip intra-LAN mDNS P2P link&quot;}" role="button" tabindex="0"><title>plant-munich ↔ plant-stuttgart 
+Endpoint: quack:10.20.4.18:9494 
+RTT: 1.2 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:44fd8b21 
+AuthZ: Ed25519 link-caller binding · read-only 
+1.2ms · mDNS 
+Zero-gossip intra-LAN mDNS P2P link</title><path class="qm-edge-line" d="M244.0 79.0 C224.0 79.0 240.0 185.0 220.0 185.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M244.0 79.0 C224.0 79.0 240.0 185.0 220.0 185.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="plant-stuttgart--line-04-iot" data-edge-style="solid" data-edge-from="plant-stuttgart" data-edge-to="line-04-iot" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-stuttgart&quot;,&quot;target&quot;:&quot;line-04-iot&quot;,&quot;label&quot;:&quot;0.9ms · mDNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.44:9494&quot;,&quot;rtt_ms&quot;:0.9,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;mdns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + TOFU · fp:19ab4d00&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Zero-gossip shop-floor mDNS P2P link&quot;}" role="button" tabindex="0"><title>plant-stuttgart ↔ line-04-iot 
+Endpoint: quack:10.20.4.44:9494 
+RTT: 0.9 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:19ab4d00 
+AuthZ: Ed25519 link-caller binding · read-only 
+0.9ms · mDNS 
+Zero-gossip shop-floor mDNS P2P link</title><path class="qm-edge-line" d="M121.0 144.0 C121.0 124.0 121.0 140.0 121.0 120.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M121.0 144.0 C121.0 124.0 121.0 140.0 121.0 120.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="plant-munich--line-04-iot" data-edge-style="solid" data-edge-from="plant-munich" data-edge-to="line-04-iot" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-munich&quot;,&quot;target&quot;:&quot;line-04-iot&quot;,&quot;label&quot;:&quot;0.8ms · mDNS&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.44:9494&quot;,&quot;rtt_ms&quot;:0.8,&quot;mbps&quot;:1000.0,&quot;discovery&quot;:&quot;mdns&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (CA verified)&quot;,&quot;authentication&quot;:&quot;Ed25519 + TOFU · fp:19ab4d00&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Direct edge IoT mDNS P2P link&quot;}" role="button" tabindex="0"><title>plant-munich ↔ line-04-iot 
+Endpoint: quack:10.20.4.44:9494 
+RTT: 0.8 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:19ab4d00 
+AuthZ: Ed25519 link-caller binding · read-only 
+0.8ms · mDNS 
+Direct edge IoT mDNS P2P link</title><path class="qm-edge-line" d="M244.0 79.0 C224.0 79.0 240.0 79.0 220.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M244.0 79.0 C224.0 79.0 240.0 79.0 220.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="plant-munich--site-lyon" data-edge-style="solid" data-edge-from="plant-munich" data-edge-to="site-lyon" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-munich&quot;,&quot;target&quot;:&quot;site-lyon&quot;,&quot;label&quot;:&quot;14.6ms · WG&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.10:9494&quot;,&quot;rtt_ms&quot;:14.6,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;tunnel&quot;,&quot;tunnel_name&quot;:&quot;eu_wg&quot;,&quot;tunnel_backend&quot;:&quot;tailscale&quot;,&quot;tunnel_remote_uri&quot;:&quot;quack:site-lyon.ts.net:9494&quot;,&quot;transport_security&quot;:&quot;WireGuard (tsnet)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT · fp:71c0e9a5&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Cross-site WireGuard P2P link&quot;}" role="button" tabindex="0"><title>plant-munich ↔ site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 14.6 ms 
+800.0 Mbps 
+Discovery: tunnel 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT · fp:71c0e9a5 
+AuthZ: quack-oauth SQL AuthZ 
+14.6ms · WG 
+Cross-site WireGuard P2P link</title><path class="qm-edge-line" d="M442.0 79.0 C494.2 79.0 505.8 79.0 558.0 79.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M442.0 79.0 C494.2 79.0 505.8 79.0 558.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="site-lyon--site-texas" data-edge-style="solid" data-edge-from="site-lyon" data-edge-to="site-texas" data-qm-edge-detail="{&quot;source&quot;:&quot;site-lyon&quot;,&quot;target&quot;:&quot;site-texas&quot;,&quot;label&quot;:&quot;74.2ms · WG&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.20:9494&quot;,&quot;rtt_ms&quot;:74.2,&quot;mbps&quot;:500.0,&quot;discovery&quot;:&quot;tunnel&quot;,&quot;tunnel_name&quot;:&quot;eu_wg&quot;,&quot;tunnel_backend&quot;:&quot;tailscale&quot;,&quot;tunnel_remote_uri&quot;:&quot;quack:site-texas.ts.net:9494&quot;,&quot;transport_security&quot;:&quot;WireGuard (tsnet)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT · fp:3b18a0f9&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Transatlantic WireGuard P2P link&quot;}" role="button" tabindex="0"><title>site-lyon ↔ site-texas 
+Endpoint: quack:100.64.2.20:9494 
+RTT: 74.2 ms 
+500.0 Mbps 
+Discovery: tunnel 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT · fp:3b18a0f9 
+AuthZ: quack-oauth SQL AuthZ 
+74.2ms · WG 
+Transatlantic WireGuard P2P link</title><path class="qm-edge-line" d="M657.0 120.0 C657.0 140.0 657.0 124.0 657.0 144.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M657.0 120.0 C657.0 140.0 657.0 124.0 657.0 144.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="plant-stuttgart--dmz-bastion" data-edge-style="solid" data-edge-from="plant-stuttgart" data-edge-to="dmz-bastion" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-stuttgart&quot;,&quot;target&quot;:&quot;dmz-bastion&quot;,&quot;label&quot;:&quot;42.5ms · SSH&quot;,&quot;style&quot;:&quot;solid&quot;,&quot;status&quot;:&quot;warn&quot;,&quot;endpoint&quot;:&quot;quack:192.168.50.2:9494&quot;,&quot;rtt_ms&quot;:42.5,&quot;mbps&quot;:120.0,&quot;discovery&quot;:&quot;ssh&quot;,&quot;tunnel_name&quot;:&quot;dmz_ssh&quot;,&quot;tunnel_backend&quot;:&quot;ssh&quot;,&quot;tunnel_remote_uri&quot;:&quot;quack:site-lyon.internal:9494&quot;,&quot;transport_security&quot;:&quot;SSH tunnel (host_key pinned)&quot;,&quot;authentication&quot;:&quot;Ed25519 signed envelope · paired invite&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;OpenSSH bastion link (elevated RTT)&quot;}" role="button" tabindex="0"><title>plant-stuttgart ↔ dmz-bastion 
+Endpoint: quack:192.168.50.2:9494 
+RTT: 42.5 ms 
+120.0 Mbps 
+Discovery: ssh 
+Tunnel: ssh (dmz_ssh) 
+Transport: SSH tunnel (host_key pinned) 
+AuthN: Ed25519 signed envelope · paired invite 
+AuthZ: Ed25519 link-caller binding · read-only 
+42.5ms · SSH 
+OpenSSH bastion link (elevated RTT)</title><path class="qm-edge-line" d="M121.0 226.0 C121.0 280.0 232.0 292.0 232.0 346.0" fill="none" stroke="#475569" stroke-width="1.8" opacity="0.85" stroke-linecap="round" marker-start="url(#qm-dot-solid)" marker-end="url(#qm-dot-solid)"/><path class="qm-edge-hit" d="M121.0 226.0 C121.0 280.0 232.0 292.0 232.0 346.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="dmz-bastion--site-lyon" data-edge-style="dashed" data-edge-from="dmz-bastion" data-edge-to="site-lyon" data-qm-edge-detail="{&quot;source&quot;:&quot;dmz-bastion&quot;,&quot;target&quot;:&quot;site-lyon&quot;,&quot;label&quot;:&quot;backup route&quot;,&quot;style&quot;:&quot;dashed&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.10:9494&quot;,&quot;rtt_ms&quot;:18.0,&quot;mbps&quot;:100.0,&quot;discovery&quot;:&quot;ssh&quot;,&quot;tunnel_name&quot;:&quot;dmz_ssh&quot;,&quot;tunnel_backend&quot;:&quot;ssh&quot;,&quot;tunnel_remote_uri&quot;:&quot;quack:site-lyon.internal:9494&quot;,&quot;transport_security&quot;:&quot;SSH tunnel (host_key pinned)&quot;,&quot;authentication&quot;:&quot;Ed25519 signed envelope · paired invite&quot;,&quot;authorization&quot;:&quot;Ed25519 link-caller binding · read-only&quot;,&quot;tip&quot;:&quot;Redundant QS1 failover path via SSH bastion&quot;}" role="button" tabindex="0"><title>dmz-bastion ↔ site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 18.0 ms 
+100.0 Mbps 
+Discovery: ssh 
+Tunnel: ssh (dmz_ssh) 
+Transport: SSH tunnel (host_key pinned) 
+AuthN: Ed25519 signed envelope · paired invite 
+AuthZ: Ed25519 link-caller binding · read-only 
+backup route 
+Redundant QS1 failover path via SSH bastion</title><path class="qm-edge-line" d="M331.0 387.0 C433.1 387.0 455.9 79.0 558.0 79.0" fill="none" stroke="#F59E0B" stroke-width="2.0" opacity="0.82" stroke-dasharray="6,4" stroke-linecap="round" marker-start="url(#qm-dot-dashed)" marker-end="url(#qm-dot-dashed)"/><path class="qm-edge-hit" d="M331.0 387.0 C433.1 387.0 455.9 79.0 558.0 79.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="site-texas--plant-graz" data-edge-style="dashed" data-edge-from="site-texas" data-edge-to="plant-graz" data-qm-edge-detail="{&quot;source&quot;:&quot;site-texas&quot;,&quot;target&quot;:&quot;plant-graz&quot;,&quot;label&quot;:&quot;pending&quot;,&quot;style&quot;:&quot;dashed&quot;,&quot;status&quot;:&quot;warn&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.99:9494&quot;,&quot;rtt_ms&quot;:null,&quot;mbps&quot;:null,&quot;discovery&quot;:&quot;paired&quot;,&quot;tunnel_name&quot;:&quot;&quot;,&quot;tunnel_backend&quot;:&quot;none&quot;,&quot;tunnel_remote_uri&quot;:&quot;&quot;,&quot;transport_security&quot;:&quot;TLS (pending)&quot;,&quot;authentication&quot;:&quot;Ed25519 invite token (unapproved)&quot;,&quot;authorization&quot;:&quot;Blocked until mesh_approve()&quot;,&quot;tip&quot;:&quot;Join request awaiting mesh_approve()&quot;}" role="button" tabindex="0"><title>site-texas ↔ plant-graz 
+Endpoint: quack:10.20.4.99:9494 
+Discovery: paired 
+Transport: TLS (pending) 
+AuthN: Ed25519 invite token (unapproved) 
+AuthZ: Blocked until mesh_approve() 
+pending 
+Join request awaiting mesh_approve()</title><path class="qm-edge-line" d="M657.0 226.0 C657.0 280.0 657.0 292.0 657.0 346.0" fill="none" stroke="#F59E0B" stroke-width="2.0" opacity="0.82" stroke-dasharray="6,4" stroke-linecap="round" marker-start="url(#qm-dot-dashed)" marker-end="url(#qm-dot-dashed)"/><path class="qm-edge-hit" d="M657.0 226.0 C657.0 280.0 657.0 292.0 657.0 346.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-edge" data-edge="plant-munich--site-lyon" data-edge-style="flow" data-edge-from="plant-munich" data-edge-to="site-lyon" data-qm-edge-detail="{&quot;source&quot;:&quot;plant-munich&quot;,&quot;target&quot;:&quot;site-lyon&quot;,&quot;label&quot;:&quot;4,000r · 80KB&quot;,&quot;style&quot;:&quot;flow&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.10:9494&quot;,&quot;rtt_ms&quot;:14.6,&quot;mbps&quot;:800.0,&quot;discovery&quot;:&quot;trace&quot;,&quot;tunnel_name&quot;:&quot;eu_wg&quot;,&quot;tunnel_backend&quot;:&quot;tailscale&quot;,&quot;tunnel_remote_uri&quot;:&quot;quack:site-lyon.ts.net:9494&quot;,&quot;transport_security&quot;:&quot;WireGuard (tsnet)&quot;,&quot;authentication&quot;:&quot;Ed25519 + quack-oauth JWT&quot;,&quot;authorization&quot;:&quot;quack-oauth SQL AuthZ&quot;,&quot;tip&quot;:&quot;Active cross-plant forecast input stream&quot;}" role="button" tabindex="0"><title>plant-munich → site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 14.6 ms 
+800.0 Mbps 
+Discovery: trace 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+4,000r · 80KB 
+Active cross-plant forecast input stream</title><path d="M442.0 74.0 C494.2 74.0 505.8 74.0 558.0 74.0" fill="none" stroke="#E65100" stroke-width="10.3" opacity="0.20" stroke-linecap="round"/><path class="qm-edge-line" d="M442.0 74.0 C494.2 74.0 505.8 74.0 558.0 74.0" fill="none" stroke="#E65100" stroke-width="5.3" opacity="0.96" stroke-linecap="round" marker-end="url(#qm-arrow-flow)"/><path class="qm-edge-hit" d="M442.0 74.0 C494.2 74.0 505.8 74.0 558.0 74.0" fill="none" stroke="transparent" stroke-width="14" stroke-linecap="round"/></g><g class="qm-s" data-edge-label="plant-munich->plant-stuttgart"><title>plant-munich ↔ plant-stuttgart 
+Endpoint: quack:10.20.4.18:9494 
+RTT: 1.2 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:44fd8b21 
+AuthZ: Ed25519 link-caller binding · read-only 
+1.2ms · mDNS 
+Zero-gossip intra-LAN mDNS P2P link</title><rect x="190.0" y="123.5" width="84.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="232.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">1.2ms · mDNS</text></g><g class="qm-s" data-edge-label="plant-stuttgart->line-04-iot"><title>plant-stuttgart ↔ line-04-iot 
+Endpoint: quack:10.20.4.44:9494 
+RTT: 0.9 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:19ab4d00 
+AuthZ: Ed25519 link-caller binding · read-only 
+0.9ms · mDNS 
+Zero-gossip shop-floor mDNS P2P link</title><rect x="79.0" y="123.5" width="84.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="121.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">0.9ms · mDNS</text></g><g class="qm-s" data-edge-label="plant-munich->line-04-iot"><title>plant-munich ↔ line-04-iot 
+Endpoint: quack:10.20.4.44:9494 
+RTT: 0.8 ms 
+1000.0 Mbps 
+Discovery: mdns 
+Transport: TLS (CA verified) 
+AuthN: Ed25519 + TOFU · fp:19ab4d00 
+AuthZ: Ed25519 link-caller binding · read-only 
+0.8ms · mDNS 
+Direct edge IoT mDNS P2P link</title><rect x="190.0" y="122.0" width="84.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="232.0" y="133.7" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">0.8ms · mDNS</text></g><g class="qm-s" data-edge-label="plant-munich->site-lyon"><title>plant-munich ↔ site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 14.6 ms 
+800.0 Mbps 
+Discovery: tunnel 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT · fp:71c0e9a5 
+AuthZ: quack-oauth SQL AuthZ 
+14.6ms · WG 
+Cross-site WireGuard P2P link</title><rect x="461.0" y="70.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="500.0" y="82.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">14.6ms · WG</text></g><g class="qm-s" data-edge-label="site-lyon->site-texas"><title>site-lyon ↔ site-texas 
+Endpoint: quack:100.64.2.20:9494 
+RTT: 74.2 ms 
+500.0 Mbps 
+Discovery: tunnel 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT · fp:3b18a0f9 
+AuthZ: quack-oauth SQL AuthZ 
+74.2ms · WG 
+Transatlantic WireGuard P2P link</title><rect x="618.0" y="123.5" width="78.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="657.0" y="135.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">74.2ms · WG</text></g><g class="qm-s" data-edge-label="plant-stuttgart->dmz-bastion"><title>plant-stuttgart ↔ dmz-bastion 
+Endpoint: quack:192.168.50.2:9494 
+RTT: 42.5 ms 
+120.0 Mbps 
+Discovery: ssh 
+Tunnel: ssh (dmz_ssh) 
+Transport: SSH tunnel (host_key pinned) 
+AuthN: Ed25519 signed envelope · paired invite 
+AuthZ: Ed25519 link-caller binding · read-only 
+42.5ms · SSH 
+OpenSSH bastion link (elevated RTT)</title><rect x="134.5" y="277.5" width="84.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E5D7AE" stroke-width="1.1"/><text x="176.5" y="289.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">42.5ms · SSH</text></g><g class="qm-s" data-edge-label="dmz-bastion->site-lyon"><title>dmz-bastion ↔ site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 18.0 ms 
+100.0 Mbps 
+Discovery: ssh 
+Tunnel: ssh (dmz_ssh) 
+Transport: SSH tunnel (host_key pinned) 
+AuthN: Ed25519 signed envelope · paired invite 
+AuthZ: Ed25519 link-caller binding · read-only 
+backup route 
+Redundant QS1 failover path via SSH bastion</title><rect x="402.5" y="224.5" width="84.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#F59E0B" stroke-width="1.1"/><text x="444.5" y="236.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">backup route</text></g><g class="qm-s" data-edge-label="site-texas->plant-graz"><title>site-texas ↔ plant-graz 
+Endpoint: quack:10.20.4.99:9494 
+Discovery: paired 
+Transport: TLS (pending) 
+AuthN: Ed25519 invite token (unapproved) 
+AuthZ: Blocked until mesh_approve() 
+pending 
+Join request awaiting mesh_approve()</title><rect x="630.0" y="277.5" width="54.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#F59E0B" stroke-width="1.1"/><text x="657.0" y="289.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#0a0a0a">pending</text></g><g class="qm-s" data-edge-label="plant-munich->site-lyon"><title>plant-munich → site-lyon 
+Endpoint: quack:100.64.2.10:9494 
+RTT: 14.6 ms 
+800.0 Mbps 
+Discovery: trace 
+Tunnel: tailscale (eu_wg) 
+Transport: WireGuard (tsnet) 
+AuthN: Ed25519 + quack-oauth JWT 
+AuthZ: quack-oauth SQL AuthZ 
+4,000r · 80KB 
+Active cross-plant forecast input stream</title><rect x="455.0" y="65.5" width="90.0" height="17" rx="8.5" fill="#FFFDF5" stroke="#E65100" stroke-width="1.1"/><text x="500.0" y="77.2" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.5" font-weight="600" fill="#E65100">4,000r · 80KB</text></g><g class="qm-node" data-node="dmz-bastion" data-x="dmz-bastion" data-series="dmz-bastion" data-xtext="dmz-bastion" data-qm-node-detail="{&quot;id&quot;:&quot;dmz-bastion&quot;,&quot;title&quot;:&quot;dmz-bastion&quot;,&quot;zone&quot;:&quot;SSH Tunnel&quot;,&quot;status&quot;:&quot;degraded&quot;,&quot;source&quot;:&quot;ssh&quot;,&quot;endpoint&quot;:&quot;quack:192.168.50.2:9494&quot;,&quot;rtt_ms&quot;:42.5,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;f029c641ab88e012&quot;,&quot;auth_mode&quot;:&quot;mesh_key (paired)&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;OpenSSH bastion peer · elevated RTT · QS1 failover path · quack:192.168.50.2:9494&quot;,&quot;available_data&quot;:[]}" role="button" tabindex="0"><title>dmz-bastion (dmz-bastion)
+Endpoint: quack:192.168.50.2:9494
+Zone: SSH Tunnel · Status: degraded
+Source: ssh
+Metric: 42.5 ms
+RTT: 42.5 ms
+Hops: 1
+Fingerprint: f029c641ab88e012
+Auth: mesh_key (paired)
+TLS: enabled
+Writes: read-only
+OpenSSH bastion peer · elevated RTT · QS1 failover path · quack:192.168.50.2:9494</title><rect x="135.5" y="349.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect x="130.2" y="343.2" width="203.6" height="87.6" rx="11" fill="none" stroke="#D97706" stroke-width="2.2"/><rect class="qm-card" x="133.0" y="346.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="145.0" y="360.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="156.0" cy="366.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M149.8 366.5 V375.5 C149.8 377.9 162.2 377.9 162.2 375.5 V366.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M149.8 371.0 C149.8 373.4 162.2 373.4 162.2 371.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="319.0" cy="361.0" r="4.2" fill="#D97706" stroke="#FFFDF5" stroke-width="1.1"/><text x="174.0" y="370.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">dmz-bastion</text><text class="qm-s" x="174.0" y="383.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">dmz-bastion :9494</text><line x1="143.0" y1="394.0" x2="321.0" y2="394.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="143.0" y="413.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">42.5 ms</text><rect x="288.0" y="401.0" width="34.0" height="16.5" rx="4.5" fill="#455A64"/><text x="305.0" y="412.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">SSH</text></g><g class="qm-node" data-node="line-04-iot" data-x="line-04-iot" data-series="line-04-iot" data-xtext="line-04-iot" data-qm-node-detail="{&quot;id&quot;:&quot;line-04-iot&quot;,&quot;title&quot;:&quot;line-04-iot&quot;,&quot;zone&quot;:&quot;Local LAN (mDNS)&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;mdns&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.44:9494&quot;,&quot;rtt_ms&quot;:0.8,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;19ab4d00ef2276a1&quot;,&quot;auth_mode&quot;:&quot;mesh_key (tofu)&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Edge IoT DuckDB node · mDNS · raw sensor stream kept local · quack:10.20.4.44:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;iot&quot;,&quot;table&quot;:&quot;sensors&quot;,&quot;columns&quot;:[&quot;device_id&quot;,&quot;rpm&quot;,&quot;vib_mm&quot;,&quot;ts&quot;]}]}" role="button" tabindex="0"><title>line-04-iot (line-04-iot)
+Endpoint: quack:10.20.4.44:9494
+Zone: Local LAN (mDNS) · Status: ok
+Source: mdns
+Metric: 0.8 ms
+RTT: 0.8 ms
+Hops: 1
+Fingerprint: 19ab4d00ef2276a1
+Auth: mesh_key (tofu)
+TLS: enabled
+Writes: read-only
+Data: iot.sensors
+Edge IoT DuckDB node · mDNS · raw sensor stream kept local · quack:10.20.4.44:9494</title><rect x="24.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="22.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="34.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="45.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 58.5 V67.5 C38.8 69.9 51.2 69.9 51.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 63.0 C38.8 65.4 51.2 65.4 51.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="208.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="63.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">line-04-iot</text><text class="qm-s" x="63.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">line-04-iot :9494</text><line x1="32.0" y1="86.0" x2="210.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="32.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">0.8 ms</text><rect x="177.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#D97706"/><text x="194.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">mDNS</text></g><g class="qm-node" data-node="plant-graz" data-x="plant-graz" data-series="plant-graz" data-xtext="plant-graz" data-qm-node-detail="{&quot;id&quot;:&quot;plant-graz&quot;,&quot;title&quot;:&quot;plant-graz&quot;,&quot;zone&quot;:&quot;Pending&quot;,&quot;status&quot;:&quot;pending&quot;,&quot;source&quot;:&quot;paired&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.99:9494&quot;,&quot;rtt_ms&quot;:null,&quot;hops&quot;:null,&quot;fingerprint&quot;:&quot;7a91e4c290ff1134&quot;,&quot;auth_mode&quot;:&quot;mesh_key (paired)&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;New plant awaiting mesh_approve() · quack:10.20.4.99:9494&quot;,&quot;available_data&quot;:[]}" role="button" tabindex="0"><title>plant-graz (plant-graz)
+Endpoint: quack:10.20.4.99:9494
+Zone: Pending · Status: pending
+Source: paired
+Metric: pending
+Fingerprint: 7a91e4c290ff1134
+Auth: mesh_key (paired)
+TLS: enabled
+Writes: read-only
+New plant awaiting mesh_approve() · quack:10.20.4.99:9494</title><rect x="560.5" y="349.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="558.0" y="346.0" width="198.0" height="82.0" rx="9" fill="#FEF3C7" stroke="#F59E0B" stroke-width="2.0" stroke-dasharray="6,4"/><rect x="570.0" y="360.0" width="22" height="22" rx="6" fill="#F59E0B"/><path d="M576.5 365.0 H585.5 L581.0 371.0 L585.5 377.0 H576.5 L581.0 371.0 Z" fill="none" stroke="#2E1E00" stroke-width="1.6" stroke-linejoin="round"/><circle cx="581.0" cy="374.8" r="1.3" fill="#2E1E00"/><circle cx="744.0" cy="361.0" r="4.2" fill="#D97706" stroke="#FEF3C7" stroke-width="1.1"/><text x="599.0" y="370.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#92400E">plant-graz</text><text class="qm-s" x="599.0" y="383.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">plant-graz :9494</text><line x1="568.0" y1="394.0" x2="746.0" y2="394.0" stroke="#92400E" opacity="0.22" stroke-width="1"/><text x="568.0" y="413.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#92400E">pending</text><rect x="713.0" y="401.0" width="34.0" height="16.5" rx="4.5" fill="#00897B"/><text x="730.0" y="412.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">PAIR</text></g><g class="qm-node" data-node="plant-munich" data-x="plant-munich" data-series="plant-munich" data-xtext="plant-munich" data-qm-node-detail="{&quot;id&quot;:&quot;plant-munich&quot;,&quot;title&quot;:&quot;plant-munich&quot;,&quot;zone&quot;:&quot;Local LAN (mDNS)&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;self&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.17:9494&quot;,&quot;rtt_ms&quot;:0.0,&quot;hops&quot;:0,&quot;fingerprint&quot;:&quot;e831a7d011bc94fa&quot;,&quot;auth_mode&quot;:&quot;mesh_key (tofu)&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:true,&quot;story&quot;:&quot;Local factory DuckDB peer · mDNS · mes.orders · erpl_idoc · quack:10.20.4.17:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;mes&quot;,&quot;table&quot;:&quot;orders&quot;,&quot;columns&quot;:[&quot;order_id&quot;,&quot;matnr&quot;,&quot;qty&quot;,&quot;ts&quot;]},{&quot;schema&quot;:&quot;idoc&quot;,&quot;table&quot;:&quot;orders05&quot;,&quot;columns&quot;:[&quot;docnum&quot;,&quot;werks&quot;,&quot;qty&quot;]}]}" role="button" tabindex="0"><title>plant-munich (plant-munich)
+Endpoint: quack:10.20.4.17:9494
+Zone: Local LAN (mDNS) · Status: ok
+Source: self
+Metric: 0.0 ms
+RTT: 0.0 ms
+Hops: 0
+Fingerprint: e831a7d011bc94fa
+Auth: mesh_key (tofu)
+TLS: enabled
+Writes: allowed
+Data: mes.orders, idoc.orders05
+Local factory DuckDB peer · mDNS · mes.orders · erpl_idoc · quack:10.20.4.17:9494</title><rect x="246.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="244.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#FDD835" stroke-width="2.6"/><rect x="256.0" y="39.5" width="174.0" height="4" rx="2" fill="#FDD835"/><rect x="256.0" y="52.0" width="22" height="22" rx="6" fill="#FDD835"/><ellipse cx="267.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#2E1E00" stroke-width="1.6"/><path d="M260.8 58.5 V67.5 C260.8 69.9 273.2 69.9 273.2 67.5 V58.5" fill="none" stroke="#2E1E00" stroke-width="1.6"/><path d="M260.8 63.0 C260.8 65.4 273.2 65.4 273.2 63.0" fill="none" stroke="#2E1E00" stroke-width="1.4"/><circle cx="430.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="285.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">plant-munich</text><text class="qm-s" x="285.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">plant-munich :9494</text><line x1="254.0" y1="86.0" x2="432.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="254.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">0.0 ms</text><rect x="370.8" y="93.0" width="62.2" height="16.5" rx="4.5" fill="#FDD835"/><text x="401.9" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#2E1E00">THIS NODE</text></g><g class="qm-node" data-node="plant-stuttgart" data-x="plant-stuttgart" data-series="plant-stuttgart" data-xtext="plant-stuttgart" data-qm-node-detail="{&quot;id&quot;:&quot;plant-stuttgart&quot;,&quot;title&quot;:&quot;plant-stuttgart&quot;,&quot;zone&quot;:&quot;Local LAN (mDNS)&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;mdns&quot;,&quot;endpoint&quot;:&quot;quack:10.20.4.18:9494&quot;,&quot;rtt_ms&quot;:1.2,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;44fd8b21a09c7e30&quot;,&quot;auth_mode&quot;:&quot;mesh_key (tofu)&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Shop-floor peer · mDNS · anofox_forecast · quack:10.20.4.18:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;mes&quot;,&quot;table&quot;:&quot;telemetry&quot;,&quot;columns&quot;:[&quot;sensor_id&quot;,&quot;temp_c&quot;,&quot;ts&quot;]}]}" role="button" tabindex="0"><title>plant-stuttgart (plant-stuttgart)
+Endpoint: quack:10.20.4.18:9494
+Zone: Local LAN (mDNS) · Status: ok
+Source: mdns
+Metric: 1.2 ms
+RTT: 1.2 ms
+Hops: 1
+Fingerprint: 44fd8b21a09c7e30
+Auth: mesh_key (tofu)
+TLS: enabled
+Writes: read-only
+Data: mes.telemetry
+Shop-floor peer · mDNS · anofox_forecast · quack:10.20.4.18:9494</title><rect x="24.5" y="147.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="22.0" y="144.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="34.0" y="158.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="45.0" cy="164.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 164.5 V173.5 C38.8 175.9 51.2 175.9 51.2 173.5 V164.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M38.8 169.0 C38.8 171.4 51.2 171.4 51.2 169.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="208.0" cy="159.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="63.0" y="168.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">plant-stuttgart</text><text class="qm-s" x="63.0" y="181.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">plant-stuttgart :9494</text><line x1="32.0" y1="192.0" x2="210.0" y2="192.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="32.0" y="211.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">1.2 ms</text><rect x="177.0" y="199.0" width="34.0" height="16.5" rx="4.5" fill="#D97706"/><text x="194.0" y="210.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">mDNS</text></g><g class="qm-node" data-node="site-lyon" data-x="site-lyon" data-series="site-lyon" data-xtext="site-lyon" data-qm-node-detail="{&quot;id&quot;:&quot;site-lyon&quot;,&quot;title&quot;:&quot;site-lyon&quot;,&quot;zone&quot;:&quot;Remote · WireGuard / Tunnel&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;tunnel&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.10:9494&quot;,&quot;rtt_ms&quot;:14.6,&quot;hops&quot;:1,&quot;fingerprint&quot;:&quot;71c0e9a5d3221f88&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Remote factory peer · WireGuard · mes.quality &amp; erpl_idoc · quack:100.64.2.10:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;mes&quot;,&quot;table&quot;:&quot;quality&quot;,&quot;columns&quot;:[&quot;lot_id&quot;,&quot;matnr&quot;,&quot;pass_rate&quot;]}]}" role="button" tabindex="0"><title>site-lyon (site-lyon)
+Endpoint: quack:100.64.2.10:9494
+Zone: Remote · WireGuard / Tunnel · Status: ok
+Source: tunnel
+Metric: 14.6 ms
+RTT: 14.6 ms
+Hops: 1
+Fingerprint: 71c0e9a5d3221f88
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: mes.quality
+Remote factory peer · WireGuard · mes.quality &amp; erpl_idoc · quack:100.64.2.10:9494</title><rect x="560.5" y="41.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="558.0" y="38.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="570.0" y="52.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="581.0" cy="58.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 58.5 V67.5 C574.8 69.9 587.2 69.9 587.2 67.5 V58.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 63.0 C574.8 65.4 587.2 65.4 587.2 63.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="744.0" cy="53.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="599.0" y="62.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">site-lyon</text><text class="qm-s" x="599.0" y="75.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">site-lyon :9494</text><line x1="568.0" y1="86.0" x2="746.0" y2="86.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="568.0" y="105.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">14.6 ms</text><rect x="713.0" y="93.0" width="34.0" height="16.5" rx="4.5" fill="#6A1B9A"/><text x="730.0" y="104.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">WG</text></g><g class="qm-node" data-node="site-texas" data-x="site-texas" data-series="site-texas" data-xtext="site-texas" data-qm-node-detail="{&quot;id&quot;:&quot;site-texas&quot;,&quot;title&quot;:&quot;site-texas&quot;,&quot;zone&quot;:&quot;Remote · WireGuard / Tunnel&quot;,&quot;status&quot;:&quot;ok&quot;,&quot;source&quot;:&quot;tunnel&quot;,&quot;endpoint&quot;:&quot;quack:100.64.2.20:9494&quot;,&quot;rtt_ms&quot;:88.4,&quot;hops&quot;:2,&quot;fingerprint&quot;:&quot;3b18a0f9910e6d2c&quot;,&quot;auth_mode&quot;:&quot;quack_oauth&quot;,&quot;tls&quot;:true,&quot;writes_allowed&quot;:false,&quot;story&quot;:&quot;Remote factory peer · WireGuard · anofox_inventory · quack:100.64.2.20:9494&quot;,&quot;available_data&quot;:[{&quot;schema&quot;:&quot;inv&quot;,&quot;table&quot;:&quot;safety_stock&quot;,&quot;columns&quot;:[&quot;matnr&quot;,&quot;werks&quot;,&quot;rop&quot;]}]}" role="button" tabindex="0"><title>site-texas (site-texas)
+Endpoint: quack:100.64.2.20:9494
+Zone: Remote · WireGuard / Tunnel · Status: ok
+Source: tunnel
+Metric: 88.4 ms
+RTT: 88.4 ms
+Hops: 2
+Fingerprint: 3b18a0f9910e6d2c
+Auth: quack_oauth
+TLS: enabled
+Writes: read-only
+Data: inv.safety_stock
+Remote factory peer · WireGuard · anofox_inventory · quack:100.64.2.20:9494</title><rect x="560.5" y="147.5" width="198.0" height="82.0" rx="9" fill="#1A1A1A" opacity="0.10"/><rect class="qm-card" x="558.0" y="144.0" width="198.0" height="82.0" rx="9" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.7"/><rect x="570.0" y="158.0" width="22" height="22" rx="6" fill="#2E1E00"/><ellipse cx="581.0" cy="164.5" rx="6.2" ry="2.4" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 164.5 V173.5 C574.8 175.9 587.2 175.9 587.2 173.5 V164.5" fill="none" stroke="#FDD835" stroke-width="1.6"/><path d="M574.8 169.0 C574.8 171.4 587.2 171.4 587.2 169.0" fill="none" stroke="#FDD835" stroke-width="1.4"/><circle cx="744.0" cy="159.0" r="4.2" fill="#00897B" stroke="#FFFDF5" stroke-width="1.1"/><text x="599.0" y="168.5" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="12.5" font-weight="700" fill="#0a0a0a">site-texas</text><text class="qm-s" x="599.0" y="181.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="9.8" fill="#6b7280">site-texas :9494</text><line x1="568.0" y1="192.0" x2="746.0" y2="192.0" stroke="#0a0a0a" opacity="0.22" stroke-width="1"/><text x="568.0" y="211.5" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" font-weight="700" fill="#0a0a0a">88.4 ms</text><rect x="713.0" y="199.0" width="34.0" height="16.5" rx="4.5" fill="#6A1B9A"/><text x="730.0" y="210.4" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="8.4" font-weight="700" letter-spacing="0.35" fill="#FFFFFF">WG</text></g></g></g><rect x="16" y="498.0" width="1156.0" height="26" rx="7" fill="#FFF3CC" fill-opacity="1" stroke="#E5D7AE" stroke-opacity="1" stroke-width="1"/><rect x="28.0" y="505.5" width="11" height="11" rx="2.5" fill="#FDD835" stroke="#1A1A1A" stroke-width="1.2"/><text x="43.5" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">This Node (local session)</text><rect x="221.0" y="505.5" width="11" height="11" rx="2.5" fill="#FFFDF5" stroke="#1A1A1A" stroke-width="1.2"/><text x="236.5" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Mesh Peer</text><rect x="313.2" y="505.5" width="11" height="11" rx="2.5" fill="#FEF3C7" stroke="#F59E0B" stroke-width="1.5" stroke-dasharray="3,2"/><text x="328.7" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Pending</text><circle cx="398.3" cy="511.0" r="5" fill="none" stroke="#C62828" stroke-width="2.1"/><text x="408.3" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Revoked / Down</text><line x1="516.5" y1="511.0" x2="530.5" y2="511.0" stroke="#475569" stroke-width="2"/><text x="535.5" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">P2P Link</text><line x1="605.9" y1="511.0" x2="619.9" y2="511.0" stroke="#E65100" stroke-width="3" stroke-linecap="round"/><text x="624.9" y="514.4" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="10.5" font-weight="500" fill="#0a0a0a">Active Query Flow</text></svg></g></svg></svg>

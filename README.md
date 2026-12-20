@@ -179,43 +179,45 @@ CALL mesh_up();
 
 ---
 
-## Visualizing the Mesh (`anofox-visualization`)
+## Use-Cases
 
-Every node exposes its live topology as plain SQL (`mesh_topology_nodes()`, `mesh_topology_edges()`, `mesh_routes()`, `mesh_trace()`) and can launch an interactive [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) console in one call:
+`quack-mesh` has **no central coordinator and no leader election** — every DuckDB instance is an equal peer grouped by its network or host zone, with a `THIS NODE` highlight on the local session. Each diagram below is rendered directly from a peer's view via `CALL mesh_visualize()` ([`anofox-visualization`](https://github.com/DataZooDE/anofox-visualization) + [`quack-mesh` WASM plugin](plugins/anofox-viz-mesh/)) — see [Guide 09](docs/guides/09-visualizing-the-mesh.md) for interactive click-to-inspect node/edge details and dark-mode console views.
 
-```sql
--- check:synopsis
-CALL mesh_visualize(port := 8095);          -- launches live 4-tab console (port := 0 auto-picks a free port)
-CALL mesh_visualize_refresh();              -- re-export snapshot Parquet tables
-CALL mesh_reconcile(desired_links := 'desired_links', dry_run := true); -- declarative topology diff
-```
+### 1. Cloud AI Agents & MCP Servers Reaching On-Prem Data
 
-The examples below were rendered directly by `anofox-visualization` using the bundled [`quack-mesh` WASM plugin](plugins/anofox-viz-mesh/) (`anofox_plot_mesh(...)`). Because `quack-mesh` has **no central coordinator and no leader election**, every node is rendered as an equal peer grouped by its **network or host zone** (`Local LAN (mDNS)`, `WireGuard / Tunnel`, `SSH Tunnel`, `DNS · <domain>`, `Host 127.0.0.1`), with only a `THIS NODE` highlight on whichever peer you launched `mesh_visualize()` from:
+Cloud AI agents and MCP servers (`flapi`, Claude Code, or `anofox-visualization` agent bundles) query live on-prem SAP ERP (`erpl` / `erpl_odata`) and warehouse DuckDB nodes with zero ETL pipelines and zero open inbound firewall ports. `quack_tunnel` (Tailscale `tsnet` / SSH bastion) bridges the cloud peer onto the private network, `quack_oauth` carries the caller's OIDC JWT end-to-end for per-table/per-row SQL AuthZ, and semi-join pushdown returns only the matching KPI rows.
 
-### 1. Decentralized Hybrid P2P Mesh (Grouped by Network Zone)
+**Stack:** `quack_mesh` · `quack_tunnel` (Tailscale `tsnet` / SSH) · `quack_oauth` · `erpl` / `erpl_odata` · `flapi` (MCP) · `anofox_visualization`  
+**Deep dive:** [Guide 05 (Security & `quack-oauth`)](docs/guides/05-security-tls-and-quack-oauth.md) · [Guide 08 (`quack-tunnel`)](docs/guides/08-quack-tunnel-and-mdns.md)
 
-Equal peers across WireGuard (`quack-tunnel`), local LAN (`mDNS`), K8s CoreDNS, and an OpenSSH bastion — with symmetric intra-zone and inter-zone P2P links, a dashed failover path (`QS1`), a pending join request (`plant-graz`), and an active 2-hop semi-join query flow (`4,000 rows · 80 KB`) in orange:
+<p align="center"><img src="docs/assets/usecase-1-mcp-onprem.svg" alt="Use-case 1: Cloud MCP agents and flapi gateway reaching on-prem SAP ERP and warehouse DuckDB nodes over WireGuard/SSH quack_tunnel with quack_oauth JWTs and active semi-join flow" width="880"></p>
 
-<p align="center"><img src="docs/assets/viz-hybrid-factory-mesh.svg" alt="Decentralized hybrid P2P mesh rendered by anofox-visualization grouped by network zone (WireGuard, Local LAN mDNS, K8s DNS, SSH Tunnel, Pending) with equal peers, symmetric P2P links, active semi-join flow, and failover route" width="880"></p>
+### 2. Connected Factories, Edge & IoT Fleet Analytics
 
-### 2. Click-to-Inspect Nodes & Edges
+Factory floor and IoT DuckDB nodes keep high-volume sensor telemetry, MES orders, and EDI/IDoc feeds (`erpl_idoc`, `erpl_edi`) local while discovering shop-floor peers automatically via zero-gossip mDNS (`_quack-mesh._tcp.local`). Across sites, peers connect over `quack_tunnel` (WireGuard + redundant SSH failover `QS1`) and run cross-site joins or `anofox_forecast` / `anofox_inventory` models directly where the data lives — shipping aggregates instead of raw telemetry.
 
-Clicking any **node** reveals **(1) Node Details** (endpoint, zone, discovery, latency/hops, Ed25519 fingerprint, auth mode, TLS, writes policy) and **(2) Available Data on this Node** (schemas, tables, and columns). Clicking any **edge** reveals **(1) Network Connection**, **(2) Tunnel** (Tailscale/NetBird/SSH if used), and **(3) Authentication & Authorization** (transport encryption, Ed25519/trust mode, `quack-oauth` SQL AuthZ):
+**Stack:** `quack_mesh` (`mdns` + `quack_tunnel` + `QS1` failover) · `erpl_idoc` · `anofox_forecast` · `anofox_inventory` · `anofox_visualization`  
+**Deep dive:** [Guide 04 (Routing & Failover)](docs/guides/04-operations-routing-and-failover.md) · [Guide 08 (`quack-tunnel` & mDNS)](docs/guides/08-quack-tunnel-and-mdns.md)
 
-<p align="center"><img src="docs/assets/viz-inspector-node.png" alt="Interactive node inspector showing plant-munich node details and available tables mes.orders and mes.lines" width="880"></p>
-<p align="center"><img src="docs/assets/viz-inspector-edge.png" alt="Interactive edge inspector showing network connection, Tailscale WireGuard tunnel details, and Ed25519 + quack-oauth authentication and authorization" width="880"></p>
+<p align="center"><img src="docs/assets/usecase-2-factories-iot.svg" alt="Use-case 2: Connected factories and edge IoT DuckDB nodes using local mDNS discovery, WireGuard cross-site links, SSH QS1 failover bastion, pending approval, and active 4,000-row forecast input flow" width="880"></p>
 
-### 3. Dense Multi-Instance Single-Host Mesh (18 Equal DuckDB Peers on One Machine)
+### 3. Federated Multi-Agent & Domain Data Mesh on Flat DNS
 
-When many DuckDB instances share a single host (`127.0.0.1:9401–9418`), all peers group inside one `Host 127.0.0.1` zone using compact multi-column cards with explicit `:port` disambiguation and symmetric P2P links:
+Autonomous domain teams and specialized AI agents running on Kubernetes (`svc.cluster.local`) or Tailscale MagicDNS (`*.ts.net`) expose curated DuckDB catalogs (`finance`, `supply-chain`, `forecasting`, `quality`) with zero manual invites and `0 B/s` idle gossip. Any peer resolves any sibling lazily by DNS name (`"supply-chain".erp.stock`), verifies identity fail-closed via `quack_oauth` or `dns_txt` pins, and publishes live dashboards via `anofox_visualization`.
 
-<p align="center"><img src="docs/assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host P2P quack-mesh rendered by anofox-visualization inside Host 127.0.0.1 with compact multi-column cards, port badges, and symmetric P2P links" width="880"></p>
+**Stack:** `quack_mesh` (`dns_domain`, `0 B/s` gossip) · `quack_oauth` · `anofox_forecast` · `anofox_visualization`  
+**Deep dive:** [Guide 07 (Flat-Mesh DNS Mode)](docs/guides/07-dns-flat-mesh-tailscale-k8s.md) · [Background 01 (Discovery Modes)](docs/background/01-mesh-modes-and-discovery.md)
 
-### 4. Dark-Mode Operations Console (KPIs, P2P Topology & Semi-Join Byte Pruning)
+<p align="center"><img src="docs/assets/usecase-3-federated-agents-dns.svg" alt="Use-case 3: Federated multi-agent and domain DuckDB data mesh across Kubernetes CoreDNS and Tailscale MagicDNS with zero-gossip lazy resolution and active pre-bind join flow" width="880"></p>
 
-Full `anofox-visualization` dashboard combining KPI summary cards, the dark-mode network-grouped P2P topology, and federated query metrics (`mesh_trace()` byte pruning vs. Dijkstra route cost). See [Guide 09: Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) and [`examples/09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) to run it against your own mesh:
+### 4. Single-Machine Multi-Instance Sharding & Isolated Workspaces
 
-<p align="center"><img src="docs/assets/viz-console-dark.svg" alt="Dark-mode anofox-visualization operations console for quack-mesh showing KPI summary cards, network-grouped P2P mesh topology, semi-join byte pruning bar chart, and Dijkstra route cost breakdown" width="880"></p>
+Because DuckDB allows one writer per database file, multi-tenant or high-throughput ingestion workloads often run 10–30 isolated DuckDB processes on a single workstation or server (for example, per-tenant databases, parallel ingestion shards, or isolated `anofox_tabular` / `anofox_forecast` workers). Meshing them on `Host 127.0.0.1` preserves independent write isolation per shard while letting *any* instance run parallel cross-shard `UNION ALL` partial-aggregate pushdowns (`SUM`/`COUNT`/`AVG` computed inside each shard) with zero central broker.
+
+**Stack:** `quack_mesh` (`mdns` / loopback pairing + `UNION ALL` partial-agg pushdown) · `anofox_tabular` · `anofox_visualization`  
+**Deep dive:** [Guide 02 (Federated Joins & `UNION ALL` Pushdown)](docs/guides/02-federated-joins-and-performance.md) · [Guide 09 (Many Instances on One Machine)](docs/guides/09-visualizing-the-mesh.md#running-many-instances-on-one-machine)
+
+<p align="center"><img src="docs/assets/usecase-4-single-host-sharding.svg" alt="Use-case 4: 18 equal isolated-writer DuckDB shard instances meshed on Host 127.0.0.1 ports 9401-9418 with compact multi-column cards and symmetric P2P ring and chord links" width="880"></p>
 
 ---
 
