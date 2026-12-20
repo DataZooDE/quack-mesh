@@ -148,7 +148,7 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
 				return true;
 			}
-		} else if ((!mesh.host_managed_listener || tok.empty()) &&
+		} else if ((!mesh.host_managed_listener || tok.empty() || tok == "dns-mesh") &&
 		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
 			mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
 			return true;

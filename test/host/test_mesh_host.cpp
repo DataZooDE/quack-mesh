@@ -522,6 +522,8 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-jwt", "Bearer eyJhbGci.eyJzdWIi.sig"));
 	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-empty", ""));
 	RemoveMeshPeerSession(*db.instance, "sid-empty");
+	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "s_dns", "dns-mesh"));
+	RemoveMeshPeerSession(*db.instance, "s_dns");
 
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
