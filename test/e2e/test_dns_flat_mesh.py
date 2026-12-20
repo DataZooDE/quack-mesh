@@ -591,11 +591,23 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
         INSERT INTO main.quack_oauth_policies VALUES
             (1, NULL, ['email'], ['Scan','Update','Delete','Insert'], 'hr.salaries', false),
             (5, NULL, ['email'], ['Scan'], 'mes.orders', true);
+        CREATE TABLE IF NOT EXISTS main.quack_oauth_audit (
+            timestamp_unix_s BIGINT,
+            event_type VARCHAR,
+            subject VARCHAR,
+            issuer VARCHAR,
+            kid VARCHAR,
+            token_hash VARCHAR,
+            action VARCHAR,
+            reason VARCHAR
+        );
+        DELETE FROM main.quack_oauth_audit;
         CREATE OR REPLACE SECRET rs (
             TYPE quack_oauth_server,
             issuer '{issuer}',
             jwks_uri '{jwks_uri}',
-            policy_table 'main.quack_oauth_policies'
+            policy_table 'main.quack_oauth_policies',
+            audit_table 'main.quack_oauth_audit'
         );
         SET quack_oauth_server_secret_name = 'rs';
         CALL mesh_down();
@@ -665,12 +677,12 @@ print("OAUTH_DNS_OK")
         audit_counts = dict(
             cluster.node_sql(
                 "plant-17",
-                "SELECT event_type, count(*)::BIGINT FROM quack_oauth_audit_log() GROUP BY event_type",
+                "SELECT event_type, count(*)::BIGINT FROM main.quack_oauth_audit GROUP BY event_type",
             )["rows"]
         )
-        assert audit_counts.get("authz_allow", 0) >= 1, f"Expected authz_allow in quack_oauth_audit_log(), got: {audit_counts}"
-        assert audit_counts.get("authz_deny", 0) >= 1, f"Expected authz_deny in quack_oauth_audit_log(), got: {audit_counts}"
-        assert audit_counts.get("token_rejected", 0) >= 1, f"Expected token_rejected in quack_oauth_audit_log(), got: {audit_counts}"
+        assert audit_counts.get("authz_allow", 0) >= 1, f"Expected authz_allow in main.quack_oauth_audit, got: {audit_counts}"
+        assert audit_counts.get("authz_deny", 0) >= 1, f"Expected authz_deny in main.quack_oauth_audit, got: {audit_counts}"
+        assert audit_counts.get("token_rejected", 0) >= 1, f"Expected token_rejected in main.quack_oauth_audit, got: {audit_counts}"
         leaked = cluster.node_sql("plant-17", "SELECT count(*)::BIGINT FROM quack_oauth_current_principal()")["rows"][0][0]
         assert leaked == 0, f"Expected 0 leaked entries in session_principals, got {leaked}"
     finally:

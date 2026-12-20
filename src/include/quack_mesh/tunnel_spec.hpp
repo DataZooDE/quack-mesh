@@ -35,9 +35,6 @@ bool MatchesTunnelPeerFilter(const TunnelPeerCandidate &peer, const std::string 
                              const std::string &self_host, const std::string &self_ip,
                              std::string &out_dial_target);
 
-/// Binds 127.0.0.1:0 (SOCK_STREAM), reads getsockname() port, closes socket cleanly, returns port (0 on failure).
-uint16_t PickEphemeralLoopbackPort();
-
 /// Parses RFC 6763 key=value TXT strings (separate entries or semicolon-delimited):
 ///   "v=1", "node=<rfc1123-label>", "pk=<43-char-canonical-base64url>", "tls=0|1"
 bool ParseMdnsTxtRecord(const std::vector<std::string> &txt_strings, std::string &out_node, std::string &out_pubkey,

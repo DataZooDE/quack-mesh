@@ -35,16 +35,10 @@ SqlGuardResult CheckRemoteMeshSqlAllowed(const std::string &sql);
 /// Returns true if a lower-cased function name is forbidden in remote `mesh_exec` queries.
 bool IsForbiddenRemoteMeshFunction(const std::string &lower_name);
 
-/// Builds `SELECT quack_oauth_check_token('<escaped_jwt>')` for owner-side token validation.
-bool BuildQuackOAuthVerifySql(const std::string &jwt, std::string &sql_out, std::string &err);
-
-/// Builds `SELECT quack_oauth_check_authorization('<escaped_session_id>', '<escaped_sql>')`
-/// for owner-side AST policy authorization.
-bool BuildQuackOAuthAuthzSql(const std::string &session_id, const std::string &fragment_sql, std::string &sql_out,
-                             std::string &err);
-
-/// Builds `SELECT action, objects, columns, unsafe, error FROM quack_oauth_inspect_sql('<escaped_sql>')`.
-bool BuildQuackOAuthInspectSql(const std::string &fragment_sql, std::string &sql_out, std::string &err);
+/// Builds `SELECT r.allowed, r.reason, r.subject, r."action" FROM (SELECT quack_oauth_authorize_sql('<escaped_jwt>', <sql_or_NULL>) AS r)`.
+/// When `fragment_sql` is empty, passes `NULL` for AuthN-only verification.
+bool BuildQuackOAuthAuthorizeSql(const std::string &jwt, const std::string &fragment_sql, std::string &sql_out,
+                                 std::string &err);
 
 /// Evaluates `mesh_key` dev/IdP-less fallback mode (IMPLEMENTATION-PLAN §2.3):
 /// denies writes by default unless `allow_writes` is true, and always requires `signature_verified`.

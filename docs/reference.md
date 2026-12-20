@@ -49,7 +49,7 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 | `dns_srv_name` | `VARCHAR` | `''` | Override `SRV` query name (default tries `_quack-mesh._tcp.<dns_domain>`, then `<dns_domain>` for Kubernetes headless Services). |
 | `cluster_token` | `VARCHAR` | `''` | Shared cluster bearer token for `dns_trust := 'tofu'` flat-DNS / tunnel / mDNS link authentication (constant-time comparison; persisted redacted in `SecretManager` as `quack_mesh_cluster_token`). |
 | `tunnel_secret` | `VARCHAR` | `''` | Name of an `quack_tunnel` secret (`TYPE tunnel` or `TYPE ssh_tunnel`). Auto-exports local `quack_serve` port via `PRAGMA tunnel_export`, derives `advertise` from `tunnel_self()` (mesh), and enables tag discovery on Tailscale (`0 B/s` gossip default). Requires `LOAD quack_tunnel;`. |
-| `tunnel_tag` | `VARCHAR` | `'tag:quack-tunnel'` | Tailscale tag filter for `tunnel_peers()` discovery (normalized to `tag:...`; pass `''` to disable tag filtering). |
+| `tunnel_tag` | `VARCHAR` | `'tag:quack-tunnel'` | Tailscale tag filter passed to `tunnel_peers(secret := ..., tag := ..., online_only := true)` (normalized to `tag:...`; pass `''` to disable tag filtering; automatically omitted for NetBird). |
 | `tunnel_port` | `INTEGER` | `9494` (or inferred from `listen`) | Target peer port used when discovering Tailscale peers via `tunnel_secret`. |
 | `tunnel_remote_port` | `INTEGER` | `NULL` (`tunnel_port`) | Optional export port override for `PRAGMA tunnel_export` (`0` allowed for SSH server-allocated ports). |
 | `mdns` | `BOOLEAN` | `false` | Enable built-in pure POSIX RFC 6762/6763 mDNS/DNS-SD responder & browser (`_quack-mesh._tcp.local`, UDP `224.0.0.251:5353`, `0 B/s` gossip default, emits `TTL=0` goodbye on `mesh_down()`). |
@@ -62,7 +62,7 @@ Bootstraps a new node, updates an existing node's configuration, or performs zer
 
 Unified proactive discovery across all configured flat/standard providers in one call:
 - `dns_domain`: DNS `SRV` (`_quack-mesh._tcp.<dns_domain>`, falling back to `<dns_domain>` for Kubernetes headless Services; `source = 'srv'`).
-- `tunnel_secret` (`tailscale`/`netbird`): `tunnel_peers(secret)` filtered by `tunnel_tag` (`source = 'tunnel'`, opens/reuses managed `tunnel_import` forwards).
+- `tunnel_secret` (`tailscale`/`netbird`): `tunnel_peers(secret := ..., tag := ..., online_only := true)` (tag filter omitted for NetBird; `source = 'tunnel'`, opens/reuses managed `tunnel_import(..., local_port=0)` forwards and checks `tunnels().healthy`).
 - `mdns := true`: active mDNS `_quack-mesh._tcp.local` `PTR`+`SRV`+`TXT`+`A` browse (`source = 'mdns'`).
 
 Never overwrites an explicitly paired link (`source = 'paired'`).

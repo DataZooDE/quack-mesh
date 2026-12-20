@@ -15,10 +15,10 @@ Both modes run with **0 bytes/sec idle control traffic** (`pull_interval` defaul
 
 | Environment | Setting | Discovery | Idle Gossip |
 |---|---|---|---|
-| **Tailscale / Headscale** (no OS `tailscaled`) | `tunnel_secret := 'ts'` | `tunnel_peers(secret)` filtered by `tunnel_tag` (default `'tag:quack-tunnel'`) | `0 B/s` |
+| **Tailscale / Headscale** (no OS `tailscaled`) | `tunnel_secret := 'ts'` | `tunnel_peers(secret, tag, online_only)` filtered by `tunnel_tag` (default `'tag:quack-tunnel'`) | `0 B/s` |
 | **Kubernetes / OS MagicDNS** | `dns_domain := '...'` | CoreDNS / MagicDNS `A`/`AAAA`/`SRV`/`TXT` ([Guide 07](07-dns-flat-mesh-tailscale-k8s.md)) | `0 B/s` |
 | **Local LAN / Dev / Same-Subnet Containers** | `mdns := true` | Multicast `_quack-mesh._tcp.local` (`PTR` + `SRV` + `TXT` + `A`) | `0 B/s` |
-| **NetBird** (`quack_tunnel`) | `tunnel_secret := 'nb'` / `via_tunnel` | `tunnel_export` + `tunnel_self`; manual `via_tunnel` or NetBird DNS | `0 B/s` |
+| **NetBird** (`quack_tunnel`) | `tunnel_secret := 'nb'` / `via_tunnel` | `tunnel_peers(secret, online_only := true)` (tag filter disabled automatically) + `tunnel_self()` | `0 B/s` |
 | **SSH Bastion** (`quack_tunnel`) | `tunnel_secret` (`ssh -R`) / `via_tunnel` (`ssh -L`) | Explicit links (SSH has no peer directory or tags) | `0 B/s` |
 | **Multi-Hop Segmented Relay Hierarchy** (`hub` → `region` → `plant_17`) | `mesh_invite` / `mesh_join` | LSDB pull gossip + hop-constrained Dijkstra failover (`QS1`) | 5 s default |
 
@@ -114,7 +114,7 @@ CALL mesh_up(
 );
 ```
 
-- **Current NetBird peer-list limitation:** `quack_tunnel`'s embedded NetBird shim currently returns an empty list from `tunnel_peers()`, while `tunnel_self()`, `tunnel_export()`, and `tunnel_import()` all work. Connect NetBird peers using explicit `via_tunnel := 'nb'` links or NetBird DNS via `dns_domain` ([Guide 07](07-dns-flat-mesh-tailscale-k8s.md)).
+- **Automatic peer discovery:** `quack_tunnel` exposes NetBird peers directly through `tunnel_peers()` (managed server-side access groups, empty `tags`), so `quack_mesh` automatically passes no tag filter when `backend = 'netbird'` — `mesh_discover()` and lazy first-query resolution work out of the box alongside explicit `via_tunnel := 'nb'` links.
 - On Linux kernels without `ip_set_hash_net`, set `NB_FORCE_USERSPACE_FIREWALL=true` in the container environment.
 
 ---
@@ -174,7 +174,6 @@ CALL mesh_up(
     node_id       := 'hub',
     listen        := 'quack:127.0.0.1:9494',
     advertise     := 'quack:127.0.0.1:9494',
-    pull_interval := INTERVAL 0 SECOND,
     cluster_token := '<shared-cluster-token>'
 );
 
@@ -191,9 +190,9 @@ SELECT count(*)::BIGINT FROM "plant-17".mes.orders;
 FROM mesh_doctor();  -- checks tunnel_export (on plant-17) and tunnel_links (on hub)
 ```
 
-> **Operational caveats (current `quack_tunnel` SSH transport):**
-> - Prefer **either** Pattern 1 (`ssh -R`) **or** Pattern 2 (`ssh -L`) directly rather than chaining `ssh -L` into `ssh -R` on the same bastion.
-> - Keep `pull_interval := INTERVAL 0 SECOND` on SSH-linked hubs so background gossip does not share the underlying `libssh2` session concurrently with foreground queries.
+> **Transport details (`quack_tunnel`):**
+> - Managed imports pass `local_port = 0` so the OS allocates an ephemeral loopback port atomically and `quack_mesh` reads back `local_port` and `healthy` from `tunnels()` with zero TOCTOU retries.
+> - SSH forwarding is mutex-guarded and thread-safe, so concurrent federated queries and background LSDB gossip safely share a single bastion connection (no `pull_interval := INTERVAL 0 SECOND` workaround required).
 
 ---
 

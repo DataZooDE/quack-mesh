@@ -14,7 +14,7 @@
 | **Link Admission** | Per-peer `quack` token (`quack_mesh_check_token`) + AST callback (`quack_mesh_check_authorization`) | Peer credentials may call `FROM mesh_exec('<literal>')` **only** (never ad-hoc SQL) and must satisfy `route[hop-1] == session.id`. |
 | **Envelope & LSDB Integrity** | Ed25519 signatures on envelopes (excluding `hop`/`sig`), LSAs, `key_rotation_sig`, and `RevocationRecord` | Relays cannot tamper with SQL, routes, or `principal`; unsigned/unknown-issuer revocations fail closed. |
 | **Remote SQL Guard** | `CheckRemoteMeshSqlAllowed` + DuckDB AST inspector | Blocks `_quack_mesh.*`, `mesh_tmp` (outside `WRITE_STAGE`), control/secret functions (`mesh_up`, `duckdb_secrets`, `duckdb_settings`, `pragma_*`), external/file readers (`read_text`, `read_csv_auto`, `read_parquet`, `glob`), `current_setting`/`getenv`, and admin statements (`PRAGMA`, `SET`, `ATTACH`, `COPY`). |
-| **User AuthN / AuthZ** | `quack-oauth` (`auth_mode := 'quack_oauth'`) | Owner validates caller OIDC/JWT and enforces `quack_oauth_policies` on every `QUERY`, `WRITE`, `CATALOG`, and `STATS` request. |
+| **User AuthN / AuthZ** | `quack-oauth` (`auth_mode := 'quack_oauth'`) | Delegates to `quack_oauth_authorize_sql(token, sql)` for stateless JWT verification, SQL AST AuthZ, `quack_oauth_policies` evaluation, and unified `quack-oauth` audit sink emission (`audit_table` + DuckDB logger) on every `QUERY`, `WRITE`, `CATALOG`, and `STATS` request. |
 
 ---
 
@@ -97,6 +97,7 @@ SELECT count(*) FROM plant_17.hr.salaries;
 ```
 
 - Missing, expired, or tampered JWTs fail closed on `QUERY`, `WRITE`, `CATALOG`, and `STATS` with `MESH_AUTHN_FAILED` (and never poison healthy relay links).
+- Every remote decision is evaluated via `quack_oauth_authorize_sql(token, sql_or_null)`, which reuses `quack-oauth`'s decision cache and emits official `authz_allow`, `authz_deny`, `token_verified`, and `token_rejected` events into DuckDB's logger and the configured `audit_table` (on the `quack_oauth_server` secret) without mutating `session_principals`.
 - `mesh_principal_token` is **session-scoped** (`SET mesh_principal_token = '...'`); `SET GLOBAL mesh_principal_token = '...'` is rejected.
 
 ---
