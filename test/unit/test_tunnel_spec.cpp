@@ -111,24 +111,16 @@ TEST_CASE("MatchesTunnelPeerFilter enforces online, self-exclusion, tags, node_i
 	no_addr.mesh_ip.clear();
 	no_addr.dns_name.clear();
 	REQUIRE_FALSE(MatchesTunnelPeerFilter(no_addr, "", "hub", "100.64.0.1", target));
-}
-
-TEST_CASE("PickEphemeralLoopbackPort returns a usable free loopback TCP port", "[tunnel][spec]") {
-	uint16_t port = PickEphemeralLoopbackPort();
-	REQUIRE(port > 0);
-
-	// Verify we can actually bind the returned port immediately on 127.0.0.1
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	REQUIRE(fd >= 0);
-	int reuse = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-	sockaddr_in addr{};
-	addr.sin_family = AF_INET;
-	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	addr.sin_port = htons(port);
-	const int bind_rc = bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-	close(fd);
-	REQUIRE(bind_rc == 0);
+	// NetBird peer (empty tags) matches when required_tag is empty
+	TunnelPeerCandidate netbird;
+	netbird.backend = "netbird";
+	netbird.host_name = "plant-nb-01";
+	netbird.dns_name = "plant-nb-01.netbird.cloud";
+	netbird.mesh_ip = "100.111.0.10";
+	netbird.tags = {};
+	netbird.online = true;
+	REQUIRE(MatchesTunnelPeerFilter(netbird, "", "hub", "100.111.0.1", target));
+	REQUIRE(target == "100.111.0.10");
 }
 
 TEST_CASE("ParseMdnsTxtRecord handles RFC 6763 key=value arrays and semicolon strings", "[tunnel][mdns]") {

@@ -112,19 +112,31 @@ TEST_CASE("quack-oauth SQL builders and mesh_key fallback evaluation", "[auth_br
 	std::string sql;
 	std::string err;
 
-	REQUIRE(BuildQuackOAuthVerifySql("eyJhbGci.eyJzdWIi.sig'test", sql, err));
-	REQUIRE(sql == "SELECT quack_oauth_check_token('eyJhbGci.eyJzdWIi.sig''test')");
-	REQUIRE_FALSE(BuildQuackOAuthVerifySql("", sql, err));
-
-	REQUIRE(BuildQuackOAuthAuthzSql("sess-1", "SELECT * FROM mes.orders WHERE status = 'OPEN'", sql, err));
+	// AuthN-only mode (empty fragment_sql -> NULL)
+	REQUIRE(BuildQuackOAuthAuthorizeSql("eyJhbGci.eyJzdWIi.sig'test", "", sql, err));
 	REQUIRE(sql ==
-	        "SELECT quack_oauth_check_authorization('sess-1', 'SELECT * FROM mes.orders WHERE status = ''OPEN''')");
-	REQUIRE_FALSE(BuildQuackOAuthAuthzSql("", "SELECT 1", sql, err));
-	REQUIRE_FALSE(BuildQuackOAuthAuthzSql("sess-1", "", sql, err));
+	        "SELECT r.allowed, r.reason, r.subject, r.\"action\" "
+	        "FROM (SELECT quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig''test', NULL) AS r)");
 
-	REQUIRE(BuildQuackOAuthInspectSql("SELECT matnr FROM mes.orders", sql, err));
+	// Full AuthN + SQL AST AuthZ mode (quotes escaped, "action" quoted)
+	REQUIRE(BuildQuackOAuthAuthorizeSql("eyJhbGci.eyJzdWIi.sig", "SELECT * FROM mes.orders WHERE status = 'OPEN'", sql,
+	                                    err));
 	REQUIRE(sql ==
-	        "SELECT action, objects, columns, unsafe, error FROM quack_oauth_inspect_sql('SELECT matnr FROM mes.orders')");
+	        "SELECT r.allowed, r.reason, r.subject, r.\"action\" "
+	        "FROM (SELECT quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig', "
+	        "'SELECT * FROM mes.orders WHERE status = ''OPEN''') AS r)");
+
+	// Rejects empty JWT and embedded NUL bytes
+	REQUIRE_FALSE(BuildQuackOAuthAuthorizeSql("", "SELECT 1", sql, err));
+	REQUIRE_FALSE(BuildQuackOAuthAuthorizeSql("", "", sql, err));
+	std::string nul_jwt = "a.b";
+	nul_jwt.push_back('\0');
+	nul_jwt += ".c";
+	REQUIRE_FALSE(BuildQuackOAuthAuthorizeSql(nul_jwt, "SELECT 1", sql, err));
+	std::string nul_sql = "SELECT ";
+	nul_sql.push_back('\0');
+	nul_sql += "1";
+	REQUIRE_FALSE(BuildQuackOAuthAuthorizeSql("a.b.c", nul_sql, sql, err));
 
 	// mesh_key fallback: reads allowed if sig valid, writes denied by default
 	auto read_ok = EvaluateMeshKeyFallback(/*is_write=*/false, /*allow_writes=*/false, /*signature_verified=*/true);

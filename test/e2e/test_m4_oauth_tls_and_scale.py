@@ -205,6 +205,19 @@ def test_02_quack_oauth_delegated_authn_authz_2hop(oauth_cluster: tuple[Chain3Cl
         "MESH_AUTHN_FAILED" in bad_res["error"] or "MESH_AUTHZ_DENIED" in bad_res["error"]
     ), bad_res
 
+    # 5) Official quack_oauth audit log fired on plant_17 for allow/deny/token_rejected, with zero session_principals leak
+    audit_counts = dict(
+        cluster.node_sql(
+            "plant_17",
+            "SELECT event_type, count(*)::BIGINT FROM quack_oauth_audit_log() GROUP BY event_type",
+        )["rows"]
+    )
+    assert audit_counts.get("authz_allow", 0) >= 1, f"Expected authz_allow in quack_oauth_audit_log(), got: {audit_counts}"
+    assert audit_counts.get("authz_deny", 0) >= 1, f"Expected authz_deny in quack_oauth_audit_log(), got: {audit_counts}"
+    assert audit_counts.get("token_rejected", 0) >= 1, f"Expected token_rejected in quack_oauth_audit_log(), got: {audit_counts}"
+    leaked = cluster.node_sql("plant_17", "SELECT count(*)::BIGINT FROM quack_oauth_current_principal()")["rows"][0][0]
+    assert leaked == 0, f"Expected 0 leaked entries in session_principals, got {leaked}"
+
 
 def test_03_tls_links_and_untrusted_cert_rejected(oauth_cluster: tuple[Chain3Cluster, Path]) -> None:
     """RED: Quack HTTPS links with test-CA certs succeed over 2 hops; untrusted rogue cert is rejected."""

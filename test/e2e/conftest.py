@@ -490,12 +490,20 @@ def oauth_cluster(tmp_path_factory: pytest.TempPathFactory) -> tuple[Chain3Clust
 
     cert_dir = tmp_path_factory.mktemp("m4_tls_certs")
     generate_ca_and_node_certs(cert_dir, ["hub", "relay", "plant_17", "keycloak"])
+    extra_env = {"TLS_CERTS_DIR": str(cert_dir)}
+    oauth_ext = os.environ.get("QUACK_OAUTH_EXT_PATH", "").strip()
+    if oauth_ext:
+        p = Path(oauth_ext).expanduser().resolve()
+        if not p.is_file():
+            pytest.fail(f"QUACK_OAUTH_EXT_PATH not found: {p}")
+        extra_env["QUACK_OAUTH_EXT_DIR"] = str(p.parent)
+        extra_env["QUACK_OAUTH_EXT_FILE"] = p.name
     cluster = Chain3Cluster(
         compose_file=OAUTH_4_YML,
         project_name="qm_m4_oauth_e2e",
         services=("hub", "relay", "plant_17"),
     )
-    cluster.up(mode="mesh", extra_env={"TLS_CERTS_DIR": str(cert_dir)}, build=True)
+    cluster.up(mode="mesh", extra_env=extra_env, build=True)
     try:
         time.sleep(0.2)
         yield cluster, cert_dir

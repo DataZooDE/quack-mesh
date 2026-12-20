@@ -26,7 +26,7 @@ from conftest import Chain3Cluster, E2E_DIR
 
 TUNNEL_SSH_YML = E2E_DIR / "topologies" / "tunnel-ssh.yml"
 DEFAULT_QUACK_TUNNEL_EXT = Path(
-    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
+    "/home/jr/.cache/quack-mesh-root/wt-quack-tunnel-cleanup/build/release/extension/quack_tunnel/quack_tunnel.duckdb_extension"
 )
 
 
@@ -175,7 +175,6 @@ def test_01_ssh_tunnel_export_and_via_tunnel_link(ssh_cluster: tuple[Chain3Clust
             node_id       := 'hub',
             listen        := 'quack:127.0.0.1:9494',
             advertise     := 'quack:127.0.0.1:9494',
-            pull_interval := INTERVAL 0 SECOND,
             cluster_token := 'ssh-e2e-token-01'
         );
         """,
@@ -190,9 +189,9 @@ def test_01_ssh_tunnel_export_and_via_tunnel_link(ssh_cluster: tuple[Chain3Clust
         f"CALL mesh_link_add('plant-17', 'quack:10.239.52.2:19494', '{p17_pub}', token := 'ssh-e2e-token-01');",
     )
 
-    p17_tuns = cluster.node_sql("plant-17", "SELECT tunnel_id, status FROM tunnels()")["rows"]
-    assert p17_tuns and any(str(r[1]).lower().startswith("exporting") for r in p17_tuns), (
-        f"Expected active SSH export tunnel on plant-17, got: {p17_tuns}"
+    p17_tuns = cluster.node_sql("plant-17", "SELECT tunnel_id, status, healthy FROM tunnels()")["rows"]
+    assert p17_tuns and any(r[2] is True for r in p17_tuns), (
+        f"Expected active healthy SSH export tunnel on plant-17, got: {p17_tuns}"
     )
 
     rows = cluster.node_sql(
@@ -233,24 +232,33 @@ def test_02_ssh_tunnel_federated_join_and_doctor(ssh_cluster: tuple[Chain3Cluste
         """,
     )
 
-    tuns = cluster.node_sql("hub", "SELECT tunnel_id, status FROM tunnels()")["rows"]
-    assert tuns and any(str(r[1]).lower().startswith(("listening", "exporting")) for r in tuns), (
-        f"Expected active managed tunnel on hub (Listening/Exporting), got: {tuns}"
+    tuns = cluster.node_sql("hub", "SELECT tunnel_id, status, healthy FROM tunnels()")["rows"]
+    assert tuns and any(r[2] is True for r in tuns), (
+        f"Expected active healthy managed tunnel on hub, got: {tuns}"
     )
 
-    rows = cluster.node_sql(
-        "hub",
-        """
-        SELECT m.matnr, count(*)::BIGINT AS cnt
-        FROM "plant-17".mes.orders o
-        JOIN sap.mara m USING (matnr)
-        WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
-        GROUP BY m.matnr
-        ORDER BY m.matnr
-        """,
-    )["rows"]
-    assert len(rows) == 200, f"Expected 200 materials over SSH -L import, got {len(rows)}"
-    assert sum(r[1] for r in rows) == 4000, f"Expected 4000 orders over SSH -L import, got {sum(r[1] for r in rows)}"
+    # Concurrent federated joins while background LSDB gossip is active over the same SSH tunnel
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _run_join(idx: int) -> tuple[int, int]:
+        res = cluster.node_sql(
+            "hub",
+            """
+            SELECT m.matnr, count(*)::BIGINT AS cnt
+            FROM "plant-17".mes.orders o
+            JOIN sap.mara m USING (matnr)
+            WHERE m.mtart = 'FERT' AND m.matnr <= 'MAT-000800'
+            GROUP BY m.matnr
+            ORDER BY m.matnr
+            """,
+        )["rows"]
+        return len(res), sum(r[1] for r in res)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_run_join, range(4)))
+    for n_mats, n_orders in results:
+        assert n_mats == 200, f"Expected 200 materials over concurrent SSH -L import, got {n_mats}"
+        assert n_orders == 4000, f"Expected 4000 orders over concurrent SSH -L import, got {n_orders}"
 
     doc = cluster.node_sql("hub", "SELECT check_name, status FROM mesh_doctor()")["rows"]
     by_name = {r[0]: r[1] for r in doc}
