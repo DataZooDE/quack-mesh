@@ -85,6 +85,20 @@ With the plugin loaded, `anofox_plot_mesh(...)` automatically:
 - layers edge label pills cleanly above all edge strokes (below node cards), and
 - supports light & dark themes, `focus` + `hops` ego-graph filtering, and `assets/mesh-zoom.{js,css}`.
 
+#### Rendered Output Examples
+
+*Hybrid multi-region factory mesh (Tailscale WireGuard, SSH bastion with failover backup route, local mDNS, K8s DNS, active semi-join flow, and pending approval):*
+
+<p align="center"><img src="../assets/viz-hybrid-factory-mesh.svg" alt="Hybrid multi-region factory mesh rendered by anofox-visualization" width="880"></p>
+
+*Dense single-host mesh (18 DuckDB instances on `127.0.0.1:9400–9425` with compact cards and `:port` badges):*
+
+<p align="center"><img src="../assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host mesh rendered by anofox-visualization" width="880"></p>
+
+*Dark-mode Operations Console (KPI cards, topology graph, semi-join byte pruning, and Dijkstra route cost):*
+
+<p align="center"><img src="../assets/viz-console-dark.svg" alt="Dark-mode anofox-visualization operations console for quack-mesh" width="880"></p>
+
 ---
 
 ## 4. Static Snapshot & Offline Linting (`dashboard --check`)

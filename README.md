@@ -179,6 +179,39 @@ CALL mesh_up();
 
 ---
 
+## Visualizing the Mesh (`anofox-visualization`)
+
+Every node exposes its live topology as plain SQL (`mesh_topology_nodes()`, `mesh_topology_edges()`, `mesh_routes()`, `mesh_trace()`) and can launch an interactive [anofox-visualization](https://github.com/DataZooDE/anofox-visualization) console in one call:
+
+```sql
+-- check:synopsis
+CALL mesh_visualize(port := 8095);          -- launches live 4-tab console (port := 0 auto-picks a free port)
+CALL mesh_visualize_refresh();              -- re-export snapshot Parquet tables
+CALL mesh_reconcile(desired_links := 'desired_links', dry_run := true); -- declarative topology diff
+```
+
+The examples below were rendered directly by `anofox-visualization` using the bundled [`quack-mesh` WASM plugin](plugins/anofox-viz-mesh/) (`anofox_plot_mesh(...)`):
+
+### 1. Hybrid Multi-Region Factory Mesh (Tailscale + SSH Bastion + Local mDNS + K8s DNS)
+
+All four lanes (`Coordinator`, `Relay`, `Leaf / Owner`, `Pending`) and discovery modes in one view — highlighting a degraded OpenSSH bastion (`bastion-dmz`), a dashed pre-chunk failover backup path (`QS1`), a pending join request (`plant-graz`), and an active 2-hop semi-join flow (`4,000 rows · 80 KB`) in orange:
+
+<p align="center"><img src="docs/assets/viz-hybrid-factory-mesh.svg" alt="Hybrid multi-region factory mesh rendered by anofox-visualization showing Coordinator, Relays across Tailscale WireGuard and SSH bastion, mDNS/TOFU/K8s DNS leaves, active semi-join flow, failover backup route, and a pending join approval" width="880"></p>
+
+### 2. Dense Multi-Instance Single-Host Mesh (18 DuckDB Processes on One Machine)
+
+When many DuckDB instances share a single host (`127.0.0.1:9400–9425`), the plugin automatically switches to compact multi-column cards with explicit `:port` disambiguation so dense local meshes stay readable:
+
+<p align="center"><img src="docs/assets/viz-same-host-cluster.svg" alt="Dense 18-instance single-host quack-mesh rendered by anofox-visualization showing hub-00, two local relays, and 15 leaf DuckDB processes on 127.0.0.1 ports 9400 to 9425 with compact multi-column layout" width="880"></p>
+
+### 3. Dark-Mode Operations Console (KPIs, Topology & Semi-Join Byte Pruning)
+
+Full `anofox-visualization` dashboard combining KPI summary cards, the dark-mode topology graph, and federated query metrics (`mesh_trace()` byte pruning vs. Dijkstra route cost). See [Guide 09: Visualizing & Reconciling the Mesh](docs/guides/09-visualizing-the-mesh.md) and [`examples/09_anofox_viz_dashboard`](examples/09_anofox_viz_dashboard/) to run it against your own mesh:
+
+<p align="center"><img src="docs/assets/viz-console-dark.svg" alt="Dark-mode anofox-visualization operations console for quack-mesh showing KPI summary cards, live mesh topology, semi-join byte pruning bar chart, and Dijkstra route cost breakdown" width="880"></p>
+
+---
+
 ## Documentation & Examples
 
 `quack-mesh` documentation splits into two complementary threads: **Setup & Operations Guides** (how to configure and run) and **Background, Principles & Architecture** (why it works that way).
@@ -243,9 +276,9 @@ Requires DuckDB `v2.0.1` submodules (`git submodule update --init --recursive`),
 
 ```bash
 make release      # Build quack_mesh.duckdb_extension + Catch2 unit test binary
-make unit_test    # Run fast pure C++17 Catch2 tests (54,806 assertions)
+make unit_test    # Run fast pure C++17 Catch2 tests (55,563 assertions)
 make test         # Run DuckDB sqllogictests
-make examples     # Run all 8 multi-process loopback examples
+make examples     # Run all 9 multi-process loopback examples
 make check_docs   # Validate doc SQL fences, identifiers, links, and plugin manifests
 make e2e          # Run Docker Compose + TCP/netem network E2E suites
 ```
