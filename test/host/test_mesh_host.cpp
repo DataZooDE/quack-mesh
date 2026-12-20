@@ -3,6 +3,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/types/vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/function/pragma_function.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -14,6 +15,7 @@
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 
+#include "core_functions_extension.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/invite_token.hpp"
@@ -117,7 +119,14 @@ unique_ptr<BaseSecret> CreateStubTunnelSecret(ClientContext &, CreateSecretInput
 	return std::move(res);
 }
 
-void RegisterStubTunnelExtension(DatabaseInstance &db, std::atomic<int> &export_calls) {
+std::atomic<int> g_stub_export_calls{0};
+
+void FailStubTunnelExport(ClientContext &, const FunctionParameters &) {
+	g_stub_export_calls.fetch_add(1);
+	throw InvalidInputException("tunnel_export must not be called when host_managed_export := true");
+}
+
+void RegisterStubTunnelExtension(DatabaseInstance &db) {
 	ExtensionLoader loader(db, "stub_tunnel");
 	SecretType st;
 	st.name = "tunnel";
@@ -144,16 +153,12 @@ void RegisterStubTunnelExtension(DatabaseInstance &db, std::atomic<int> &export_
 
 	// Note: PRAGMA tunnel_export(...) would be called by ExportViaTunnel; registering a failing pragma proves
 	// ExportViaTunnel is skipped when host_managed_export := true.
-	auto fail_export = [&export_calls](ClientContext &, const FunctionParameters &) {
-		export_calls.fetch_add(1);
-		throw InvalidInputException("tunnel_export must not be called when host_managed_export := true");
-	};
-	PragmaFunction pf = PragmaFunction::PragmaCall("tunnel_export", fail_export, {}, LogicalType::INVALID);
-	pf.named_parameters[Identifier("secret")] = LogicalType::VARCHAR;
-	pf.named_parameters[Identifier("local_host")] = LogicalType::VARCHAR;
-	pf.named_parameters[Identifier("local_port")] = LogicalType::INTEGER;
-	pf.named_parameters[Identifier("remote_port")] = LogicalType::INTEGER;
-	loader.RegisterFunction(pf);
+	FunctionSignature sig;
+	sig.AddKeywordOnly(Identifier("secret"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	sig.AddKeywordOnly(Identifier("local_host"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
+	sig.AddKeywordOnly(Identifier("local_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
+	sig.AddKeywordOnly(Identifier("remote_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
+	loader.RegisterFunction(PragmaFunction::PragmaCall("tunnel_export", FailStubTunnelExport, std::move(sig)));
 }
 
 void RegisterStubOAuthAuthorizeSql(DatabaseInstance &db) {
@@ -189,10 +194,11 @@ TEST_CASE("Hardened DuckDB supports mesh_up(host_managed_listener := true, host_
 	config.SetOptionByName("lock_configuration", Value::BOOLEAN(true));
 
 	DuckDB db(tmp.path.string(), &config);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 
-	std::atomic<int> export_calls{0};
-	RegisterStubTunnelExtension(*db.instance, export_calls);
+	g_stub_export_calls.store(0);
+	RegisterStubTunnelExtension(*db.instance);
 
 	Connection conn(db);
 	// File-backed DB must still allow temporary tunnel secret under allow_persistent_secrets=false.
@@ -205,7 +211,7 @@ TEST_CASE("Hardened DuckDB supports mesh_up(host_managed_listener := true, host_
 	    "host_managed_listener := true, host_managed_export := true)");
 	INFO("mesh_up error: " << (up_res->HasError() ? up_res->GetError() : ""));
 	REQUIRE_FALSE(up_res->HasError());
-	REQUIRE(export_calls.load() == 0);
+	REQUIRE(g_stub_export_calls.load() == 0);
 
 	auto &state = GetMeshState(*db.instance);
 	REQUIRE(state.initialized);
@@ -295,6 +301,7 @@ TEST_CASE("EnsureQuackExtensionLoaded throws actionable error when enable_extern
 TEST_CASE("SetMeshRemoteWritesDisabled blocks WRITE/WRITE_STAGE/WRITE_COMMIT in all auth_modes before authorizer",
           "[mesh_host][writes]") {
 	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 	Connection conn(db);
 
@@ -330,9 +337,10 @@ TEST_CASE("SetMeshRemoteWritesDisabled blocks WRITE/WRITE_STAGE/WRITE_COMMIT in 
 
 	// Also blocked in mesh_key mode even when mesh_allow_writes = true.
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
-	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'owner', listen := '', advertise := 'quack:owner:9500', "
-	                         "auth_mode := 'mesh_key', host_managed_listener := true)")
-	                  ->HasError());
+	auto up_mk = conn.Query("CALL mesh_up(node_id := 'owner', listen := '', advertise := 'quack:owner:9500', "
+	                        "auth_mode := 'mesh_key', host_managed_listener := true)");
+	INFO("mesh_up mesh_key error: " << (up_mk->HasError() ? up_mk->GetError() : ""));
+	REQUIRE_FALSE(up_mk->HasError());
 	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
 	const std::string wire_mk =
 	    MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE, "INSERT INTO main.t VALUES (7)");
@@ -358,6 +366,7 @@ TEST_CASE("SetMeshRemoteWritesDisabled blocks WRITE/WRITE_STAGE/WRITE_COMMIT in 
 TEST_CASE("Injected IMeshAuthorizer, MeshExecutionBinder (prep+stream), and HostConnectionMarker",
           "[mesh_host][hooks]") {
 	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 
 	std::atomic<int> host_marker_calls{0};
@@ -436,6 +445,7 @@ TEST_CASE("Injected IMeshAuthorizer, MeshExecutionBinder (prep+stream), and Host
 TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<literal>'), and clean up",
           "[mesh_host][peer_auth]") {
 	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 	Connection conn(db);
 
@@ -483,6 +493,7 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 
 	// Invite session allows only PAIR_HELLO / PAIR_STATUS.
 	auto inv_res = conn.Query("SELECT token FROM mesh_invite()");
+	INFO("mesh_invite error: " << (inv_res->HasError() ? inv_res->GetError() : ""));
 	REQUIRE_FALSE(inv_res->HasError());
 	auto inv_tok = inv_res->Fetch()->GetValue(0, 0).ToString();
 	quack_mesh::InviteToken parsed_inv;

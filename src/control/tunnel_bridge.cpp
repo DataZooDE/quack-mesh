@@ -1,4 +1,5 @@
 #include "quack_mesh/tunnel_bridge.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
 
@@ -37,6 +38,7 @@ string GetKvFieldLocal(const KeyValueSecret &kv, const char *key) {
 std::unordered_map<int64_t, TunnelLiveState> QueryLiveTunnelStates(DatabaseInstance &db) {
 	std::unordered_map<int64_t, TunnelLiveState> states;
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 	auto res = conn.Query("SELECT tunnel_id, healthy, status FROM tunnels()");
 	if (!res->HasError()) {
 		while (auto chunk = res->Fetch()) {
@@ -71,6 +73,7 @@ std::unordered_map<int64_t, TunnelLiveState> QueryLiveTunnelStates(DatabaseInsta
 
 void EnsureErplTunnelLoaded(DatabaseInstance &db) {
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 	auto res = conn.Query("SELECT DISTINCT function_name FROM duckdb_functions() "
 	                      "WHERE function_name IN ('tunnel_import', 'tunnel_export', 'tunnels')");
 	if (res->HasError()) {
@@ -163,6 +166,7 @@ TunnelExportResult ExportViaTunnel(DatabaseInstance &db, MeshInstanceState &stat
 	sql += ")";
 
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh: tunnel_export failed on secret '%s': %s", secret_name,
@@ -254,6 +258,7 @@ TunnelImportResult EnsureImportTunnel(DatabaseInstance &db, MeshInstanceState &s
 	    "PRAGMA tunnel_import(secret=%s, remote_host=%s, remote_port=%u, local_port=0)",
 	    SqlQuote(secret_name), SqlQuote(remote_host), static_cast<unsigned>(remote_port));
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh: tunnel_import failed for peer '%s' (%s:%u via '%s'): %s", peer_id,
@@ -308,6 +313,7 @@ vector<TunnelRawPeer> QueryRawTunnelPeers(DatabaseInstance &db, const string &se
 	EnsureErplTunnelLoaded(db);
 	vector<TunnelRawPeer> peers;
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 	string args = "secret := " + SqlQuote(secret_name);
 	if (!tag.empty()) {
 		args += ", tag := " + SqlQuote(tag);
@@ -364,6 +370,7 @@ void CloseManagedTunnel(DatabaseInstance &db, MeshInstanceState &state, int64_t 
 	}
 	try {
 		Connection conn(db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		conn.Query(StringUtil::Format("PRAGMA tunnel_close(%lld)", static_cast<long long>(tunnel_id)));
 	} catch (...) {
 		// Best-effort teardown.
@@ -388,6 +395,7 @@ void CloseAllManagedTunnels(DatabaseInstance &db, MeshInstanceState &state) {
 		return;
 	}
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	for (int64_t tid : ids) {
 		try {
 			conn.Query(StringUtil::Format("PRAGMA tunnel_close(%lld)", static_cast<long long>(tid)));

@@ -103,9 +103,12 @@ if(Catch2_FOUND)
     add_executable(quack_mesh_host_tests
         test/host/test_mesh_host.cpp
     )
-    target_include_directories(quack_mesh_host_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
+    target_include_directories(quack_mesh_host_tests PRIVATE
+        "${CMAKE_CURRENT_LIST_DIR}/src/include"
+        "${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/core_functions/include"
+    )
     target_compile_features(quack_mesh_host_tests PRIVATE cxx_std_17)
-    target_link_libraries(quack_mesh_host_tests PRIVATE ${EXTENSION_NAME} duckdb_static Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
+    target_link_libraries(quack_mesh_host_tests PRIVATE ${EXTENSION_NAME} core_functions_extension duckdb_static Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
     set_target_properties(quack_mesh_host_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
     )
