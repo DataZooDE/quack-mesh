@@ -148,7 +148,8 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
 				return true;
 			}
-		} else if (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network") {
+		} else if ((!mesh.host_managed_listener || tok.empty()) &&
+		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
 			mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
 			return true;
 		}
@@ -1898,6 +1899,7 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 
 	const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(StringUtil::Format(
 	    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
 	    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
@@ -2626,6 +2628,7 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 	if (include_trace) {
 		const string tbl = QuoteMeshSqlIdentifier(state_catalog) + "._quack_mesh.trace_local";
 		Connection conn(*context.db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		if (trace_qid.empty()) {
 			auto qres = conn.Query(StringUtil::Format("SELECT qid FROM %s ORDER BY t0 DESC LIMIT 1", tbl));
 			if (!qres->HasError()) {
@@ -2712,6 +2715,7 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 	std::vector<quack_mesh::DesiredLinkSpec> desired_links;
 	std::vector<quack_mesh::DesiredDecision> decisions;
 	Connection read_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, read_conn);
 
 	if (!desired_links_src.empty()) {
 		const string rel = QuoteQualifiedRelation(desired_links_src);
@@ -2805,6 +2809,7 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 	auto gs = make_uniq<VectorRowsGlobalState>();
 
 	Connection exec_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, exec_conn);
 	for (const auto &act : plan) {
 		const string op_str = quack_mesh::ReconcileOpToString(act.op);
 		if (act.op == quack_mesh::ReconcileOp::CONFLICT) {

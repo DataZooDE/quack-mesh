@@ -511,5 +511,17 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE_FALSE(AuthorizeMeshPeerQuery(*db.instance, "sid-inv",
 	                                     "SELECT * FROM mesh_exec(" + SqlQuote(pair_hello_wire) + ")"));
 
+	// Host-managed flat-discovery oauth mode with empty cluster_token must NOT capture Bearer JWTs as peer links.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.host_managed_listener = true;
+		state.tunnel_secret = "gw_tunnel";
+		state.dns_trust = "oauth";
+		state.cluster_token.clear();
+	}
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-jwt", "Bearer eyJhbGci.eyJzdWIi.sig"));
+	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-empty", ""));
+	RemoveMeshPeerSession(*db.instance, "sid-empty");
+
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
