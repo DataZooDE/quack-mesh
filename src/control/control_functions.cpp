@@ -1996,6 +1996,81 @@ string MapLinkStateToBadge(const string &link_state) {
 	return "ok";
 }
 
+string ExtractHostFromUri(const string &raw_uri) {
+	string ep = ExtractHostPortDisplay(raw_uri);
+	if (ep.empty()) {
+		return "";
+	}
+	if (ep.front() == '[') {
+		const auto close = ep.find(']');
+		if (close != string::npos) {
+			return ep.substr(1, close - 1);
+		}
+		return ep;
+	}
+	const auto colon = ep.rfind(':');
+	if (colon != string::npos) {
+		const string tail = ep.substr(colon + 1);
+		bool all_digits = !tail.empty();
+		for (unsigned char c : tail) {
+			if (c < '0' || c > '9') {
+				all_digits = false;
+				break;
+			}
+		}
+		if (all_digits) {
+			return ep.substr(0, colon);
+		}
+	}
+	return ep;
+}
+
+bool IsLoopbackHost(const string &host) {
+	const string low = StringUtil::Lower(host);
+	return low == "127.0.0.1" || low == "localhost" || low == "::1";
+}
+
+string InferMeshZone(const string &uri, const string &source, const string &dns_domain, const string &tunnel_secret,
+                     bool mdns_enabled, const std::unordered_map<string, size_t> &host_counts, bool is_self) {
+	const string host = ExtractHostFromUri(uri);
+	if (!host.empty()) {
+		auto hit = host_counts.find(StringUtil::Lower(host));
+		const bool shared = (hit != host_counts.end() && hit->second >= 2);
+		if (IsLoopbackHost(host) || shared) {
+			return "Host " + host;
+		}
+	}
+	if (is_self) {
+		if (mdns_enabled) {
+			return "Local LAN (mDNS)";
+		}
+		if (!tunnel_secret.empty()) {
+			return "WireGuard / Tunnel";
+		}
+		if (!dns_domain.empty()) {
+			return "DNS · " + dns_domain;
+		}
+		if (!host.empty()) {
+			return "Host " + host;
+		}
+		return "Local Mesh";
+	}
+	const string src = StringUtil::Lower(source);
+	if (src == "mdns") {
+		return "Local LAN (mDNS)";
+	}
+	if (src == "tunnel") {
+		return "WireGuard / Tunnel";
+	}
+	if (src == "ssh") {
+		return "SSH Tunnel";
+	}
+	if (src == "dns" || src == "srv") {
+		return !dns_domain.empty() ? ("DNS · " + dns_domain) : "Flat DNS";
+	}
+	return "Paired Mesh";
+}
+
 unique_ptr<FunctionData> MeshTopologyNodesBind(ClientContext &, TableFunctionBindInput &input,
                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
@@ -2015,40 +2090,22 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 	}
 	RecomputeRoutingTableLocked(state);
 
-	// Classify relays: any node sitting as an intermediate hop in a reachable route,
-	// or advertising > 1 distinct peer in its LSDB links_json.
-	std::unordered_set<string> relay_nodes;
-	for (const auto &rt : state.routing_table.AllRoutes()) {
-		if (rt.reachable && rt.path.size() >= 3) {
-			for (size_t i = 1; i + 1 < rt.path.size(); ++i) {
-				relay_nodes.insert(rt.path[i]);
-			}
-		}
+	// Count hosts across self and peer links so multi-instance hosts group into "Host <host>" zones.
+	std::unordered_map<string, size_t> host_counts;
+	const string self_endpoint = !state.listen.empty() ? state.listen : state.advertise;
+	const string self_host = StringUtil::Lower(ExtractHostFromUri(self_endpoint));
+	if (!self_host.empty()) {
+		host_counts[self_host]++;
 	}
-	for (const auto &kv : state.lsdb) {
-		if (kv.first == state.node_id) {
+	for (const auto &kv : state.links) {
+		const auto &l = kv.second;
+		if (l.peer_id == state.node_id) {
 			continue;
 		}
-		auto arr = nlohmann::json::parse(kv.second.links_json, nullptr, false);
-		if (!arr.is_array()) {
-			continue;
-		}
-		std::unordered_set<string> peers;
-		for (const auto &elem : arr) {
-			if (!elem.is_object()) {
-				continue;
-			}
-			const auto st_it = elem.find("state");
-			if (st_it != elem.end() && st_it->is_string() && StringUtil::Upper(st_it->get<string>()) == "DOWN") {
-				continue;
-			}
-			const auto pid_it = elem.find("peer_id");
-			if (pid_it != elem.end() && pid_it->is_string() && !pid_it->get<string>().empty()) {
-				peers.insert(pid_it->get<string>());
-			}
-		}
-		if (peers.size() > 1) {
-			relay_nodes.insert(kv.first);
+		const string display_uri = l.via_tunnel.empty() ? l.uri : (l.remote_uri.empty() ? l.uri : l.remote_uri);
+		const string h = StringUtil::Lower(ExtractHostFromUri(display_uri));
+		if (!h.empty()) {
+			host_counts[h]++;
 		}
 	}
 
@@ -2068,13 +2125,14 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		}
 	};
 
-	// 1. Self (Coordinator)
-	const string self_endpoint = !state.listen.empty() ? state.listen : state.advertise;
+	// 1. Local session node (equal peer placed in its real network/host zone)
 	const string self_hp = ExtractHostPortDisplay(self_endpoint);
-	const string self_stat = self_hp.empty() ? "client" : self_hp;
-	const string self_story = self_hp.empty() ? ("Local node (" + state.auth_mode + ")")
-	                                          : (self_hp + " · Local node (" + state.auth_mode + ")");
-	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", "Coordinator", self_story, 0.0, 0, "self");
+	const string self_stat = self_hp.empty() ? "local" : self_hp;
+	const string self_story = self_hp.empty() ? ("This node (" + state.auth_mode + ")")
+	                                          : (self_hp + " · This node (" + state.auth_mode + ")");
+	const string self_zone = InferMeshZone(self_endpoint, "self", state.dns_domain, state.tunnel_secret,
+	                                       state.mdns_enabled, host_counts, true);
+	upsert_node(state.node_id, state.node_id, self_stat, "ok", "self", self_zone, self_story, 0.0, 0, "self");
 
 	// 2. Direct links
 	for (const auto &kv : state.links) {
@@ -2084,19 +2142,20 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 		}
 		const string src = l.source.empty() ? "paired" : l.source;
 		const string status = MapLinkStateToBadge(l.state);
-		const string lane = relay_nodes.count(l.peer_id) ? "Relay" : "Leaf";
+		const string display_uri = l.via_tunnel.empty() ? l.uri : (l.remote_uri.empty() ? l.uri : l.remote_uri);
+		const string zone = InferMeshZone(display_uri, src, state.dns_domain, state.tunnel_secret,
+		                                  state.mdns_enabled, host_counts, false);
 		int32_t hops = 1;
 		if (auto rt = state.routing_table.GetRoute(l.peer_id); rt && rt->reachable && rt->path.size() > 1) {
 			hops = static_cast<int32_t>(rt->path.size() - 1);
 		}
 		const string mainstat =
 		    l.rtt_ms > 0.0 ? StringUtil::Format("%.1f ms", l.rtt_ms) : (l.state.empty() ? "UP" : l.state);
-		const string display_uri = l.via_tunnel.empty() ? l.uri : (l.remote_uri.empty() ? l.uri : l.remote_uri);
 		string story = ExtractHostPortDisplay(display_uri);
 		if (!l.via_tunnel.empty()) {
 			story += " via " + l.via_tunnel;
 		}
-		upsert_node(l.peer_id, l.peer_id, mainstat, status, src, lane, story, l.rtt_ms, hops, src);
+		upsert_node(l.peer_id, l.peer_id, mainstat, status, src, zone, story, l.rtt_ms, hops, src);
 	}
 
 	// 3. Multi-hop LSDB peers not directly linked
@@ -2123,10 +2182,11 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 			}
 		}
 		const string status = reachable ? "ok" : "bad";
-		const string lane = relay_nodes.count(nid) ? "Relay" : "Leaf";
+		const string zone = InferMeshZone("", "lsdb", state.dns_domain, state.tunnel_secret, state.mdns_enabled,
+		                                  host_counts, false);
 		const string mainstat = reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
 		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
-		upsert_node(nid, nid, mainstat, status, "lsdb", lane, story, cost, hops, "lsdb");
+		upsert_node(nid, nid, mainstat, status, "lsdb", zone, story, cost, hops, "lsdb");
 	}
 
 	// 3b. Reachable routed destinations referenced by a peer LSA before their own LSA arrives
@@ -2143,10 +2203,11 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyNodesInit(ClientContext &contex
 			path_str += rt.path[i];
 		}
 		const string status = rt.reachable ? "ok" : "bad";
-		const string lane = relay_nodes.count(rt.dest) ? "Relay" : "Leaf";
+		const string zone = InferMeshZone("", "lsdb", state.dns_domain, state.tunnel_secret, state.mdns_enabled,
+		                                  host_counts, false);
 		const string mainstat = rt.reachable ? StringUtil::Format("%d hop%s", hops, hops == 1 ? "" : "s") : "unreachable";
 		const string story = path_str.empty() ? "Known via LSDB" : ("Route: " + path_str);
-		upsert_node(rt.dest, rt.dest, mainstat, status, "lsdb", lane, story, rt.cost, hops, "lsdb");
+		upsert_node(rt.dest, rt.dest, mainstat, status, "lsdb", zone, story, rt.cost, hops, "lsdb");
 	}
 
 	// 4. Pending peers awaiting approval

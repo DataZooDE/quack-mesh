@@ -16,14 +16,14 @@ SET VARIABLE pending_node = (
 SET VARIABLE plan_graph = json_object(
     'nodes', COALESCE(
         (SELECT list({'id': id, 'type': CASE
-            WHEN lane = 'Coordinator' THEN 'hub'
-            WHEN lane = 'Relay' THEN 'relay'
-            WHEN "group" = 'dns' THEN 'dns_peer'
+            WHEN "group" = 'dns' OR "group" = 'srv' THEN 'dns_peer'
             WHEN "group" = 'tunnel' THEN 'tunnel_peer'
-            ELSE 'plant'
+            WHEN "group" = 'ssh' THEN 'ssh_peer'
+            WHEN "group" = 'mdns' THEN 'mdns_peer'
+            ELSE 'peer'
         END, 'label': title})
          FROM mesh_topology_nodes
-         WHERE lane <> 'Pending'),
+         WHERE lane <> 'Pending' AND lane <> 'Revoked'),
         []
     ),
     'edges', COALESCE(
@@ -62,16 +62,15 @@ WHERE upper(status) IN ('WARN', 'FAIL', 'BAD', 'ERROR');
 
 SELECT 1::ENDGROUP;
 
-SELECT v AS lane_filter ::DROPDOWN,
+SELECT v AS status_filter ::DROPDOWN,
        lbl AS option_label ::OPTION_LABEL,
        (v = 'All') ::DEFAULT,
-       'Lane' ::LABEL
+       'Status' ::LABEL
 FROM (VALUES
-    ('All',         'All lanes'),
-    ('Coordinator', 'Coordinator'),
-    ('Relay',       'Relay'),
-    ('Leaf',        'Leaf / Owner'),
-    ('Pending',     'Pending')
+    ('All',  'All statuses'),
+    ('ok',   'Healthy (ok)'),
+    ('warn', 'Pending / warn'),
+    ('bad',  'Revoked / down')
 ) t(v, lbl);
 
 SELECT v AS source_filter ::DROPDOWN,
@@ -101,12 +100,7 @@ FROM (VALUES
 
 SELECT id ::DIAGRAM,
        title ::LABEL,
-       CASE
-           WHEN lane = 'Coordinator' THEN 'Coordinator'
-           WHEN lane = 'Relay' THEN 'Relay'
-           WHEN lane = 'Pending' THEN 'Pending'
-           ELSE 'Leaf'
-       END ::LANE,
+       lane ::LANE,
        "group" ::CATEGORY,
        rtt_ms ::METRIC,
        status ::BADGE,
@@ -120,11 +114,11 @@ SELECT id ::DIAGRAM,
            'status': status,
            'tip': tip
        }) FROM mesh_topology_edges) ::EDGES,
-       'Mesh Topology'::TITLE,
-       'Click any node to inspect details and routes below'::SUBTITLE,
-       'Coordinator:local | Relay:teal | Leaf:plant | Pending:amber'::INFO
+       'P2P Mesh Topology'::TITLE,
+       'Equal peers grouped by network / host zone (click any node to inspect)'::SUBTITLE,
+       'This Node:yellow | Peer:card | Pending:amber | Revoked:red'::INFO
 FROM mesh_topology_nodes
-WHERE (COALESCE(getvariable('lane_filter'), 'All') = 'All' OR lane = getvariable('lane_filter'))
+WHERE (COALESCE(getvariable('status_filter'), 'All') = 'All' OR status = getvariable('status_filter'))
   AND (COALESCE(getvariable('source_filter'), 'All') = 'All' OR "group" = getvariable('source_filter'))
   AND (COALESCE(hops, 0) <= CAST(COALESCE(NULLIF(getvariable('hop_radius'), ''), '99') AS INTEGER));
 
@@ -256,16 +250,16 @@ SELECT 'Visual Topology Planner'::TAB;
 
 SELECT type ::DIAGRAM_PALETTE, label, connects_to
 FROM (VALUES
-    ('hub',         'Coordinator Hub', ['relay', 'plant', 'dns_peer', 'tunnel_peer']),
-    ('relay',       'Relay Node',      ['relay', 'plant', 'dns_peer', 'tunnel_peer']),
-    ('plant',       'Plant / Owner',   []),
-    ('dns_peer',    'DNS Signed Peer', ['plant']),
-    ('tunnel_peer', 'WireGuard Peer',  ['relay', 'plant'])
+    ('peer',        'Mesh Peer',       ['peer', 'mdns_peer', 'dns_peer', 'tunnel_peer', 'ssh_peer']),
+    ('mdns_peer',   'LAN mDNS Peer',   ['peer', 'mdns_peer', 'dns_peer', 'tunnel_peer', 'ssh_peer']),
+    ('dns_peer',    'DNS Signed Peer', ['peer', 'mdns_peer', 'dns_peer', 'tunnel_peer', 'ssh_peer']),
+    ('tunnel_peer', 'WireGuard Peer',  ['peer', 'mdns_peer', 'dns_peer', 'tunnel_peer', 'ssh_peer']),
+    ('ssh_peer',    'SSH Tunnel Peer', ['peer', 'mdns_peer', 'dns_peer', 'tunnel_peer', 'ssh_peer'])
 ) t(type, label, connects_to);
 
 SELECT id ::DIAGRAM_CHECK, status, message
 FROM (
-    WITH RECURSIVE
+    WITH
     nodes AS (
         SELECT n->>'id' AS id, n->>'type' AS type
         FROM (SELECT unnest((getvariable('plan_graph')->'nodes')::JSON[]) AS n)
@@ -273,29 +267,16 @@ FROM (
     edges AS (
         SELECT e->>'from' AS src, e->>'to' AS dst
         FROM (SELECT unnest((getvariable('plan_graph')->'edges')::JSON[]) AS e)
-    ),
-    depths(id, depth) AS (
-        SELECT id, 0 FROM nodes WHERE type = 'hub'
-        UNION
-        SELECT e.dst, d.depth + 1
-        FROM depths d
-        JOIN edges e ON e.src = d.id
-        WHERE d.depth < 12
     )
     -- Isolated nodes
-    SELECT id, 'bad' AS status, 'isolated node — no incoming or outgoing links' AS message
+    SELECT id, 'bad' AS status, 'isolated peer — no P2P links' AS message
     FROM nodes
     WHERE id NOT IN (SELECT src FROM edges UNION SELECT dst FROM edges)
     UNION ALL
-    -- Single-relay redundancy warning (no QS1 failover)
-    SELECT NULL, 'warn', 'single relay in plan — no QS1 failover path'
-    WHERE (SELECT count(*) FROM nodes WHERE type = 'relay') = 1
-    UNION ALL
-    -- Depth > 8 warning
-    SELECT id, 'warn', 'hop depth exceeds 8 (' || CAST(max(depth) AS VARCHAR) || ' hops from hub)'
-    FROM depths
-    GROUP BY id
-    HAVING max(depth) > 8
+    -- Single-link peer redundancy hint (no alternate path)
+    SELECT id, 'warn', 'single P2P link — no alternate route if that peer drops'
+    FROM nodes
+    WHERE (SELECT count(*) FROM edges WHERE src = nodes.id OR dst = nodes.id) = 1
 );
 
 SELECT n->>'id' AS id ::DIAGRAM,

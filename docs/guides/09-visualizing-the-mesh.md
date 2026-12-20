@@ -56,7 +56,7 @@ You can query the graph-contract views directly from SQL or pass them straight t
 
 ```sql
 -- check:synopsis
--- Inspect nodes (lanes: Coordinator, Relay, Leaf, Pending, Revoked)
+-- Inspect equal peers grouped by network / host zone (e.g. 'Host 127.0.0.1', 'Local LAN (mDNS)', 'WireGuard / Tunnel', 'Pending', 'Revoked')
 SELECT id, status, "group", lane, rtt_ms, hops, story
 FROM mesh_topology_nodes();
 

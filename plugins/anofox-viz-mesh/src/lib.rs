@@ -44,7 +44,7 @@ impl Plugin for QuackMeshPlugin {
         roles: &[Role {
             token: "MESH_TOPOLOGY",
             aliases: &[],
-            summary: "quack-mesh topology nodes (Coordinator, Relay, Leaf, Pending)",
+            summary: "quack-mesh P2P topology nodes grouped by network/host zone",
         }],
     };
 
@@ -181,7 +181,7 @@ fn parse_render_input(input: &RenderInput) -> (Vec<MeshNode>, Vec<MeshEdge>) {
             },
             lane: {
                 let l = get_s(lane_c);
-                if l.is_empty() { "Leaf".to_string() } else { l }
+                if l.is_empty() { "Mesh Peers".to_string() } else { l }
             },
             story: story_val,
             rtt_ms: rtt_c.and_then(|c| c.f64(i)),
@@ -262,7 +262,7 @@ fn parse_nodes(rows: &[Map<String, Json>]) -> Vec<MeshNode> {
                 group.clone()
             },
             lane: if lane.is_empty() {
-                "Leaf".to_string()
+                "Mesh Peers".to_string()
             } else {
                 lane
             },
@@ -357,7 +357,6 @@ struct Palette {
     pending_ink: &'static str,
     coord_fill: &'static str,
     coord_ink: &'static str,
-    relay_accent: &'static str,
     flow: &'static str,
     bad: &'static str,
     warn: &'static str,
@@ -400,7 +399,6 @@ impl Palette {
                 pending_ink: "#FDE68A",
                 coord_fill: "#FDD835",
                 coord_ink: "#2E1E00",
-                relay_accent: "#00897B",
                 flow: "#E65100",
                 bad: "#C62828",
                 warn: "#D97706",
@@ -432,7 +430,6 @@ impl Palette {
                 pending_ink: "#92400E",
                 coord_fill: "#FDD835",
                 coord_ink: "#1A1A1A",
-                relay_accent: "#00897B",
                 flow: "#E65100",
                 bad: "#C62828",
                 warn: "#D97706",
@@ -447,7 +444,8 @@ impl Palette {
 struct Pos {
     x: f64,
     y: f64,
-    lane_idx: usize,
+    zone_idx: usize,
+    row_idx: usize,
     col_idx: usize,
 }
 
@@ -495,15 +493,23 @@ fn short_port_tag(endpoint: &str, story: &str, title: &str) -> Option<String> {
     }
 }
 
-fn lane_rank(lane: &str) -> (usize, String) {
-    match lane.trim().to_ascii_lowercase().as_str() {
-        "coordinator" | "hub" | "self" => (0, "Coordinator".into()),
-        "relay" | "router" | "bridge" => (1, "Relay".into()),
-        "leaf" | "owner" | "plant" | "client" => (2, "Leaf".into()),
-        "pending" | "discovered" | "inbox" => (4, "Pending".into()),
-        "" => (2, "Leaf".into()),
-        _ => (3, lane.trim().to_string()),
+fn zone_rank(lane: &str) -> (usize, String) {
+    let trimmed = lane.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" => (0, "Mesh Peers".into()),
+        "pending" | "discovered" | "inbox" => (2, "Pending".into()),
+        "revoked" => (3, "Revoked".into()),
+        _ => (0, trimmed.to_string()),
     }
+}
+
+fn is_self_node(n: &MeshNode) -> bool {
+    n.source.trim().eq_ignore_ascii_case("self")
+        || n.group.trim().eq_ignore_ascii_case("self")
+}
+
+fn is_revoked_zone(lane: &str) -> bool {
+    lane.trim().eq_ignore_ascii_case("revoked")
 }
 
 fn normalize_status(s: &str) -> &'static str {
@@ -596,29 +602,9 @@ fn filter_by_focus(
     (kept_nodes, kept_edges, Some(focus_id.to_string()), false)
 }
 
-fn role_icon(lane_label: &str, x: f64, y: f64, fg: &str) -> String {
-    match lane_label {
-        "Coordinator" => format!(
-            "<path d=\"M{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1} Z\" fill=\"{fg}\" opacity=\"0.95\"/>",
-            x + 4.0, y + 15.0,
-            x + 4.0, y + 7.5,
-            x + 8.0, y + 11.0,
-            x + 11.0, y + 5.5,
-            x + 14.0, y + 11.0,
-            x + 18.0, y + 7.5,
-        ) + &format!(
-            "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"14\" height=\"2.6\" rx=\"1\" fill=\"{fg}\"/>",
-            x + 4.0, y + 15.2
-        ),
-        "Relay" => format!(
-            "<path d=\"M{:.1} {:.1} H{:.1} M{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1}\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>\
-             <path d=\"M{:.1} {:.1} H{:.1} M{:.1} {:.1} L{:.1} {:.1} L{:.1} {:.1}\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>",
-            x + 4.5, y + 8.0, x + 17.0,
-            x + 14.0, y + 5.0, x + 17.2, y + 8.0, x + 14.0, y + 11.0,
-            x + 17.5, y + 14.0, x + 5.0,
-            x + 8.0, y + 11.0, x + 4.8, y + 14.0, x + 8.0, y + 17.0,
-        ),
-        "Pending" => format!(
+fn node_icon(pending: bool, revoked: bool, x: f64, y: f64, fg: &str) -> String {
+    if pending {
+        format!(
             "<path d=\"M{:.1} {:.1} H{:.1} L{:.1} {:.1} L{:.1} {:.1} H{:.1} L{:.1} {:.1} Z\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/>\
              <circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"1.3\" fill=\"{fg}\"/>",
             x + 6.5, y + 5.0, x + 15.5,
@@ -626,15 +612,24 @@ fn role_icon(lane_label: &str, x: f64, y: f64, fg: &str) -> String {
             x + 15.5, y + 17.0, x + 6.5,
             x + 11.0, y + 11.0,
             x + 11.0, y + 14.8,
-        ),
-        _ => format!(
+        )
+    } else if revoked {
+        format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"6.2\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.7\"/>\
+             <line x1=\"{:.1}\" y1=\"{:.1}\" x2=\"{:.1}\" y2=\"{:.1}\" stroke=\"{fg}\" stroke-width=\"1.8\" stroke-linecap=\"round\"/>",
+            x + 11.0, y + 11.0,
+            x + 6.8, y + 15.2, x + 15.2, y + 6.8,
+        )
+    } else {
+        // Uniform peer cylinder icon for all active equal P2P nodes
+        format!(
             "<ellipse cx=\"{:.1}\" cy=\"{:.1}\" rx=\"6.2\" ry=\"2.4\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.6\"/>\
              <path d=\"M{:.1} {:.1} V{:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1} V{:.1}\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.6\"/>\
              <path d=\"M{:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}\" fill=\"none\" stroke=\"{fg}\" stroke-width=\"1.4\"/>",
             x + 11.0, y + 6.5,
             x + 4.8, y + 6.5, y + 15.5, x + 4.8, y + 17.9, x + 17.2, y + 17.9, x + 17.2, y + 15.5, y + 6.5,
             x + 4.8, y + 11.0, x + 4.8, y + 13.4, x + 17.2, y + 13.4, x + 17.2, y + 11.0,
-        ),
+        )
     }
 }
 
@@ -664,17 +659,17 @@ fn draw_defs(p: &Palette) -> String {
 <pattern id=\"qm-dots\" width=\"24\" height=\"24\" patternUnits=\"userSpaceOnUse\">\
 <circle cx=\"2\" cy=\"2\" r=\"1\" fill=\"{dot}\" opacity=\"0.45\"/>\
 </pattern>\
-<marker id=\"qm-arrow-solid\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"9\" markerHeight=\"9\" markerUnits=\"userSpaceOnUse\" orient=\"auto-start-reverse\">\
-<path d=\"M0 1.4 L9 5 L0 8.6 Z\" fill=\"{solid}\"/>\
+<marker id=\"qm-dot-solid\" viewBox=\"0 0 8 8\" refX=\"4\" refY=\"4\" markerWidth=\"6\" markerHeight=\"6\" markerUnits=\"userSpaceOnUse\">\
+<circle cx=\"4\" cy=\"4\" r=\"2.8\" fill=\"{solid}\"/>\
+</marker>\
+<marker id=\"qm-dot-dashed\" viewBox=\"0 0 8 8\" refX=\"4\" refY=\"4\" markerWidth=\"6\" markerHeight=\"6\" markerUnits=\"userSpaceOnUse\">\
+<circle cx=\"4\" cy=\"4\" r=\"2.8\" fill=\"{pending}\"/>\
+</marker>\
+<marker id=\"qm-dot-bad\" viewBox=\"0 0 8 8\" refX=\"4\" refY=\"4\" markerWidth=\"6\" markerHeight=\"6\" markerUnits=\"userSpaceOnUse\">\
+<circle cx=\"4\" cy=\"4\" r=\"2.8\" fill=\"{bad}\"/>\
 </marker>\
 <marker id=\"qm-arrow-flow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"12\" markerHeight=\"12\" markerUnits=\"userSpaceOnUse\" orient=\"auto-start-reverse\">\
 <path d=\"M0 1 L9.5 5 L0 9 Z\" fill=\"{flow}\"/>\
-</marker>\
-<marker id=\"qm-arrow-dashed\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"9\" markerHeight=\"9\" markerUnits=\"userSpaceOnUse\" orient=\"auto-start-reverse\">\
-<path d=\"M0 1.5 L9 5 L0 8.5 Z\" fill=\"{pending}\"/>\
-</marker>\
-<marker id=\"qm-arrow-bad\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"9\" markerHeight=\"9\" markerUnits=\"userSpaceOnUse\" orient=\"auto-start-reverse\">\
-<path d=\"M0 1.4 L9 5 L0 8.6 Z\" fill=\"{bad}\"/>\
 </marker>\
 </defs>",
         dot = p.dot,
@@ -743,14 +738,13 @@ fn draw_legend(out: &mut String, p: &Palette, width: f64, height: f64) {
         p.lane_border,
         p.lane_border_opacity,
     ));
-    let items: [(&str, &str, &str, &str); 7] = [
-        ("rect", p.coord_fill, "Coordinator", "Coord"),
-        ("rect", p.relay_accent, "Relay", "Relay"),
-        ("rect", p.card.as_str(), "Leaf / Owner", "Leaf"),
+    let items: [(&str, &str, &str, &str); 6] = [
+        ("rect", p.coord_fill, "This Node (local session)", "This Node"),
+        ("rect", p.card.as_str(), "Mesh Peer", "Peer"),
         ("dashrect", p.pending, "Pending", "Pending"),
         ("ring", p.bad, "Revoked / Down", "Revoked"),
-        ("solidline", p.edge_solid, "Mesh link", "Link"),
-        ("flowline", p.flow, "Active flow", "Flow"),
+        ("solidline", p.edge_solid, "P2P Link", "P2P Link"),
+        ("flowline", p.flow, "Active Query Flow", "Flow"),
     ];
     let mut cx = if narrow { 24.0 } else { 28.0 };
     let mid_y = ly + 13.0;
@@ -874,117 +868,181 @@ pub fn render_mesh_svg(
     });
     draw_header(&mut out, &p, w, &summary, focus_note.as_deref());
 
-    // Group nodes into ordered lanes
-    let mut lane_map: BTreeMap<(usize, String), Vec<&MeshNode>> = BTreeMap::new();
+    // Group equal peers into network/host zones (no hierarchy tiers)
+    let mut zone_map: BTreeMap<(usize, String), Vec<&MeshNode>> = BTreeMap::new();
     for n in &view_nodes {
         let key = if is_pending_node(n) {
-            (4, "Pending".into())
+            (2, "Pending".into())
+        } else if is_revoked_zone(&n.lane) {
+            (3, "Revoked".into())
         } else {
-            lane_rank(&n.lane)
+            zone_rank(&n.lane)
         };
-        lane_map.entry(key).or_default().push(n);
+        zone_map.entry(key).or_default().push(n);
     }
 
-    let lanes: Vec<(String, Vec<&MeshNode>)> = lane_map
+    let zones: Vec<(String, Vec<&MeshNode>)> = zone_map
         .into_iter()
         .map(|((_, label), list)| (label, list))
         .collect();
 
     let dense = view_nodes.len() > 12;
     let node_w: f64 = if dense { 174.0 } else { 198.0 };
-    let node_h: f64 = if dense { 66.0 } else { 84.0 };
-    let lane_pad_x: f64 = if dense { 14.0 } else { 22.0 };
-    let lane_top: f64 = if dense { 34.0 } else { 38.0 };
-    let lane_pad_bottom: f64 = if dense { 16.0 } else { 20.0 };
-    let node_gap_x: f64 = 18.0;
-    let node_gap_y: f64 = if dense { 14.0 } else { 26.0 };
-    let lane_gap_x: f64 = if dense { 56.0 } else { 72.0 };
+    let node_h: f64 = if dense { 66.0 } else { 82.0 };
+    let zone_pad_x: f64 = if dense { 16.0 } else { 22.0 };
+    let zone_top: f64 = if dense { 34.0 } else { 38.0 };
+    let zone_pad_bottom: f64 = if dense { 16.0 } else { 20.0 };
+    let node_gap_x: f64 = if dense { 18.0 } else { 24.0 };
+    let node_gap_y: f64 = if dense { 16.0 } else { 24.0 };
+    let zone_gap_x: f64 = if dense { 56.0 } else { 72.0 };
+    let zone_gap_y: f64 = if dense { 48.0 } else { 62.0 };
     let declutter_edge_labels = view_edges.len() > 14;
 
-    // Determine column/row grid per lane (wrap lanes with >5 nodes into multi-column grid).
-    let lane_grids: Vec<(usize, usize, f64)> = lanes
+    // Balanced 2D grid of zones (1x1, 2x1, 3x1, 2x2, 3x2, ceil(sqrt(n)))
+    let nz = zones.len().max(1);
+    let grid_cols = match nz {
+        1 => 1,
+        2 => 2,
+        3 => if w >= 760.0 { 3 } else { 2 },
+        4 => 2,
+        5 | 6 => 3,
+        _ => (nz as f64).sqrt().ceil() as usize,
+    };
+    let grid_rows = (nz + grid_cols - 1) / grid_cols;
+
+    // Compute balanced multi-column card grid inside each zone
+    let zone_dims: Vec<(usize, usize, f64, f64)> = zones
         .iter()
         .map(|(_, list)| {
-            let count = list.len();
-            let max_rows_per_col = if count <= 5 {
-                count.max(1)
-            } else if count <= 15 {
-                5
-            } else if count <= 36 {
-                6
+            let count = list.len().max(1);
+            let cols = if nz == 1 {
+                match count {
+                    1 => 1,
+                    2 => 2,
+                    3..=6 => 3.min(count),
+                    7..=12 => 4,
+                    13..=25 => 5,
+                    _ => 6,
+                }
             } else {
-                7
+                match count {
+                    1 => 1,
+                    2 => if nz <= 2 { 2 } else { 1 },
+                    3..=4 => 2,
+                    5..=9 => 3,
+                    10..=16 => 4,
+                    _ => 5,
+                }
             };
-            let cols = (count + max_rows_per_col - 1) / max_rows_per_col;
             let rows = (count + cols - 1) / cols;
-            let lw = lane_pad_x * 2.0 + (cols as f64) * node_w + (cols.saturating_sub(1) as f64) * node_gap_x;
-            (cols, rows, lw)
+            let zw = zone_pad_x * 2.0 + (cols as f64) * node_w + (cols.saturating_sub(1) as f64) * node_gap_x;
+            let zh = zone_top + (rows as f64) * node_h + (rows.saturating_sub(1) as f64) * node_gap_y + zone_pad_bottom;
+            (cols, rows, zw, zh)
         })
         .collect();
 
-    let max_rows = lane_grids.iter().map(|(_, r, _)| *r).max().unwrap_or(1);
-    let lane_h = lane_top
-        + (max_rows as f64) * node_h
-        + (max_rows.saturating_sub(1) as f64) * node_gap_y
-        + lane_pad_bottom;
-    let total_w: f64 = lane_grids.iter().map(|(_, _, lw)| *lw).sum::<f64>()
-        + (lanes.len().saturating_sub(1) as f64) * lane_gap_x;
-    let total_h = lane_h;
+    // Compute per-column widths and per-row heights for clean 2D zone alignment
+    let mut col_widths = vec![0.0_f64; grid_cols];
+    let mut row_heights = vec![0.0_f64; grid_rows];
+    for (zi, &(_, _, zw, zh)) in zone_dims.iter().enumerate() {
+        let gc = zi % grid_cols;
+        let gr = zi / grid_cols;
+        col_widths[gc] = col_widths[gc].max(zw);
+        row_heights[gr] = row_heights[gr].max(zh);
+    }
+
+    let mut col_xs = vec![0.0_f64; grid_cols];
+    for c in 1..grid_cols {
+        col_xs[c] = col_xs[c - 1] + col_widths[c - 1] + zone_gap_x;
+    }
+    let mut row_ys = vec![0.0_f64; grid_rows];
+    for r in 1..grid_rows {
+        row_ys[r] = row_ys[r - 1] + row_heights[r - 1] + zone_gap_y;
+    }
+    let total_w = col_widths.iter().sum::<f64>() + (grid_cols.saturating_sub(1) as f64) * zone_gap_x;
+    let total_h = row_heights.iter().sum::<f64>() + (grid_rows.saturating_sub(1) as f64) * zone_gap_y;
 
     let mut positions: BTreeMap<&str, Pos> = BTreeMap::new();
-    let mut node_lane_label: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut node_zone_label: BTreeMap<&str, &str> = BTreeMap::new();
 
     let mut inner = String::with_capacity(4096 + view_nodes.len() * 640);
 
-    // Draw lane bands first
-    let mut cur_lx = 0.0;
-    for (li, (lane_label, list)) in lanes.iter().enumerate() {
-        let (cols, rows, lane_w) = lane_grids[li];
-        let lx = cur_lx;
-        cur_lx += lane_w + lane_gap_x;
+    // Draw zone boxes first
+    for (zi, (zone_label, list)) in zones.iter().enumerate() {
+        let gc = zi % grid_cols;
+        let gr = zi / grid_cols;
+        let (cols, rows, zw, zh) = zone_dims[zi];
+        let cell_w = col_widths[gc];
+        let cell_h = row_heights[gr];
+        let zx = col_xs[gc];
+        let zy = row_ys[gr];
+        let box_w = cell_w.max(zw);
+        let box_h = cell_h.max(zh);
 
-        let is_pending_lane = lane_label == "Pending";
-        let dash = if is_pending_lane { " stroke-dasharray=\"5,4\"" } else { "" };
-        let lstroke = if is_pending_lane { p.pending } else { &p.lane_border };
+        let is_pending_zone = zone_label == "Pending";
+        let is_revoked_z = is_revoked_zone(zone_label);
+        let dash = if is_pending_zone { " stroke-dasharray=\"5,4\"" } else { "" };
+        let zstroke = if is_pending_zone {
+            p.pending
+        } else if is_revoked_z {
+            p.bad
+        } else {
+            &p.lane_border
+        };
+        let title_bg = if is_pending_zone {
+            p.pending_fill
+        } else {
+            p.lane_title_bg.as_str()
+        };
+        let title_fg = if is_pending_zone {
+            p.pending_ink
+        } else if is_revoked_z {
+            p.bad
+        } else {
+            &p.muted
+        };
         inner.push_str(&format!(
-            "<rect x=\"{lx:.1}\" y=\"0\" width=\"{lane_w:.1}\" height=\"{lane_h:.1}\" rx=\"12\" fill=\"{}\" fill-opacity=\"{}\" stroke=\"{lstroke}\" stroke-opacity=\"{}\" stroke-width=\"1.2\"{dash}/>\
-<rect x=\"{:.1}\" y=\"8\" width=\"{:.1}\" height=\"19\" rx=\"9.5\" fill=\"{}\" fill-opacity=\"{}\"/>\
-<text x=\"{:.1}\" y=\"21\" text-anchor=\"middle\" font-family=\"system-ui,-apple-system,Segoe UI,Roboto,sans-serif\" font-size=\"10.2\" font-weight=\"700\" letter-spacing=\"0.4\" fill=\"{}\">{} ({})</text>",
+            "<rect data-zone=\"{}\" x=\"{zx:.1}\" y=\"{zy:.1}\" width=\"{box_w:.1}\" height=\"{box_h:.1}\" rx=\"12\" fill=\"{}\" fill-opacity=\"{}\" stroke=\"{zstroke}\" stroke-opacity=\"{}\" stroke-width=\"1.2\"{dash}/>\
+<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"19\" rx=\"9.5\" fill=\"{title_bg}\" fill-opacity=\"{}\"/>\
+<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"system-ui,-apple-system,Segoe UI,Roboto,sans-serif\" font-size=\"10.2\" font-weight=\"700\" letter-spacing=\"0.35\" fill=\"{title_fg}\">{} ({})</text>",
+            escape(zone_label),
             p.lane_bg,
             p.lane_bg_opacity,
-            if is_pending_lane { "1" } else { p.lane_border_opacity },
-            lx + 12.0,
-            lane_w - 24.0,
-            if is_pending_lane { p.pending_fill } else { p.lane_title_bg.as_str() },
-            if is_pending_lane { "1" } else { p.lane_title_opacity },
-            lx + lane_w / 2.0,
-            if is_pending_lane { p.pending_ink } else { &p.muted },
-            escape(&lane_label.to_ascii_uppercase()),
+            if is_pending_zone || is_revoked_z { "0.85" } else { p.lane_border_opacity },
+            zx + 12.0,
+            zy + 8.0,
+            box_w - 24.0,
+            if is_pending_zone { "1" } else { p.lane_title_opacity },
+            zx + box_w / 2.0,
+            zy + 21.0,
+            escape(zone_label),
             list.len(),
         ));
 
-        let col_h = (rows as f64) * node_h + (rows.saturating_sub(1) as f64) * node_gap_y;
-        let start_y = lane_top + ((lane_h - lane_top - lane_pad_bottom) - col_h) / 2.0;
+        let grid_w = (cols as f64) * node_w + (cols.saturating_sub(1) as f64) * node_gap_x;
+        let grid_h = (rows as f64) * node_h + (rows.saturating_sub(1) as f64) * node_gap_y;
+        let start_x = zx + (box_w - grid_w) / 2.0;
+        let start_y = zy + zone_top + ((box_h - zone_top - zone_pad_bottom) - grid_h) / 2.0;
         for (idx, n) in list.iter().enumerate() {
-            let col = idx / rows;
-            let row = idx % rows;
-            let nx = lx + lane_pad_x + (col as f64) * (node_w + node_gap_x);
+            let row = idx / cols;
+            let col = idx % cols;
+            let nx = start_x + (col as f64) * (node_w + node_gap_x);
             let ny = start_y + (row as f64) * (node_h + node_gap_y);
-            let _ = cols;
             positions.insert(
                 n.id.as_str(),
                 Pos {
                     x: nx,
                     y: ny,
-                    lane_idx: li,
+                    zone_idx: zi,
+                    row_idx: row,
                     col_idx: col,
                 },
             );
-            node_lane_label.insert(n.id.as_str(), lane_label.as_str());
+            node_zone_label.insert(n.id.as_str(), zone_label.as_str());
         }
     }
 
-    // Draw edges behind nodes; collect edge label pills for a second pass so no
+    // Draw P2P edges behind nodes; collect edge label pills for a second pass so no
     // later edge stroke crosses over an earlier pill.
     let mut edge_pills = String::with_capacity(1024);
     for e in &view_edges {
@@ -997,66 +1055,89 @@ pub fn render_mesh_svg(
         let is_dashed = style_lc == "dashed" || style_lc == "discovery";
         let is_bad = status_lc == "bad";
 
-        let (stroke, sw, dash, opacity, marker) = if is_bad {
-            (p.bad, if dense { 1.8 } else { 2.2 }, " stroke-dasharray=\"5,3\"", "0.95", "qm-arrow-bad")
+        let (stroke, sw, dash, opacity, m_start, m_end) = if is_bad {
+            (p.bad, if dense { 1.8 } else { 2.2 }, " stroke-dasharray=\"5,3\"", "0.95", "qm-dot-bad", "qm-dot-bad")
         } else if is_flow {
             let thickness = 2.6 + (e.value.max(1.0).log10() * 0.75).clamp(0.0, 4.0);
-            (p.flow, thickness, "", "0.96", "qm-arrow-flow")
+            (p.flow, thickness, "", "0.96", "", "qm-arrow-flow")
         } else if is_dashed {
-            (p.pending, if dense { 1.4 } else { 2.0 }, " stroke-dasharray=\"6,4\"", "0.82", "qm-arrow-dashed")
+            (p.pending, if dense { 1.4 } else { 2.0 }, " stroke-dasharray=\"6,4\"", "0.82", "qm-dot-dashed", "qm-dot-dashed")
         } else {
-            (p.edge_solid, if dense { 1.2 } else { 1.9 }, "", if dense { "0.48" } else { "0.88" }, "qm-arrow-solid")
+            (p.edge_solid, if dense { 1.2 } else { 1.8 }, "", if dense { "0.45" } else { "0.85" }, "qm-dot-solid", "qm-dot-solid")
         };
+
+        let scx = sp.x + node_w / 2.0;
+        let scy = sp.y + node_h / 2.0;
+        let tcx = tp.x + node_w / 2.0;
+        let tcy = tp.y + node_h / 2.0;
+        let dx_c = tcx - scx;
+        let dy_c = tcy - scy;
 
         let (path_d, lx, ly) = if e.source == e.target {
-            let sx = sp.x + node_w / 2.0;
-            let sy = sp.y;
             let d = format!(
                 "M{:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {:.1}",
-                sx - 20.0, sy,
-                sx - 34.0, sy - 40.0,
-                sx + 34.0, sy - 40.0,
-                sx + 20.0, sy,
+                scx - 20.0, sp.y,
+                scx - 34.0, sp.y - 38.0,
+                scx + 34.0, sp.y - 38.0,
+                scx + 20.0, sp.y,
             );
-            (d, sx, sy - 32.0)
-        } else if sp.lane_idx == tp.lane_idx && sp.col_idx == tp.col_idx {
-            let right_side = sp.x + node_w;
-            let bow = if dense { 12.0 } else { 40.0 };
-            let sy = sp.y + node_h / 2.0;
-            let ty = tp.y + node_h / 2.0;
-            let d = format!(
-                "M{right_side:.1} {sy:.1} C{:.1} {sy:.1} {:.1} {ty:.1} {right_side:.1} {ty:.1}",
-                right_side + bow,
-                right_side + bow,
-            );
-            (d, right_side + bow * 0.76, (sy + ty) / 2.0)
-        } else if sp.lane_idx < tp.lane_idx || (sp.lane_idx == tp.lane_idx && sp.col_idx < tp.col_idx) {
+            (d, scx, sp.y - 30.0)
+        } else if sp.zone_idx == tp.zone_idx && sp.col_idx == tp.col_idx && sp.row_idx.abs_diff(tp.row_idx) > 1 {
+            // Same column inside a zone, skipping over intermediate cards: arc gently on the right.
             let x1 = sp.x + node_w;
-            let y1 = sp.y + node_h / 2.0;
-            let x2 = tp.x;
-            let y2 = tp.y + node_h / 2.0;
-            let dx = ((x2 - x1) * 0.45).max(16.0);
+            let bow = if dense { 18.0 } else { 32.0 };
             let d = format!(
-                "M{x1:.1} {y1:.1} C{:.1} {y1:.1} {:.1} {y2:.1} {x2:.1} {y2:.1}",
-                x1 + dx,
-                x2 - dx,
+                "M{x1:.1} {scy:.1} C{:.1} {scy:.1} {:.1} {tcy:.1} {x1:.1} {tcy:.1}",
+                x1 + bow, x1 + bow,
             );
-            (d, (x1 + x2) / 2.0, (y1 + y2) / 2.0)
+            (d, x1 + bow * 0.76, (scy + tcy) / 2.0)
+        } else if sp.zone_idx == tp.zone_idx && sp.row_idx == tp.row_idx && sp.col_idx.abs_diff(tp.col_idx) > 1 {
+            // Same row inside a zone, skipping over intermediate cards: arc gently above.
+            let y1 = sp.y;
+            let bow = if dense { 18.0 } else { 30.0 };
+            let d = format!(
+                "M{scx:.1} {y1:.1} C{scx:.1} {:.1} {tcx:.1} {:.1} {tcx:.1} {y1:.1}",
+                y1 - bow, y1 - bow,
+            );
+            (d, (scx + tcx) / 2.0, y1 - bow * 0.76)
+        } else if dx_c.abs() >= dy_c.abs() {
+            // Closest horizontal sides (right<->left)
+            let (x1, x2, sign) = if dx_c >= 0.0 {
+                (sp.x + node_w, tp.x, 1.0)
+            } else {
+                (sp.x, tp.x + node_w, -1.0)
+            };
+            let span = ((x2 - x1).abs() * 0.45).max(20.0);
+            let y_bias = if is_flow { -5.0 } else { 0.0 };
+            let d = format!(
+                "M{x1:.1} {:.1} C{:.1} {:.1} {:.1} {:.1} {x2:.1} {:.1}",
+                scy + y_bias,
+                x1 + sign * span, scy + y_bias,
+                x2 - sign * span, tcy + y_bias,
+                tcy + y_bias,
+            );
+            (d, (x1 + x2) / 2.0, (scy + tcy) / 2.0 + y_bias)
         } else {
-            let x1 = sp.x;
-            let y1 = sp.y + node_h / 2.0;
-            let x2 = tp.x + node_w;
-            let y2 = tp.y + node_h / 2.0;
-            let dx = ((x1 - x2) * 0.45).max(16.0);
+            // Closest vertical sides (bottom<->top)
+            let (y1, y2, sign) = if dy_c >= 0.0 {
+                (sp.y + node_h, tp.y, 1.0)
+            } else {
+                (sp.y, tp.y + node_h, -1.0)
+            };
+            let span = ((y2 - y1).abs() * 0.45).max(20.0);
+            let x_bias = if is_flow { 5.0 } else { 0.0 };
             let d = format!(
-                "M{x1:.1} {y1:.1} C{:.1} {y1:.1} {:.1} {y2:.1} {x2:.1} {y2:.1}",
-                x1 - dx,
-                x2 + dx,
+                "M{:.1} {y1:.1} C{:.1} {:.1} {:.1} {:.1} {:.1} {y2:.1}",
+                scx + x_bias,
+                scx + x_bias, y1 + sign * span,
+                tcx + x_bias, y2 - sign * span,
+                tcx + x_bias,
             );
-            (d, (x1 + x2) / 2.0, (y1 + y2) / 2.0)
+            (d, (scx + tcx) / 2.0 + x_bias, (y1 + y2) / 2.0)
         };
 
-        let mut tip_parts = vec![format!("{} \u{2192} {}", e.source, e.target)];
+        let arrow_sep = if is_flow { "\u{2192}" } else { "\u{2194}" };
+        let mut tip_parts = vec![format!("{} {arrow_sep} {}", e.source, e.target)];
         if !e.label.is_empty() {
             tip_parts.push(e.label.clone());
         }
@@ -1077,8 +1158,18 @@ pub fn render_mesh_svg(
                 sw + 5.0,
             ));
         }
+        let start_attr = if m_start.is_empty() {
+            String::new()
+        } else {
+            format!(" marker-start=\"url(#{m_start})\"")
+        };
+        let end_attr = if m_end.is_empty() {
+            String::new()
+        } else {
+            format!(" marker-end=\"url(#{m_end})\"")
+        };
         inner.push_str(&format!(
-            "<path d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity}\"{dash} stroke-linecap=\"round\" marker-end=\"url(#{marker})\"/>"
+            "<path d=\"{path_d}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"{sw:.1}\" opacity=\"{opacity}\"{dash} stroke-linecap=\"round\"{start_attr}{end_attr}/>"
         ));
         inner.push_str("</g>");
         let show_edge_label = !e.label.is_empty() && (!declutter_edge_labels || is_flow || is_bad);
@@ -1104,24 +1195,22 @@ pub fn render_mesh_svg(
     }
     inner.push_str(&edge_pills);
 
-    // Draw nodes on top
+    // Draw equal peer cards on top (no hierarchy tiers)
     for n in &view_nodes {
         let Some(&pos) = positions.get(n.id.as_str()) else {
             continue;
         };
-        let lane_label = *node_lane_label.get(n.id.as_str()).unwrap_or(&"Leaf");
+        let zone_label = *node_zone_label.get(n.id.as_str()).unwrap_or(&"Mesh Peers");
         let status = normalize_status(&n.status);
         let pending = is_pending_node(n);
-        let is_coord = lane_label == "Coordinator";
-        let is_relay = lane_label == "Relay";
+        let is_self = is_self_node(n);
+        let is_revoked = status == "bad";
         let is_focused = focus_id.as_deref() == Some(n.id.as_str()) && !focus_missed;
 
-        let (card_fill, stroke, dash, sw, text_ink, sub_ink, icon_bg, icon_fg) = if is_coord {
-            (p.coord_fill, p.coord_ink, "", 2.0, p.coord_ink, "#4A3A10", "#2E1E00", "#FDD835")
+        let (card_fill, stroke, dash, sw, text_ink, sub_ink, icon_bg, icon_fg) = if is_self {
+            (p.card.as_str(), p.coord_fill, "", 2.6, p.ink.as_str(), p.muted.as_str(), p.coord_fill, "#2E1E00")
         } else if pending {
             (p.pending_fill, p.pending, " stroke-dasharray=\"6,4\"", 2.0, p.pending_ink, p.muted.as_str(), p.pending, "#2E1E00")
-        } else if is_relay {
-            (p.card.as_str(), p.relay_accent, "", 2.0, p.ink.as_str(), p.muted.as_str(), p.relay_accent, "#FFFFFF")
         } else {
             (p.card.as_str(), p.card_border.as_str(), "", 1.7, p.ink.as_str(), p.muted.as_str(), "#2E1E00", "#FDD835")
         };
@@ -1137,7 +1226,7 @@ pub fn render_mesh_svg(
         if let Some(ref ep) = ep_full {
             tip_lines.push(format!("Endpoint: {ep}"));
         }
-        tip_lines.push(format!("Role: {lane_label} \u{00b7} Status: {}", n.status));
+        tip_lines.push(format!("Zone: {zone_label} \u{00b7} Status: {}", n.status));
         if !n.source.is_empty() {
             tip_lines.push(format!("Source: {}", n.source));
         }
@@ -1185,7 +1274,7 @@ pub fn render_mesh_svg(
         }
 
         // Revoked / Down crimson ring or Warn amber ring
-        if status == "bad" {
+        if is_revoked {
             inner.push_str(&format!(
                 "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"11\" fill=\"none\" stroke=\"{}\" stroke-width=\"2.8\"/>",
                 pos.x - 3.2,
@@ -1211,10 +1300,10 @@ pub fn render_mesh_svg(
             pos.x, pos.y,
         ));
 
-        // Owner yellow top accent strip on Leaf cards
-        if !is_coord && !is_relay && !pending {
+        // Local-session highlight strip on top of THIS NODE
+        if is_self {
             inner.push_str(&format!(
-                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"3.5\" rx=\"1.8\" fill=\"{}\"/>",
+                "<rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"4\" rx=\"2\" fill=\"{}\"/>",
                 pos.x + 12.0,
                 pos.y + 1.5,
                 node_w - 24.0,
@@ -1222,12 +1311,12 @@ pub fn render_mesh_svg(
             ));
         }
 
-        // Role icon medallion
+        // Uniform peer icon medallion
         let ix = pos.x + if dense { 9.0 } else { 12.0 };
         let iy = pos.y + if dense { 9.0 } else { 14.0 };
         inner.push_str(&format!(
             "<rect x=\"{ix:.1}\" y=\"{iy:.1}\" width=\"22\" height=\"22\" rx=\"6\" fill=\"{icon_bg}\"/>{}",
-            role_icon(lane_label, ix, iy, icon_fg),
+            node_icon(pending, is_revoked, ix, iy, icon_fg),
         ));
 
         // Status dot (top-right)
@@ -1264,7 +1353,7 @@ pub fn render_mesh_svg(
         ));
 
         // Divider hairline
-        let div_y = pos.y + if dense { 39.0 } else { 49.0 };
+        let div_y = pos.y + if dense { 39.0 } else { 48.0 };
         inner.push_str(&format!(
             "<line x1=\"{:.1}\" y1=\"{div_y:.1}\" x2=\"{:.1}\" y2=\"{div_y:.1}\" stroke=\"{}\" opacity=\"0.22\" stroke-width=\"1\"/>",
             pos.x + 10.0,
@@ -1274,14 +1363,14 @@ pub fn render_mesh_svg(
 
         // Mainstat / status text (bottom-left)
         let stat_txt = if !n.mainstat.is_empty() {
-            truncate(&n.mainstat, if dense { 14 } else { 16 })
+            truncate(&n.mainstat, if dense { 12 } else { 15 })
         } else if let Some(rtt) = n.rtt_ms {
             format!("{rtt:.1} ms")
         } else {
             n.status.clone()
         };
-        let stat_color = if status == "bad" { p.bad } else { text_ink };
-        let foot_y = pos.y + if dense { 55.0 } else { 68.5 };
+        let stat_color = if is_revoked { p.bad } else { text_ink };
+        let foot_y = pos.y + if dense { 55.0 } else { 67.5 };
         inner.push_str(&format!(
             "<text x=\"{:.1}\" y=\"{foot_y:.1}\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"{}\" font-weight=\"700\" fill=\"{stat_color}\">{}</text>",
             pos.x + 10.0,
@@ -1289,14 +1378,18 @@ pub fn render_mesh_svg(
             escape(&stat_txt),
         ));
 
-        // Transport badge pill (bottom-right)
-        let (badge_txt, badge_bg, badge_fg) = transport_badge(&n.source, &n.group);
-        let bw = (badge_txt.chars().count() as f64 * 6.2 + 10.0).max(34.0);
+        // Transport badge pill (bottom-right) — "THIS NODE" for the local session node
+        let (badge_txt, badge_bg, badge_fg) = if is_self {
+            ("THIS NODE", p.coord_fill, "#2E1E00")
+        } else {
+            transport_badge(&n.source, &n.group)
+        };
+        let bw = (badge_txt.chars().count() as f64 * 5.8 + 10.0).max(34.0);
         let bx = pos.x + node_w - bw - 9.0;
-        let by = pos.y + if dense { 44.0 } else { 56.0 };
+        let by = pos.y + if dense { 44.0 } else { 55.0 };
         inner.push_str(&format!(
             "<rect x=\"{bx:.1}\" y=\"{by:.1}\" width=\"{bw:.1}\" height=\"16.5\" rx=\"4.5\" fill=\"{badge_bg}\"/>\
-<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.8\" font-weight=\"700\" letter-spacing=\"0.4\" fill=\"{badge_fg}\">{badge_txt}</text>",
+<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" font-family=\"ui-monospace,SFMono-Regular,Menlo,monospace\" font-size=\"8.4\" font-weight=\"700\" letter-spacing=\"0.35\" fill=\"{badge_fg}\">{badge_txt}</text>",
             bx + bw / 2.0,
             by + 11.4,
         ));
@@ -1350,38 +1443,38 @@ mod tests {
         vec![
             MeshNode {
                 id: "hub".into(),
-                title: "HQ Coordinator".into(),
-                mainstat: "6 peers".into(),
+                title: "mac-studio".into(),
+                mainstat: "127.0.0.1:19494".into(),
                 status: "ok".into(),
                 group: "self".into(),
-                lane: "Coordinator".into(),
-                story: "Local control plane".into(),
+                lane: "Host 127.0.0.1".into(),
+                story: "127.0.0.1:19494 · This node".into(),
                 rtt_ms: Some(0.0),
                 hops: Some(0),
                 source: "self".into(),
                 endpoint: "127.0.0.1:19494".into(),
             },
             MeshNode {
-                id: "relay-eu".into(),
-                title: "EU Relay".into(),
+                id: "peer-eu".into(),
+                title: "peer-eu".into(),
                 mainstat: "1.4 ms".into(),
                 status: "ok".into(),
                 group: "paired".into(),
-                lane: "Relay".into(),
-                story: "Primary paired relay".into(),
+                lane: "Paired Mesh".into(),
+                story: "10.0.0.2:19494 · paired".into(),
                 rtt_ms: Some(1.4),
                 hops: Some(1),
                 source: "paired".into(),
                 endpoint: "10.0.0.2:19494".into(),
             },
             MeshNode {
-                id: "relay-vpn".into(),
-                title: "Cloud WireGuard".into(),
+                id: "peer-vpn".into(),
+                title: "peer-vpn".into(),
                 mainstat: "18.2 ms".into(),
                 status: "ok".into(),
                 group: "tunnel".into(),
-                lane: "Relay".into(),
-                story: "Tailscale / Headscale mesh".into(),
+                lane: "WireGuard / Tunnel".into(),
+                story: "100.64.0.10:19494 via ts".into(),
                 rtt_ms: Some(18.2),
                 hops: Some(1),
                 source: "tunnel".into(),
@@ -1389,12 +1482,12 @@ mod tests {
             },
             MeshNode {
                 id: "plant-de".into(),
-                title: "Plant DE-01".into(),
-                mainstat: "1.0M rows".into(),
+                title: "plant-de".into(),
+                mainstat: "3.8 ms".into(),
                 status: "ok".into(),
                 group: "dns".into(),
-                lane: "Leaf".into(),
-                story: "DNS TXT signed peer".into(),
+                lane: "DNS · mesh.local".into(),
+                story: "de01.mesh.local:19494 · dns".into(),
                 rtt_ms: Some(3.8),
                 hops: Some(2),
                 source: "dns".into(),
@@ -1402,25 +1495,25 @@ mod tests {
             },
             MeshNode {
                 id: "plant-us".into(),
-                title: "Plant US-02".into(),
-                mainstat: "revoked".into(),
+                title: "plant-us".into(),
+                mainstat: "REVOKED".into(),
                 status: "bad".into(),
                 group: "ssh".into(),
-                lane: "Leaf".into(),
+                lane: "Revoked".into(),
                 story: "Bastion SSH link revoked".into(),
                 rtt_ms: None,
-                hops: Some(2),
+                hops: Some(-1),
                 source: "ssh".into(),
                 endpoint: "10.2.0.5:19494".into(),
             },
             MeshNode {
                 id: "edge-lan".into(),
-                title: "Shopfloor Edge".into(),
-                mainstat: "pending".into(),
+                title: "edge-lan".into(),
+                mainstat: "PENDING".into(),
                 status: "warn".into(),
                 group: "mdns".into(),
                 lane: "Pending".into(),
-                story: "Discovered via mDNS".into(),
+                story: "192.168.1.42:19494 · mDNS".into(),
                 rtt_ms: Some(0.9),
                 hops: Some(1),
                 source: "mdns".into(),
@@ -1433,7 +1526,7 @@ mod tests {
         vec![
             MeshEdge {
                 source: "hub".into(),
-                target: "relay-eu".into(),
+                target: "peer-eu".into(),
                 value: 4096.0,
                 label: "4.0 KB".into(),
                 style: "flow".into(),
@@ -1441,7 +1534,7 @@ mod tests {
                 tip: "Active semi-join pushdown".into(),
             },
             MeshEdge {
-                source: "relay-eu".into(),
+                source: "peer-eu".into(),
                 target: "plant-de".into(),
                 value: 65536.0,
                 label: "64 KB".into(),
@@ -1451,7 +1544,7 @@ mod tests {
             },
             MeshEdge {
                 source: "hub".into(),
-                target: "relay-vpn".into(),
+                target: "peer-vpn".into(),
                 value: 100.0,
                 label: "18 ms".into(),
                 style: "solid".into(),
@@ -1459,7 +1552,7 @@ mod tests {
                 tip: "WireGuard link".into(),
             },
             MeshEdge {
-                source: "relay-vpn".into(),
+                source: "peer-vpn".into(),
                 target: "plant-us".into(),
                 value: 50.0,
                 label: "revoked".into(),
@@ -1511,7 +1604,7 @@ mod tests {
     }
 
     #[test]
-    fn six_node_hybrid_topology_renders_roles_transports_and_statuses() {
+    fn six_node_p2p_topology_groups_by_zone_with_no_hierarchy_terms() {
         let svg = render_mesh_svg(
             &sample_nodes(),
             &sample_edges(),
@@ -1523,26 +1616,34 @@ mod tests {
         )
         .unwrap();
         assert_svg_safe(&svg);
-        for id in ["hub", "relay-eu", "relay-vpn", "plant-de", "plant-us", "edge-lan"] {
+        for id in ["hub", "peer-eu", "peer-vpn", "plant-de", "plant-us", "edge-lan"] {
             assert!(
                 svg.contains(&format!("data-node=\"{id}\"")),
                 "missing click-selection attribute for `{id}`"
             );
         }
+        // Zero hierarchy terms anywhere in rendered SVG
+        for forbidden in ["Coordinator", "Relay", "Leaf"] {
+            assert!(!svg.contains(forbidden), "P2P SVG must not contain `{forbidden}`");
+        }
+        // Zone boxes present
+        for zone in ["Host 127.0.0.1", "Paired Mesh", "WireGuard / Tunnel", "DNS · mesh.local", "Pending", "Revoked"] {
+            assert!(svg.contains(&format!("data-zone=\"{zone}\"")), "missing zone `{zone}`");
+        }
         // DataZoo palette colors
-        for color in ["#FFF8E1", "#FDD835", "#00897B", "#E65100", "#C62828", "#F59E0B"] {
+        for color in ["#FFF8E1", "#FDD835", "#E65100", "#C62828", "#F59E0B"] {
             assert!(svg.contains(color), "missing DataZoo color `{color}`");
         }
-        // Transport badges
-        for badge in ["SELF", "PAIR", "DNS", "WG", "SSH", "mDNS"] {
-            assert!(svg.contains(badge), "missing transport badge `{badge}`");
+        // Transport badges + THIS NODE highlight
+        for badge in ["THIS NODE", "PAIR", "DNS", "WG", "SSH", "mDNS"] {
+            assert!(svg.contains(badge), "missing badge `{badge}`");
         }
-        // Pending dashed box & legend
+        // Symmetric P2P link dots (no boss->worker arrow) + directional flow arrow
+        assert!(svg.contains("marker-start=\"url(#qm-dot-solid)\""), "P2P link should use undirected dots");
+        assert!(svg.contains("marker-end=\"url(#qm-arrow-flow)\""), "flow edge must keep directional arrow");
+        assert!(svg.contains("P2P Link"), "legend must label P2P Link");
+        assert!(svg.contains("Active Query Flow"), "legend must label Active Query Flow");
         assert!(svg.contains("stroke-dasharray=\"6,4\""), "pending node must be dashed");
-        assert!(svg.contains("Coordinator"), "missing Coordinator lane/legend");
-        assert!(svg.contains("Relay"), "missing Relay lane/legend");
-        assert!(svg.contains("Leaf"), "missing Leaf lane/legend");
-        assert!(svg.contains("Pending"), "missing Pending lane/legend");
         assert!(svg.contains("data-qm-mesh"), "missing zoom wrapper attribute");
     }
 
@@ -1560,7 +1661,7 @@ mod tests {
         .unwrap();
         assert!(svg_h0.contains("data-node=\"plant-de\""));
         assert!(!svg_h0.contains("data-node=\"plant-us\""));
-        assert!(!svg_h0.contains("data-node=\"relay-eu\""));
+        assert!(!svg_h0.contains("data-node=\"peer-eu\""));
 
         let svg_h1 = render_mesh_svg(
             &sample_nodes(),
@@ -1573,7 +1674,7 @@ mod tests {
         )
         .unwrap();
         assert!(svg_h1.contains("data-node=\"plant-de\""));
-        assert!(svg_h1.contains("data-node=\"relay-eu\""));
+        assert!(svg_h1.contains("data-node=\"peer-eu\""));
         assert!(!svg_h1.contains("data-node=\"hub\""));
         assert!(!svg_h1.contains("data-node=\"plant-us\""));
 
@@ -1618,7 +1719,7 @@ mod tests {
             mainstat: "100% & rising".into(),
             status: "ok".into(),
             group: "paired".into(),
-            lane: "Leaf".into(),
+            lane: "Paired Mesh".into(),
             story: "<!-- evil --><![CDATA[bad]]>".into(),
             rtt_ms: Some(1.0),
             hops: Some(1),
@@ -1651,7 +1752,7 @@ mod tests {
             "mainstat": "3 peers",
             "status": "ok",
             "group": "self",
-            "lane": "Coordinator",
+            "lane": "Host 127.0.0.1",
             "story": "Local",
             "rtt_ms": 0.0,
             "hops": 0,
@@ -1721,7 +1822,7 @@ mod tests {
                 id: "plant-05".into(),
                 title: "Plant 05".into(),
                 story: "quack:127.0.0.1:19505".into(),
-                lane: "Leaf".into(),
+                lane: "Host 127.0.0.1".into(),
                 status: "ok".into(),
                 source: "paired".into(),
                 group: "paired".into(),
@@ -1731,7 +1832,7 @@ mod tests {
                 id: "hub".into(),
                 title: "Hub".into(),
                 story: "quacks:127.0.0.1:19501".into(),
-                lane: "Coordinator".into(),
+                lane: "Host 127.0.0.1".into(),
                 status: "ok".into(),
                 source: "self".into(),
                 group: "self".into(),
@@ -1794,11 +1895,10 @@ mod tests {
         for i in 1..=25u32 {
             let port = 19500 + i;
             let (lane, source, status) = match i {
-                1 => ("Coordinator", "self", "ok"),
-                2..=4 => ("Relay", "paired", "ok"),
+                1 => ("Host 127.0.0.1", "self", "ok"),
                 23..=25 => ("Pending", "mdns", "warn"),
-                20 => ("Leaf", "paired", "bad"),
-                _ => ("Leaf", if i % 2 == 0 { "paired" } else { "dns" }, "ok"),
+                20 => ("Host 127.0.0.1", "paired", "bad"),
+                _ => ("Host 127.0.0.1", if i % 2 == 0 { "paired" } else { "dns" }, "ok"),
             };
             nodes.push(MeshNode {
                 id: format!("inst-{i:02}"),
@@ -1864,13 +1964,16 @@ mod tests {
             );
         }
 
-        // Verify multi-column wrapping and zero pairwise overlapping cards
+        // Verify multi-column wrapping inside Host 127.0.0.1 zone and zero pairwise overlapping cards
+        for forbidden in ["Coordinator", "Relay", "Leaf"] {
+            assert!(!svg.contains(forbidden), "25-node P2P SVG must not contain `{forbidden}`");
+        }
         let rects = parse_card_rects(&svg);
         assert_eq!(rects.len(), 25, "expected 25 rendered card rects");
         let distinct_xs: BTreeSet<i64> = rects.iter().map(|(x, _, _, _)| (*x).round() as i64).collect();
         assert!(
-            distinct_xs.len() >= 6,
-            "expected multi-column wrapping in dense Leaf lane (got {} distinct x columns)",
+            distinct_xs.len() >= 5,
+            "expected multi-column wrapping in dense Host 127.0.0.1 zone (got {} distinct x columns)",
             distinct_xs.len()
         );
         for i in 0..rects.len() {

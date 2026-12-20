@@ -73,7 +73,7 @@ Never overwrites an explicitly paired link (`source = 'paired'`).
 
 ### `mesh_topology_nodes()` & `mesh_topology_edges(include_trace := false)`
 
-Graph-contract table functions compatible with `anofox-visualization` (`::DIAGRAM`, `::EDGES`, `anofox_plot_diagram`, and `anofox_plot_mesh`). Sorted deterministically by `(lane, id)` and `(source, target, style)` with `host:port` included in `story`/`tip`.
+Graph-contract table functions compatible with `anofox-visualization` (`::DIAGRAM`, `::EDGES`, `anofox_plot_diagram`, and `anofox_plot_mesh`). Sorted deterministically by `(lane, id)` and `(source, target, style)` with `host:port` included in `story`/`tip`. Every active node is represented as an equal peer grouped by its network/host zone in `lane` (`Host <host>`, `Local LAN (mDNS)`, `WireGuard / Tunnel`, `SSH Tunnel`, `DNS · <domain>`, `Paired Mesh`, `Pending`, `Revoked`) — `self` is marked only by `source = 'self'` / `"group" = 'self'`, never a hierarchy tier.
 
 - **`mesh_topology_nodes()`** returns: `id VARCHAR, title VARCHAR, mainstat VARCHAR, status VARCHAR, "group" VARCHAR, lane VARCHAR, story VARCHAR, rtt_ms DOUBLE, hops INTEGER, source VARCHAR`
 - **`mesh_topology_edges(include_trace := BOOLEAN)`** (default `false`) returns: `source VARCHAR, target VARCHAR, value DOUBLE, label VARCHAR, style VARCHAR, status VARCHAR, tip VARCHAR` (overlays active `mesh_trace()` edges with `style = 'flow'` when `include_trace := true`).

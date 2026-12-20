@@ -52,12 +52,12 @@ SELECT id, status, "group", lane, hops, source
 FROM mesh_topology_nodes()
 ORDER BY id;
 ----
-bastion_peer	ok	tunnel	Leaf	1	tunnel
-hub	ok	self	Coordinator	0	self
+bastion_peer	ok	tunnel	WireGuard / Tunnel	1	tunnel
+hub	ok	self	Host hub.internal	0	self
 old_node	bad	revoked	Revoked	-1	revoked
-plant_17	ok	lsdb	Leaf	2	lsdb
+plant_17	ok	lsdb	Paired Mesh	2	lsdb
 plant_18	warn	pending	Pending	-1	pending
-region	ok	paired	Relay	1	paired
+region	ok	paired	Paired Mesh	1	paired
 
 # ---------------------------------------------------------------------------
 # 3. mesh_topology_edges() and include_trace := true overlay
@@ -303,13 +303,14 @@ FROM range(1, 26) t(i);
 statement ok
 CALL mesh_up();
 
-query II
+query III
 SELECT
     count(*),
-    count(*) FILTER (WHERE story LIKE '127.0.0.1:195%')
+    count(*) FILTER (WHERE story LIKE '127.0.0.1:195%'),
+    count(*) FILTER (WHERE lane = 'Host 127.0.0.1')
 FROM mesh_topology_nodes();
 ----
-26	26
+26	26	26
 
 query II
 SELECT
