@@ -598,6 +598,248 @@ bool QueryRemoteTableStats(ClientContext &context, const string &remote_node_id,
 	return false;
 }
 
+bool QueryRemoteColumnStats(ClientContext &context, const string &remote_node_id, const string &schema_name,
+                            const string &table_name, const string &column_name, uint64_t &row_count_out,
+                            MeshColumnStats &out) {
+	auto &db_mgr = DatabaseManager::Get(*context.db);
+	for (const auto &attached : db_mgr.GetDatabases()) {
+		if (attached && attached->GetCatalog().GetCatalogType() == "mesh") {
+			auto &mcat = attached->GetCatalog().Cast<MeshCatalog>();
+			if (mcat.remote_node_id == remote_node_id) {
+				if (mcat.GetColumnStats(context, schema_name, table_name, column_name, row_count_out, out)) {
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+const BoundColumnRefExpression *UnwrapCastToColumnRef(const Expression *expr) {
+	while (expr && BoundCastExpression::IsCast(*expr)) {
+		expr = &BoundCastExpression::Child(expr->Cast<BoundFunctionExpression>());
+	}
+	if (expr && expr->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+		return &expr->Cast<BoundColumnRefExpression>();
+	}
+	return nullptr;
+}
+
+bool TryExtractSourceColumnNameFromSql(const string &expr_sql, string &col_name_out) {
+	string cur = expr_sql;
+	while (true) {
+		while (!cur.empty() && std::isspace(static_cast<unsigned char>(cur.front()))) {
+			cur.erase(cur.begin());
+		}
+		while (!cur.empty() && std::isspace(static_cast<unsigned char>(cur.back()))) {
+			cur.pop_back();
+		}
+		if (IsSimpleQuotedColumnRef(cur)) {
+			string unquoted;
+			unquoted.reserve(cur.size() - 2);
+			for (size_t i = 1; i + 1 < cur.size(); ++i) {
+				if (cur[i] == '"' && i + 2 < cur.size() && cur[i + 1] == '"') {
+					unquoted.push_back('"');
+					++i;
+				} else {
+					unquoted.push_back(cur[i]);
+				}
+			}
+			col_name_out = std::move(unquoted);
+			return true;
+		}
+		size_t prefix_len = 0;
+		if (StringUtil::StartsWith(cur, "CAST(") && cur.back() == ')') {
+			prefix_len = 5;
+		} else if (StringUtil::StartsWith(cur, "TRY_CAST(") && cur.back() == ')') {
+			prefix_len = 9;
+		} else {
+			return false;
+		}
+		// Find top-level " AS " inside CAST(<inner> AS <type>)
+		int depth = 0;
+		bool in_quote = false;
+		size_t as_pos = string::npos;
+		for (size_t i = prefix_len; i + 4 < cur.size(); ++i) {
+			if (cur[i] == '"') {
+				in_quote = !in_quote;
+				continue;
+			}
+			if (in_quote) {
+				continue;
+			}
+			if (cur[i] == '(') {
+				depth++;
+			} else if (cur[i] == ')') {
+				depth--;
+			} else if (depth == 0 && cur.compare(i, 4, " AS ") == 0) {
+				as_pos = i;
+				break;
+			}
+		}
+		if (as_pos == string::npos) {
+			return false;
+		}
+		cur = cur.substr(prefix_len, as_pos - prefix_len);
+	}
+}
+
+void SplitConjunctionAnd(unique_ptr<Expression> expr, vector<unique_ptr<Expression>> &out) {
+	if (!expr) {
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		auto &conj = expr->Cast<BoundConjunctionExpression>();
+		for (auto &child : conj.GetChildrenMutable()) {
+			SplitConjunctionAnd(std::move(child), out);
+		}
+		return;
+	}
+	out.push_back(std::move(expr));
+}
+
+// ---------------------------------------------------------------------------
+// Step 0a: Flatten Nested LOGICAL_UNION (setop_all == true) Trees
+// ---------------------------------------------------------------------------
+
+void FlattenNestedUnionAll(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op) {
+	if (!op) {
+		return;
+	}
+	for (auto &child : op->children) {
+		FlattenNestedUnionAll(context, optimizer, child);
+	}
+	if (op->type != LogicalOperatorType::LOGICAL_UNION) {
+		return;
+	}
+	auto &setop = op->Cast<LogicalSetOperation>();
+	if (!setop.setop_all || setop.children.empty()) {
+		return;
+	}
+	if (setop.types.empty()) {
+		setop.ResolveOperatorTypes();
+	}
+
+	vector<unique_ptr<LogicalOperator>> flattened;
+	bool changed = false;
+
+	for (auto &ch : setop.children) {
+		if (!ch) {
+			continue;
+		}
+		LogicalOperator *cand = ch.get();
+		vector<LogicalProjection *> projs_top_down;
+		while (cand->type == LogicalOperatorType::LOGICAL_PROJECTION && cand->children.size() == 1) {
+			projs_top_down.push_back(&cand->Cast<LogicalProjection>());
+			cand = cand->children[0].get();
+		}
+		if (cand->type != LogicalOperatorType::LOGICAL_UNION) {
+			flattened.push_back(std::move(ch));
+			continue;
+		}
+		auto &child_setop = cand->Cast<LogicalSetOperation>();
+		if (!child_setop.setop_all || child_setop.children.empty()) {
+			flattened.push_back(std::move(ch));
+			continue;
+		}
+		if (child_setop.types.empty()) {
+			child_setop.ResolveOperatorTypes();
+		}
+
+		if (projs_top_down.empty()) {
+			if (child_setop.column_count == setop.column_count && child_setop.types == setop.types) {
+				for (auto &gch : child_setop.children) {
+					flattened.push_back(std::move(gch));
+				}
+				changed = true;
+			} else {
+				flattened.push_back(std::move(ch));
+			}
+			continue;
+		}
+
+		// Compose optional LogicalProjection chain above nested UNION ALL
+		const auto child_bindings = child_setop.GetColumnBindings();
+		auto *top_proj = projs_top_down.front();
+		vector<LogicalProjection *> lower_projs(projs_top_down.begin() + 1, projs_top_down.end());
+		column_binding_set_t child_binding_set(child_bindings.begin(), child_bindings.end());
+		auto all_refs_in_child = [&](const Expression &e) -> bool {
+			bool ok = true;
+			ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+			    e, [&](const BoundColumnRefExpression &ref) {
+				    if (ref.Depth() != 0 || child_binding_set.find(ref.Binding()) == child_binding_set.end()) {
+					    ok = false;
+				    }
+			    });
+			return ok;
+		};
+
+		vector<unique_ptr<Expression>> composed_exprs;
+		composed_exprs.reserve(top_proj->expressions.size());
+		bool all_valid = (top_proj->expressions.size() == setop.column_count);
+		bool is_identity = all_valid && (child_bindings.size() == setop.column_count) &&
+		                   (child_setop.types == setop.types);
+
+		for (size_t i = 0; all_valid && i < top_proj->expressions.size(); ++i) {
+			if (!top_proj->expressions[i]) {
+				all_valid = false;
+				break;
+			}
+			auto ce = SubstituteProjectionExpr(*top_proj->expressions[i], lower_projs);
+			if (!ce || IsVolatileExpression(*ce) || ContainsAggregateState(*ce) || !all_refs_in_child(*ce) ||
+			    ce->GetReturnType() != setop.types[i]) {
+				all_valid = false;
+				break;
+			}
+			if (is_identity) {
+				if (ce->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF ||
+				    ce->Cast<BoundColumnRefExpression>().Binding() != child_bindings[i]) {
+					is_identity = false;
+				}
+			}
+			composed_exprs.push_back(std::move(ce));
+		}
+
+		if (!all_valid) {
+			flattened.push_back(std::move(ch));
+			continue;
+		}
+
+		if (is_identity) {
+			for (auto &gch : child_setop.children) {
+				flattened.push_back(std::move(gch));
+			}
+			changed = true;
+		} else {
+			for (auto &gch : child_setop.children) {
+				if (gch->types.empty()) {
+					gch->ResolveOperatorTypes();
+				}
+				const auto gch_bindings = gch->GetColumnBindings();
+				const auto gch_types = gch->types;
+				vector<unique_ptr<Expression>> branch_exprs;
+				branch_exprs.reserve(composed_exprs.size());
+				for (const auto &ce : composed_exprs) {
+					branch_exprs.push_back(
+					    RemapColumnBindingsExpr(context, *ce, child_bindings, gch_bindings, gch_types));
+				}
+				auto proj_idx = optimizer.binder.GenerateTableIndex();
+				auto new_proj = make_uniq<LogicalProjection>(proj_idx, std::move(branch_exprs));
+				new_proj->children.push_back(std::move(gch));
+				new_proj->ResolveOperatorTypes();
+				flattened.push_back(std::move(new_proj));
+			}
+			changed = true;
+		}
+	}
+
+	setop.children = std::move(flattened);
+	if (changed) {
+		setop.ResolveOperatorTypes();
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Step 0: Prune LOGICAL_EMPTY_RESULT Branches from LOGICAL_UNION (OPT-7)
 // ---------------------------------------------------------------------------
@@ -745,14 +987,20 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		    QuoteMeshSqlIdentifier(old_bind.schema_name) + "." + QuoteMeshSqlIdentifier(old_bind.table_name);
 		st.from_is_base_table = true;
 
+		std::unordered_set<string> used_names;
+		std::unordered_map<size_t, size_t> col_idx_to_frag_pos;
 		if (projected.empty()) {
+			used_names.insert("__empty");
 			bind->column_names.push_back("__empty");
 			bind->column_types.push_back(LogicalType::BOOLEAN);
 			st.col_names.push_back("__empty");
 			st.col_exprs.push_back("TRUE");
 		} else {
-			std::unordered_set<string> used_names;
 			for (size_t i = 0; i < projected.size(); ++i) {
+				const size_t src_col_idx = proj_ids.empty() ? i : static_cast<size_t>(proj_ids[i]);
+				if (col_idx_to_frag_pos.find(src_col_idx) == col_idx_to_frag_pos.end()) {
+					col_idx_to_frag_pos[src_col_idx] = bind->column_names.size();
+				}
 				const auto cid = projected[i];
 				if (cid == COLUMN_IDENTIFIER_EMPTY) {
 					string out_name = "__empty_" + std::to_string(i);
@@ -782,8 +1030,11 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				}
 			}
 		}
+		const size_t num_orig_projected = bind->column_names.size();
 
 		vector<string> where_clauses = old_bind.pushed_where_clauses;
+		vector<unique_ptr<Expression>> residual_filters;
+		vector<size_t> residual_col_idxs;
 		if (get.table_filters.HasFilters()) {
 			BindingMap bm;
 			for (size_t i = 0; i < col_ids.size(); ++i) {
@@ -805,12 +1056,46 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				auto col_expr = make_uniq<BoundColumnRefExpression>(
 				    old_bind.column_types[primary], ColumnBinding(get.table_index, ProjectionIndex(i)));
 				auto bound_filter = tf->ToExpression(*col_expr);
-				string clause;
-				if (bound_filter && !IsVolatileExpression(*bound_filter) &&
-				    TryDeparseBoundExpr(*bound_filter, bm, clause)) {
-					where_clauses.push_back(std::move(clause));
+				if (!bound_filter) {
+					continue;
+				}
+				vector<unique_ptr<Expression>> conjuncts;
+				SplitConjunctionAnd(std::move(bound_filter), conjuncts);
+				for (auto &conj : conjuncts) {
+					string clause;
+					if (conj && !IsVolatileExpression(*conj) && !ContainsAggregateState(*conj) &&
+					    TryDeparseBoundExpr(*conj, bm, clause)) {
+						where_clauses.push_back(std::move(clause));
+					} else if (conj) {
+						residual_filters.push_back(std::move(conj));
+						residual_col_idxs.push_back(i);
+					}
 				}
 			}
+		}
+
+		// Ensure any column referenced by a residual table_filter is emitted by the MeshFragmentScan
+		for (size_t col_idx : residual_col_idxs) {
+			if (col_idx_to_frag_pos.find(col_idx) != col_idx_to_frag_pos.end()) {
+				continue;
+			}
+			const auto primary = col_ids[col_idx].GetPrimaryIndex();
+			if (primary >= old_bind.column_names.size()) {
+				continue;
+			}
+			const string &cname = old_bind.column_names[primary];
+			string out_name = cname;
+			if (!used_names.insert(out_name).second) {
+				out_name = "__rf" + std::to_string(bind->column_names.size());
+				while (!used_names.insert(out_name).second) {
+					out_name += "_";
+				}
+			}
+			col_idx_to_frag_pos[col_idx] = bind->column_names.size();
+			bind->column_names.push_back(out_name);
+			bind->column_types.push_back(old_bind.column_types[primary]);
+			st.col_names.push_back(std::move(out_name));
+			st.col_exprs.push_back(QuoteMeshSqlIdentifier(cname));
 		}
 
 		st.where_clauses = std::move(where_clauses);
@@ -828,7 +1113,53 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		const auto *bind_ptr = bind.get();
 		sql_map[bind_ptr] = std::move(st);
 		const auto old_bindings = get.GetColumnBindings();
-		op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
+		if (residual_filters.empty()) {
+			op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
+		} else {
+			const bool is_root = (op.get() == &root_op);
+			const auto old_table_index = get.table_index;
+			auto new_get = MakeFragmentGetNoRemap(optimizer, std::move(bind));
+			const auto new_get_bindings = new_get->GetColumnBindings();
+			const auto new_get_types = new_get->types;
+
+			vector<ColumnBinding> src_bindings;
+			vector<ColumnBinding> dst_bindings;
+			vector<LogicalType> dst_types;
+			src_bindings.reserve(col_idx_to_frag_pos.size());
+			dst_bindings.reserve(col_idx_to_frag_pos.size());
+			dst_types.reserve(col_idx_to_frag_pos.size());
+			for (const auto &kv : col_idx_to_frag_pos) {
+				if (kv.second < new_get_bindings.size() && kv.second < new_get_types.size()) {
+					src_bindings.emplace_back(old_table_index, ProjectionIndex(kv.first));
+					dst_bindings.push_back(new_get_bindings[kv.second]);
+					dst_types.push_back(new_get_types[kv.second]);
+				}
+			}
+
+			auto residual_filter = make_uniq<LogicalFilter>();
+			for (auto &rf : residual_filters) {
+				residual_filter->expressions.push_back(
+				    RemapColumnBindingsExpr(context, *rf, src_bindings, dst_bindings, dst_types));
+			}
+			if (new_get_bindings.size() > num_orig_projected) {
+				residual_filter->projection_map.reserve(num_orig_projected);
+				for (size_t p = 0; p < num_orig_projected; ++p) {
+					residual_filter->projection_map.emplace_back(ProjectionIndex(p));
+				}
+			}
+			residual_filter->children.push_back(std::move(new_get));
+			residual_filter->ResolveOperatorTypes();
+			const auto new_filter_bindings = residual_filter->GetColumnBindings();
+			op = std::move(residual_filter);
+			if (!is_root) {
+				ScopedBindingReplacer replacer;
+				replacer.stop_at = op.get();
+				for (size_t i = 0; i < old_bindings.size() && i < new_filter_bindings.size(); ++i) {
+					replacer.replacement_bindings.emplace_back(old_bindings[i], new_filter_bindings[i]);
+				}
+				replacer.VisitOperator(root_op);
+			}
+		}
 		return;
 	}
 
@@ -953,6 +1284,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		for (size_t i = 0; i < proj.expressions.size(); ++i) {
 			string expr_sql;
 			if (!proj.expressions[i] || IsVolatileExpression(*proj.expressions[i]) ||
+			    ContainsAggregateState(*proj.expressions[i]) ||
 			    !TryDeparseBoundExpr(*proj.expressions[i], bm, expr_sql)) {
 				return;
 			}
@@ -1016,7 +1348,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 
 		for (size_t i = 0; i < agg.groups.size(); ++i) {
 			string gsql;
-			if (!agg.groups[i] || IsVolatileExpression(*agg.groups[i]) ||
+			if (!agg.groups[i] || IsVolatileExpression(*agg.groups[i]) || ContainsAggregateState(*agg.groups[i]) ||
 			    !TryDeparseBoundExpr(*agg.groups[i], bm, gsql)) {
 				return;
 			}
@@ -1029,6 +1361,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		for (size_t i = 0; i < agg.expressions.size(); ++i) {
 			string asql;
 			if (!agg.expressions[i] || IsVolatileExpression(*agg.expressions[i]) ||
+			    ContainsAggregateState(*agg.expressions[i]) ||
 			    !TryDeparseBoundExpr(*agg.expressions[i], bm, asql)) {
 				return;
 			}
@@ -1097,7 +1430,10 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 	    IsMeshFragmentGet(*op->children[0]) && IsMeshFragmentGet(*op->children[1])) {
 		auto &join = op->Cast<LogicalComparisonJoin>();
 		if (join.join_type != JoinType::INNER && join.join_type != JoinType::LEFT &&
-		    join.join_type != JoinType::SEMI) {
+		    join.join_type != JoinType::SEMI && join.join_type != JoinType::ANTI) {
+			return;
+		}
+		if (!join.expressions.empty()) {
 			return;
 		}
 		auto &lget = op->children[0]->Cast<LogicalGet>();
@@ -1111,27 +1447,41 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		BindingMap both_bm;
 		const auto lbindings = lget.GetColumnBindings();
 		const auto rbindings = rget.GetColumnBindings();
+		if (lbindings.size() != lbind.column_names.size() || rbindings.size() != rbind.column_names.size()) {
+			return;
+		}
+		for (size_t i = 0; i < lbindings.size(); ++i) {
+			both_bm[lbindings[i]] = {"__jl." + QuoteMeshSqlIdentifier(lbind.column_names[i]), lbind.column_types[i]};
+		}
+		for (size_t i = 0; i < rbindings.size(); ++i) {
+			both_bm[rbindings[i]] = {"__jr." + QuoteMeshSqlIdentifier(rbind.column_names[i]), rbind.column_types[i]};
+		}
+
+		// Respect join.left_projection_map, join.right_projection_map, and SEMI/ANTI semantics
+		// by projecting ONLY the exact bindings returned by join.GetColumnBindings() in exact order.
+		const auto old_bindings = join.GetColumnBindings();
 		vector<string> out_exprs;
 		vector<string> out_names;
 		vector<LogicalType> out_types;
-
-		for (size_t i = 0; i < lbindings.size() && i < lbind.column_names.size(); ++i) {
-			const string qname = "__jl." + QuoteMeshSqlIdentifier(lbind.column_names[i]);
-			both_bm[lbindings[i]] = {qname, lbind.column_types[i]};
-			const string out_col = "__j" + std::to_string(out_names.size());
-			out_exprs.push_back(qname);
-			out_names.push_back(out_col);
-			out_types.push_back(lbind.column_types[i]);
-		}
-		for (size_t i = 0; i < rbindings.size() && i < rbind.column_names.size(); ++i) {
-			const string qname = "__jr." + QuoteMeshSqlIdentifier(rbind.column_names[i]);
-			both_bm[rbindings[i]] = {qname, rbind.column_types[i]};
-			if (join.join_type != JoinType::SEMI) {
-				const string out_col = "__j" + std::to_string(out_names.size());
-				out_exprs.push_back(qname);
-				out_names.push_back(out_col);
-				out_types.push_back(rbind.column_types[i]);
+		out_exprs.reserve(old_bindings.size());
+		out_names.reserve(old_bindings.size());
+		out_types.reserve(old_bindings.size());
+		column_binding_set_t seen_out_bindings;
+		for (const auto &b : old_bindings) {
+			if (!seen_out_bindings.insert(b).second) {
+				return;
 			}
+			auto it = both_bm.find(b);
+			if (it == both_bm.end() || ContainsAggregateStateType(it->second.type)) {
+				return;
+			}
+			const string out_col = "__j" + std::to_string(out_names.size());
+			out_exprs.push_back(it->second.sql_name);
+			out_names.push_back(out_col);
+			out_types.push_back(it->second.type);
+		}
+		if (out_exprs.empty()) {
+			return;
 		}
 
 		vector<string> on_clauses;
@@ -1182,6 +1532,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 
 		const string jkw = (join.join_type == JoinType::LEFT)   ? " LEFT JOIN "
 		                   : (join.join_type == JoinType::SEMI) ? " SEMI JOIN "
+		                   : (join.join_type == JoinType::ANTI) ? " ANTI JOIN "
 		                                                        : " INNER JOIN ";
 		const auto lstate = GetOrFallbackFragmentState(sql_map, lbind, "__jl");
 		const auto rstate = GetOrFallbackFragmentState(sql_map, rbind, "__jr");
@@ -1222,7 +1573,6 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 
 		const auto *new_ptr = new_bind.get();
 		sql_map[new_ptr] = std::move(jst);
-		const auto old_bindings = join.GetColumnBindings();
 		op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
 		return;
 	}
@@ -1812,14 +2162,15 @@ void BuildCoordinatorPartialCombiners(ClientContext &context, Optimizer &optimiz
 
 bool ShouldSkipDistinctPushdownByNdv(ClientContext &context, LogicalSetOperation &setop,
                                       const vector<LogicalProjection *> &projs_top_down,
-                                      const Expression &distinct_arg) {
-	// Resolve distinct_arg to a union column index if it is a simple column ref (directly or via projs_top_down)
+                                      const Expression &distinct_arg, const FragmentSqlMap &sql_map) {
+	// Resolve distinct_arg to a union column index (unwrapping BOUND_CAST from CompressedMaterialization)
 	const auto union_bindings = setop.GetColumnBindings();
 	auto resolved = SubstituteProjectionExpr(distinct_arg, projs_top_down);
-	if (!resolved || resolved->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+	const auto *col_ref = UnwrapCastToColumnRef(resolved.get());
+	if (!col_ref) {
 		return false;
 	}
-	ColumnBinding binding = resolved->Cast<BoundColumnRefExpression>().Binding();
+	ColumnBinding binding = col_ref->Binding();
 	idx_t union_col_idx = DConstants::INVALID_INDEX;
 	for (size_t i = 0; i < union_bindings.size(); ++i) {
 		if (union_bindings[i] == binding) {
@@ -1839,7 +2190,14 @@ bool ShouldSkipDistinctPushdownByNdv(ClientContext &context, LogicalSetOperation
 		if (union_col_idx >= bbind.column_names.size()) {
 			continue;
 		}
-		const string &col_name = bbind.column_names[union_col_idx];
+		string col_name;
+		auto sql_it = sql_map.find(&bbind);
+		if (sql_it != sql_map.end() && union_col_idx < sql_it->second.col_exprs.size()) {
+			TryExtractSourceColumnNameFromSql(sql_it->second.col_exprs[union_col_idx], col_name);
+		}
+		if (col_name.empty()) {
+			col_name = bbind.column_names[union_col_idx];
+		}
 		Json sh = Json::parse(bbind.schema_hash_spec, nullptr, false);
 		if (!sh.is_object() || sh.size() != 1) {
 			continue;
@@ -1851,10 +2209,11 @@ bool ShouldSkipDistinctPushdownByNdv(ClientContext &context, LogicalSetOperation
 		}
 		const string schema_name = full_name.substr(0, dot);
 		const string table_name = full_name.substr(dot + 1);
-		quack_mesh::TableStats ts;
-		if (QueryRemoteTableStats(context, bbind.remote_node_id, schema_name, table_name, ts, col_name)) {
-			if (ts.stats_known && ts.row_count > 0 && ts.ndv > 0 &&
-			    static_cast<double>(ts.ndv) > 0.25 * static_cast<double>(ts.row_count) && ts.ndv > 100000) {
+		uint64_t row_count = 0;
+		MeshColumnStats cs;
+		if (QueryRemoteColumnStats(context, bbind.remote_node_id, schema_name, table_name, col_name, row_count, cs)) {
+			if (row_count > 0 && cs.ndv > 0 &&
+			    static_cast<double>(cs.ndv) > 0.25 * static_cast<double>(row_count) && cs.ndv > 100000) {
 				return true;
 			}
 		}
@@ -1922,11 +2281,16 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 	vector<unique_ptr<Expression>> subst_groups;
 	subst_groups.reserve(agg.groups.size());
 	for (const auto &g : agg.groups) {
-		if (!g || IsVolatileExpression(*g)) {
+		if (!g || IsVolatileExpression(*g) || ContainsAggregateState(*g)) {
+			return false;
+		}
+		// Pure COUNT(DISTINCT u) / grouped COUNT(DISTINCT u) is lowered by DuckDB to
+		// LogicalAggregate(expressions=[], groups=[..., u]) above UNION ALL: apply NDV guard!
+		if (agg.expressions.empty() && ShouldSkipDistinctPushdownByNdv(context, setop, mid_projs, *g, sql_map)) {
 			return false;
 		}
 		auto sg = SubstituteProjectionExpr(*g, mid_projs);
-		if (!sg || IsVolatileExpression(*sg)) {
+		if (!sg || IsVolatileExpression(*sg) || ContainsAggregateState(*sg)) {
 			return false;
 		}
 		for (size_t b = 0; b < num_branches; ++b) {
@@ -1958,7 +2322,8 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 			return false;
 		}
 		const auto &ba = a->Cast<BoundAggregateExpression>();
-		if (ba.GetOrderBys() || ba.IsVolatile()) {
+		if (ba.GetOrderBys() || ba.IsVolatile() || ba.StateExportMode() == AggregateStateExportMode::STATE_EXPORT ||
+		    ContainsAggregateState(ba)) {
 			return false;
 		}
 		const string fname = StringUtil::Lower(ba.Function().GetName().GetIdentifierName());
@@ -1998,7 +2363,7 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 			if (!sa || IsVolatileExpression(*sa)) {
 				return false;
 			}
-			if (ShouldSkipDistinctPushdownByNdv(context, setop, mid_projs, *ba_children[0])) {
+			if (ShouldSkipDistinctPushdownByNdv(context, setop, mid_projs, *ba_children[0], sql_map)) {
 				return false;
 			}
 			spec.kind = PartialAggSpec::COUNT_DISTINCT;
@@ -2385,11 +2750,12 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	vector<unique_ptr<Expression>> union_dist_groups;
 	union_dist_groups.reserve(num_dist_groups);
 	for (size_t k = 0; k < num_dist_groups; ++k) {
-		if (!agg_dist.groups[k] || IsVolatileExpression(*agg_dist.groups[k])) {
+		if (!agg_dist.groups[k] || IsVolatileExpression(*agg_dist.groups[k]) ||
+		    ContainsAggregateState(*agg_dist.groups[k])) {
 			return false;
 		}
 		auto ug = resolve_consumer_expr_to_union(*agg_dist.groups[k], *dist_cons);
-		if (!ug || IsVolatileExpression(*ug)) {
+		if (!ug || IsVolatileExpression(*ug) || ContainsAggregateState(*ug)) {
 			return false;
 		}
 		for (size_t b = 0; b < num_branches; ++b) {
@@ -2407,7 +2773,8 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	vector<size_t> reg_group_to_cte_col(agg_reg.groups.size());
 	vector<bool> dist_group_is_reg_group(num_dist_groups, false);
 	for (size_t g = 0; g < agg_reg.groups.size(); ++g) {
-		if (!agg_reg.groups[g] || IsVolatileExpression(*agg_reg.groups[g])) {
+		if (!agg_reg.groups[g] || IsVolatileExpression(*agg_reg.groups[g]) ||
+		    ContainsAggregateState(*agg_reg.groups[g])) {
 			return false;
 		}
 		vector<string> reg_gsql(num_branches);
@@ -2453,13 +2820,14 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 			continue;
 		}
 		auto subst = SubstituteProjectionExpr(*agg_dist.groups[k], dist_cons->mid_projs);
-		if (subst && subst->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			const auto bnd = subst->Cast<BoundColumnRefExpression>().Binding();
+		const auto *col_ref = UnwrapCastToColumnRef(subst.get());
+		if (col_ref) {
+			const auto bnd = col_ref->Binding();
 			for (size_t c = 0; c < dist_ref_bindings.size() && c < cte_body_bindings.size(); ++c) {
 				if (dist_ref_bindings[c] == bnd) {
 					auto cte_col_expr =
-					    make_uniq<BoundColumnRefExpression>(subst->GetReturnType(), cte_body_bindings[c]);
-					if (ShouldSkipDistinctPushdownByNdv(context, setop, cte_projs, *cte_col_expr)) {
+					    make_uniq<BoundColumnRefExpression>(col_ref->GetReturnType(), cte_body_bindings[c]);
+					if (ShouldSkipDistinctPushdownByNdv(context, setop, cte_projs, *cte_col_expr, sql_map)) {
 						return false;
 					}
 					break;
@@ -2483,7 +2851,8 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 			return false;
 		}
 		const auto &ba = a->Cast<BoundAggregateExpression>();
-		if (ba.IsDistinct() || ba.GetOrderBys() || ba.IsVolatile()) {
+		if (ba.IsDistinct() || ba.GetOrderBys() || ba.IsVolatile() ||
+		    ba.StateExportMode() == AggregateStateExportMode::STATE_EXPORT || ContainsAggregateState(ba)) {
 			return false;
 		}
 		const string fname = StringUtil::Lower(ba.Function().GetName().GetIdentifierName());
@@ -3258,10 +3627,13 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 	vector<vector<string>> branch_fg_sqls(num_branches);
 
 	for (size_t i = 0; i < agg.groups.size(); ++i) {
-		if (!agg.groups[i]) {
+		if (!agg.groups[i] || ContainsAggregateState(*agg.groups[i])) {
 			return false;
 		}
 		auto sg = SubstituteProjectionExpr(*agg.groups[i], mid_projs);
+		if (!sg || ContainsAggregateState(*sg)) {
+			return false;
+		}
 		const bool uses_fact = expr_uses_any(*sg, fact_tables);
 		const bool uses_dim = expr_uses_any(*sg, dim_tables);
 		if (uses_fact && uses_dim) {
@@ -3304,7 +3676,8 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			return false;
 		}
 		const auto &ba = a->Cast<BoundAggregateExpression>();
-		if (ba.IsDistinct() || ba.GetOrderBys() || ba.IsVolatile()) {
+		if (ba.IsDistinct() || ba.GetOrderBys() || ba.IsVolatile() ||
+		    ba.StateExportMode() == AggregateStateExportMode::STATE_EXPORT || ContainsAggregateState(ba)) {
 			return false;
 		}
 		const string fname = StringUtil::Lower(ba.Function().GetName().GetIdentifierName());
@@ -3956,6 +4329,7 @@ void MeshOptimizerFun(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 		return;
 	}
 	FragmentSqlMap sql_map;
+	FlattenNestedUnionAll(input.context, input.optimizer, plan);
 	PruneEmptyUnionBranches(plan, *plan);
 	CollapseSingleOwnerRecursive(input.context, input.optimizer, plan, *plan, sql_map);
 	PushFilterBelowUnionAllRecursive(input.optimizer, plan, *plan, sql_map);
