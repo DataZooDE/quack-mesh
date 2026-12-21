@@ -98,3 +98,26 @@ Each runner writes both `.json` (machine-readable full metrics + full `EXPLAIN` 
 - **Wire Rows / Wire MiB:** Summed across all coordinator fragment rows in `_quack_mesh.trace_local` for the query.
 - **Shards Contacted:** Distinct remote peers queried (e.g., `12` → `1` for `Q3` in Layout A once zone-map pruning lands).
 - **S1 Error Breakdown:** Exposes concurrency limits (such as `MESH_OVERLOADED` under default `mesh_max_inflight = 16`).
+
+## Reference Results (12 Shards, H1 2024 — 20,332,093 Rows, Layout A Time-Sharded)
+
+Measured on a single host (`bigfox`, DuckDB `2.0.1`, 12 local shards + `query_peer`, `9/9` exact numerical parity):
+
+| Query | Single-Node Oracle | Baseline (Before) | Optimized (After) | Speedup | Wire Rows (Before → After) | Shards (Before → After) |
+|---|---:|---:|---:|---:|---:|---:|
+| **Q1** | 8.4 ms | 172.1 ms | **21.3 ms** | **8.1×** | 32 → 32 | 12 → 12 |
+| **Q2** | 20.9 ms | 3,461.9 ms | **34.5 ms** | **100.3×** | 20,332,093 → **188** | 12 → 12 |
+| **Q3** | 2.4 ms | 117.9 ms | **15.3 ms** | **7.7×** | 5 → 5 | 12 → **1** |
+| **Q4** | 3.7 ms | 3,309.3 ms | **19.9 ms** | **166.3×** | 20,332,093 → **240** | 12 → 12 |
+| **Q5** | 10.0 ms | 3,153.9 ms | **28.2 ms** | **111.8×** | 20,332,093 → **823** | 12 → 12 |
+| **Q6** | 36.1 ms | 3,625.4 ms | **22.9 ms** | **158.3×** | 20,332,093 → **3,053** | 12 → 12 |
+| **Q7** | 16.5 ms | 2,841.5 ms | **141.4 ms** | **20.1×** | 20,332,093 → **12,674** | 12 → 12 |
+| **Q8** | 4.1 ms | 249.2 ms | **22.2 ms** | **11.2×** | 14,547 → **600** | 12 → 12 |
+| **Q9** | 22.1 ms | 292.8 ms | **211.7 ms** (`59.6 ms` w/ `preserve_insertion_order=false`) | **1.4×** (**4.9×**) | 1,144,698 → 1,144,698 | 12 → 12 |
+
+Stress highlights (`S1`–`S5`):
+- **S1 (16 concurrent clients × 60s):** Deadlock (`0.15 QPS`, `944` FDs `EMFILE`) → **`66.2 QPS`** (`7` FDs, `0` deadlocks, `0` `EMFILE`); 8 clients **`70.4 QPS`** (`4,237/4,237` OK).
+- **S2 (200-query endurance):** `239.9s` (`+3.06 GiB` RSS) → **`9.27s`** (`-77 MiB` RSS delta, `0` FD growth).
+- **S4 (`mesh_query_timeout = 1000ms`):** `0/5` aborts (20s hangs) → **`5/5 MESH_DEADLINE`** in `1.00–1.03s`, `0` leaked inflight slots.
+- **S5 (`1 → 12` shard scaling):** `Q1` `52.0 → 21.2 ms` (`2.5×` parallel speedup), `Q2` `91.3 → 34.5 ms` (`2.6×`), `Q5` `84.1 → 28.8 ms` (`2.9×`), `Q3` flat `14.5 → 15.8 ms`.
+
