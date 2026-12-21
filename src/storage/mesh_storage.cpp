@@ -24,8 +24,10 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
@@ -51,6 +53,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <unordered_set>
 
 namespace duckdb {
@@ -60,6 +63,58 @@ namespace {
 using Json = nlohmann::json;
 
 inline constexpr idx_t kMaxWriteStageBatchBytes = 4ULL * 1024ULL * 1024ULL;
+
+bool HexDecodeBytes(const string &hex, string &out) {
+	out.clear();
+	if ((hex.size() % 2) != 0) {
+		return false;
+	}
+	out.reserve(hex.size() / 2);
+	auto nibble = [](char c) -> int {
+		if (c >= '0' && c <= '9') {
+			return c - '0';
+		}
+		if (c >= 'a' && c <= 'f') {
+			return 10 + (c - 'a');
+		}
+		if (c >= 'A' && c <= 'F') {
+			return 10 + (c - 'A');
+		}
+		return -1;
+	};
+	for (size_t i = 0; i < hex.size(); i += 2) {
+		int hi = nibble(hex[i]);
+		int lo = nibble(hex[i + 1]);
+		if (hi < 0 || lo < 0) {
+			out.clear();
+			return false;
+		}
+		out.push_back(static_cast<char>((hi << 4) | lo));
+	}
+	return true;
+}
+
+/// W5: Strict classifier for opt-in `mesh_partial_results`.
+/// Only retryable pre-first-chunk transport/unreachable errors may be skipped.
+/// Authorization, revocation, deadline, schema, and SQL errors MUST NEVER be skipped.
+bool IsPartialResultsSkippableError(const string &err_msg) {
+	if (err_msg.find("MESH_AUTHZ_DENIED") != string::npos || err_msg.find("MESH_AUTHN_FAILED") != string::npos ||
+	    err_msg.find("MESH_REVOKED") != string::npos || err_msg.find("MESH_DEADLINE") != string::npos ||
+	    err_msg.find("MESH_OVERLOADED") != string::npos || err_msg.find("MESH_SCHEMA_CHANGED") != string::npos ||
+	    err_msg.find("MESH_BAD_SIGNATURE") != string::npos || err_msg.find("MESH_QUERY_ERROR") != string::npos ||
+	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
+	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
+	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
+	    err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
+	    err_msg.find("Transferred a partial file") != string::npos ||
+	    err_msg.find("Constraint Error") != string::npos || err_msg.find("Interrupt") != string::npos) {
+		return false;
+	}
+	return err_msg.find("MESH_OWNER_UNREACHABLE") != string::npos || err_msg.find("MESH_LINK_DOWN") != string::npos ||
+	       err_msg.find("MESH_NO_LINK") != string::npos || err_msg.find("IO Error") != string::npos ||
+	       err_msg.find("Could not connect") != string::npos || err_msg.find("Connection refused") != string::npos ||
+	       err_msg.find("timed out") != string::npos || err_msg.find("Timeout") != string::npos;
+}
 
 // ---------------------------------------------------------------------------
 // Per-query cleanup state for prepared-statement semi-join reset (ALG-3)
@@ -737,6 +792,286 @@ InsertionOrderPreservingMap<string> MeshFragmentScanToString(TableFunctionToStri
 	return result;
 }
 
+// ---------------------------------------------------------------------------
+// W1: MeshParallelUnionScan TableFunction (+ W5 Opt-In mesh_partial_results)
+// ---------------------------------------------------------------------------
+
+struct MeshParallelUnionGlobalState : public GlobalTableFunctionState {
+	idx_t MaxThreads() const override {
+		return max_threads;
+	}
+
+	idx_t max_threads = 1;
+	DatabaseInstance *db = nullptr;
+	MeshInstanceState *mesh_state = nullptr;
+	string principal_token;
+	uint64_t max_inflight = 256;
+	int64_t query_timeout_ms = 60000;
+	int64_t deadline_ms = 0;
+	bool partial_results = false;
+	optional_idx limit;
+
+	std::atomic<idx_t> next_branch{0};
+	std::atomic<idx_t> total_emitted_rows{0};
+	std::atomic<bool> limit_reached{false};
+};
+
+struct MeshParallelUnionLocalState : public LocalTableFunctionState {
+	~MeshParallelUnionLocalState() override {
+		active_scan.reset();
+	}
+
+	unique_ptr<MeshScanGlobalState> active_scan;
+};
+
+unique_ptr<GlobalTableFunctionState> MeshParallelUnionScanInitGlobal(ClientContext &context,
+                                                                     TableFunctionInitInput &input) {
+	const auto &bind = input.bind_data->Cast<MeshParallelUnionScanBindData>();
+	auto gs = make_uniq<MeshParallelUnionGlobalState>();
+	auto &state = GetMeshState(context);
+	gs->db = context.db.get();
+	gs->mesh_state = &state;
+	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
+	gs->query_timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
+	gs->deadline_ms = NowEpochMs() + gs->query_timeout_ms;
+	gs->partial_results = GetMeshConfigBool(context, "mesh_partial_results", false);
+	gs->limit = bind.limit;
+	if (gs->limit.IsValid() && gs->limit.GetIndex() == 0) {
+		gs->limit_reached.store(true, std::memory_order_release);
+	}
+
+	const idx_t db_threads = std::max<idx_t>(1, NumericCast<idx_t>(TaskScheduler::GetScheduler(*context.db).NumberOfThreads()));
+	gs->max_threads = bind.branches.empty() ? 1 : std::max<idx_t>(1, std::min<idx_t>(bind.branches.size(), db_threads));
+
+	std::unordered_set<const MeshSemiJoinState *> registered_sjs;
+	for (const auto &br : bind.branches) {
+		if (br.semi_join_state && registered_sjs.insert(br.semi_join_state.get()).second) {
+			auto cleanup = context.registered_state->GetOrCreate<MeshSemiJoinCleanupState>("quack_mesh_sj_cleanup");
+			cleanup->Register(br.semi_join_state);
+		}
+	}
+	return std::move(gs);
+}
+
+unique_ptr<LocalTableFunctionState> MeshParallelUnionScanInitLocal(ExecutionContext &, TableFunctionInitInput &,
+                                                                   GlobalTableFunctionState *) {
+	return make_uniq<MeshParallelUnionLocalState>();
+}
+
+void MeshParallelUnionScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	const auto &bind = data.bind_data->Cast<MeshParallelUnionScanBindData>();
+	auto &gs = data.global_state->Cast<MeshParallelUnionGlobalState>();
+	auto &ls = data.local_state->Cast<MeshParallelUnionLocalState>();
+
+	while (true) {
+		if (context.IsInterrupted()) {
+			ls.active_scan.reset();
+			throw InterruptException();
+		}
+		if (gs.limit.IsValid() && gs.limit_reached.load(std::memory_order_acquire)) {
+			ls.active_scan.reset();
+			output.SetCardinalityUnsafe(0);
+			return;
+		}
+
+		if (!ls.active_scan || ls.active_scan->closed) {
+			ls.active_scan.reset();
+			if (gs.limit.IsValid() && gs.limit_reached.load(std::memory_order_acquire)) {
+				output.SetCardinalityUnsafe(0);
+				return;
+			}
+			const idx_t bidx = gs.next_branch.fetch_add(1, std::memory_order_acq_rel);
+			if (bidx >= bind.branches.size()) {
+				output.SetCardinalityUnsafe(0);
+				return;
+			}
+			const auto &branch = bind.branches[bidx];
+			auto scan = make_uniq<MeshScanGlobalState>();
+			scan->db = gs.db;
+			scan->mesh_state = gs.mesh_state;
+			scan->remote_node_id = branch.remote_node_id;
+			scan->expected_types = bind.column_types;
+			scan->principal_token = gs.principal_token;
+			scan->max_inflight = gs.max_inflight;
+			scan->query_timeout_ms = gs.query_timeout_ms;
+			scan->qid = GenerateQid();
+			scan->t0_ms = NowEpochMs();
+			scan->deadline_ms = gs.deadline_ms;
+
+			try {
+				EnsureMeshStreamStarted(context, *scan, branch.sql, branch.schema_hash_spec, branch.semi_join_state,
+				                        branch.semi_join_probe_col_sql);
+			} catch (std::exception &ex) {
+				if (context.IsInterrupted()) {
+					throw InterruptException();
+				}
+				const string msg = ex.what();
+				if (gs.partial_results && IsPartialResultsSkippableError(msg)) {
+					if (!scan->trace_recorded && gs.db && gs.mesh_state) {
+						scan->trace_recorded = true;
+						const string peer_out = scan->route.size() > 1 ? scan->route[1] : branch.remote_node_id;
+						RecordTraceLocal(*gs.db, *gs.mesh_state, scan->qid, "coordinator", "", peer_out, scan->t0_ms, 0,
+						                 NowEpochMs(), 0, 0, SanitizeMeshError(msg), scan->attempt, 0);
+					}
+					scan.reset();
+					continue;
+				}
+				throw;
+			}
+
+			if (scan->closed) {
+				// Empty semi-join build side short-circuited cleanly with 0 RPCs.
+				scan.reset();
+				continue;
+			}
+			ls.active_scan = std::move(scan);
+		}
+
+		ExecuteMeshStreamChunk(context, *ls.active_scan, output);
+		if (output.size() == 0) {
+			ls.active_scan.reset();
+			continue;
+		}
+
+		if (gs.limit.IsValid()) {
+			const idx_t lim = gs.limit.GetIndex();
+			const idx_t chunk_rows = output.size();
+			const idx_t prev = gs.total_emitted_rows.fetch_add(chunk_rows, std::memory_order_acq_rel);
+			if (prev >= lim) {
+				gs.limit_reached.store(true, std::memory_order_release);
+				ls.active_scan.reset();
+				output.SetCardinalityUnsafe(0);
+				return;
+			}
+			const idx_t allowed = lim - prev;
+			if (chunk_rows > allowed) {
+				output.SetCardinalityUnsafe(allowed);
+				gs.limit_reached.store(true, std::memory_order_release);
+				ls.active_scan.reset();
+			} else if (prev + chunk_rows >= lim) {
+				gs.limit_reached.store(true, std::memory_order_release);
+				ls.active_scan.reset();
+			}
+		}
+		return;
+	}
+}
+
+InsertionOrderPreservingMap<string> MeshParallelUnionScanToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	if (!input.bind_data) {
+		return result;
+	}
+	const auto &bind = input.bind_data->Cast<MeshParallelUnionScanBindData>();
+	result["MeshParallelUnionScan"] = std::to_string(bind.branches.size()) + " branches";
+	result["branches"] = std::to_string(bind.branches.size());
+	if (bind.limit.IsValid()) {
+		result["limit"] = std::to_string(bind.limit.GetIndex());
+	}
+	string owners;
+	string sqls;
+	for (size_t i = 0; i < bind.branches.size(); ++i) {
+		if (i > 0) {
+			owners += ", ";
+			sqls += " | ";
+		}
+		owners += bind.branches[i].remote_node_id;
+		string bsql = bind.branches[i].sql;
+		if (bind.branches[i].semi_join_state && !bind.branches[i].semi_join_probe_col_sql.empty()) {
+			if (bind.branches[i].semi_join_state->planned_strategy == quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN) {
+				bsql += " [semi_join: mesh_bloom_contains(<bloom>, " + bind.branches[i].semi_join_probe_col_sql + ")]";
+			} else {
+				bsql += " [semi_join: " + bind.branches[i].semi_join_probe_col_sql + " IN (<keys>)]";
+			}
+		}
+		sqls += "[" + bind.branches[i].remote_node_id + "] " + bsql;
+	}
+	result["owners"] = std::move(owners);
+	result["sql"] = std::move(sqls);
+	return result;
+}
+
+unique_ptr<FunctionData> MeshParallelUnionScanSqlBind(ClientContext &context, TableFunctionBindInput &input,
+                                                      vector<LogicalType> &return_types, vector<Identifier> &names) {
+	auto &state = GetMeshState(context);
+	if (!state.initialized) {
+		throw InvalidInputException("MESH_NOT_READY: local node is not initialized (run CALL mesh_up)");
+	}
+	if (input.inputs.size() < 2 || input.inputs[0].IsNull() || input.inputs[1].IsNull()) {
+		throw InvalidInputException("mesh_parallel_union_scan: owners and sqls arrays are required");
+	}
+	const auto &owners_vals = ListValue::GetChildren(input.inputs[0]);
+	const auto &sqls_vals = ListValue::GetChildren(input.inputs[1]);
+	if (owners_vals.empty() || owners_vals.size() != sqls_vals.size()) {
+		throw InvalidInputException("mesh_parallel_union_scan: owners and sqls must be non-empty arrays of equal length");
+	}
+
+	auto bind = make_uniq<MeshParallelUnionScanBindData>();
+	auto lim_it = input.named_parameters.find(Identifier("row_limit"));
+	if (lim_it != input.named_parameters.end() && !lim_it->second.IsNull()) {
+		const int64_t lim = lim_it->second.GetValue<int64_t>();
+		if (lim < 0) {
+			throw InvalidInputException("mesh_parallel_union_scan: row_limit must be non-negative");
+		}
+		bind->limit = static_cast<idx_t>(lim);
+	}
+
+	string self_id;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		self_id = state.node_id;
+	}
+
+	bool schema_bound = false;
+	for (size_t i = 0; i < owners_vals.size(); ++i) {
+		if (owners_vals[i].IsNull() || sqls_vals[i].IsNull()) {
+			throw InvalidInputException("mesh_parallel_union_scan: owners and sqls elements cannot be NULL");
+		}
+		MeshFragmentScanBindData br;
+		br.remote_node_id = owners_vals[i].ToString();
+		br.sql = sqls_vals[i].ToString();
+		if (!schema_bound && br.remote_node_id == self_id) {
+			Connection prep_conn(*context.db);
+			InvokeMeshHostConnectionMarker(state, prep_conn);
+			auto prep = prep_conn.Prepare(br.sql);
+			if (!prep->HasError()) {
+				return_types = prep->GetTypes();
+				names.clear();
+				for (const auto &cn : prep->GetNames()) {
+					names.emplace_back(cn);
+					bind->column_names.push_back(cn.GetIdentifierName());
+				}
+				bind->column_types = return_types;
+				schema_bound = true;
+			}
+		}
+		bind->branches.push_back(std::move(br));
+	}
+	if (!schema_bound) {
+		// Fall back to preparing the first branch SQL locally to derive output schema.
+		Connection prep_conn(*context.db);
+		InvokeMeshHostConnectionMarker(state, prep_conn);
+		auto prep = prep_conn.Prepare(bind->branches[0].sql);
+		if (prep->HasError()) {
+			throw InvalidInputException("mesh_parallel_union_scan: failed to infer output schema: %s", prep->GetError());
+		}
+		return_types = prep->GetTypes();
+		names.clear();
+		for (const auto &cn : prep->GetNames()) {
+			names.emplace_back(cn);
+			bind->column_names.push_back(cn.GetIdentifierName());
+		}
+		bind->column_types = return_types;
+	}
+	for (auto &br : bind->branches) {
+		br.column_names = bind->column_names;
+		br.column_types = bind->column_types;
+	}
+	return std::move(bind);
+}
+
 TableFunction CreateMeshFragmentScanFunction() {
 	TableFunction fn("mesh_fragment_scan", {}, MeshScanExecute, nullptr, MeshScanInitGlobal);
 	fn.projection_pushdown = true;
@@ -1408,7 +1743,51 @@ unique_ptr<BaseStatistics> MeshTableEntry::GetStatistics(ClientContext &context,
 		if (stats_type == StatisticsType::NUMERIC_STATS) {
 			return NumericStats::CreateEmpty(col_type).ToUnique();
 		}
+		if (stats_type == StatisticsType::STRING_STATS) {
+			return StringStats::CreateEmpty(col_type).ToUnique();
+		}
 		return BaseStatistics::CreateEmpty(col_type).ToUnique();
+	}
+	if (stats_type == StatisticsType::STRING_STATS && col_type.id() == LogicalTypeId::VARCHAR &&
+	    cstats.has_string_stats) {
+		auto st = StringStats::CreateEmpty(col_type);
+		StringStatsData sdata;
+		sdata.has_unicode = cstats.str_has_unicode;
+		// Keep has_max_string_length = false on the exposed BaseStatistics so DuckDB's
+		// CompressedMaterialization does not wrap UNION ALL GROUP BY keys in un-pushable
+		// __internal_compress_string_* projections before MeshOptimizerFun runs; StringStats
+		// zone-map pruning uses min/max/min_type/max_type/nullability and does not require it.
+		sdata.has_max_string_length = false;
+		sdata.max_string_length = 0;
+		sdata.has_min_string_length = false;
+		sdata.min_string_length = 0;
+		sdata.has_total_string_length = false;
+		sdata.total_string_length = 0;
+		string min_bytes;
+		string max_bytes;
+		if (cstats.has_str_min_max) {
+			min_bytes = cstats.str_min_bytes;
+			max_bytes = cstats.str_max_bytes;
+			sdata.min = string_t(min_bytes.data(), static_cast<uint32_t>(min_bytes.size()));
+			sdata.max = string_t(max_bytes.data(), static_cast<uint32_t>(max_bytes.size()));
+			sdata.min_type = cstats.str_min_exact ? StringStatsType::EXACT_STATS : StringStatsType::TRUNCATED_STATS;
+			sdata.max_type = cstats.str_max_exact ? StringStatsType::EXACT_STATS : StringStatsType::TRUNCATED_STATS;
+		} else if (!cstats.has_no_null) {
+			sdata.min_type = StringStatsType::EMPTY_STATS;
+			sdata.max_type = StringStatsType::EMPTY_STATS;
+		} else {
+			sdata.min_type = StringStatsType::NO_STATS;
+			sdata.max_type = StringStatsType::NO_STATS;
+		}
+		StringStats::Merge(st, sdata);
+		if (cstats.has_null) {
+			st.Set(StatsInfo::CAN_HAVE_NULL_VALUES);
+		}
+		if (cstats.has_no_null) {
+			st.Set(StatsInfo::CAN_HAVE_VALID_VALUES);
+		}
+		st.SetDistinctCount(cstats.ndv);
+		return st.ToUnique();
 	}
 	if (stats_type != StatisticsType::NUMERIC_STATS) {
 		auto st = BaseStatistics::CreateUnknown(col_type);
@@ -1726,6 +2105,27 @@ void MeshCatalog::EnsureStatsLoaded(ClientContext &context) {
 						cs.has_min_max = true;
 						cs.min_str = cjson["min"].get<string>();
 						cs.max_str = cjson["max"].get<string>();
+					}
+					if (cjson.contains("has_unicode") && cjson["has_unicode"].is_boolean()) {
+						cs.has_string_stats = true;
+						cs.str_has_unicode = cjson["has_unicode"].get<bool>();
+						cs.str_has_max_length = cjson.value("has_max_string_length", false);
+						if (cs.str_has_max_length) {
+							cs.str_max_length = cjson.value("max_string_length", uint32_t(0));
+						}
+						if (cjson.contains("str_min_hex") && cjson.contains("str_max_hex") &&
+						    cjson["str_min_hex"].is_string() && cjson["str_max_hex"].is_string()) {
+							string min_b;
+							string max_b;
+							if (HexDecodeBytes(cjson["str_min_hex"].get<string>(), min_b) &&
+							    HexDecodeBytes(cjson["str_max_hex"].get<string>(), max_b)) {
+								cs.has_str_min_max = true;
+								cs.str_min_bytes = std::move(min_b);
+								cs.str_max_bytes = std::move(max_b);
+								cs.str_min_exact = cjson.value("str_min_exact", false);
+								cs.str_max_exact = cjson.value("str_max_exact", false);
+							}
+						}
 					}
 					cmap[StringUtil::Lower(cit.key())] = std::move(cs);
 				}
@@ -2149,6 +2549,19 @@ void RegisterMeshStorage(ExtensionLoader &loader) {
 	OptimizerExtension opt;
 	opt.pre_optimize_function = MeshPreOptimizeCheck;
 	OptimizerExtension::Register(config, std::move(opt));
+
+	{
+		FunctionSignature sig;
+		sig.AddParameter(LogicalType::LIST(LogicalType::VARCHAR));
+		sig.AddParameter(LogicalType::LIST(LogicalType::VARCHAR));
+		sig.AddKeywordOnly(Identifier("row_limit"), LogicalType::BIGINT, Value(LogicalType::BIGINT));
+		TableFunction fn("mesh_parallel_union_scan", std::move(sig), MeshParallelUnionScanExecute,
+		                 MeshParallelUnionScanSqlBind, MeshParallelUnionScanInitGlobal, MeshParallelUnionScanInitLocal);
+		fn.projection_pushdown = false;
+		fn.filter_pushdown = false;
+		fn.to_string = MeshParallelUnionScanToString;
+		loader.RegisterFunction(fn);
+	}
 }
 
 void SyncAttachedPeerCatalogs(DatabaseInstance &db, MeshInstanceState &state) {
@@ -2208,6 +2621,34 @@ TableFunction MakeMeshFragmentScanFunction() {
 			return nullptr;
 		}
 		return make_uniq<NodeStatistics>(bind.est_rows, bind.est_rows);
+	};
+	return fn;
+}
+
+TableFunction MakeMeshParallelUnionScanFunction() {
+	TableFunction fn("MeshParallelUnionScan", {}, MeshParallelUnionScanExecute, nullptr,
+	                 MeshParallelUnionScanInitGlobal, MeshParallelUnionScanInitLocal);
+	fn.projection_pushdown = false;
+	fn.filter_pushdown = false;
+	fn.to_string = MeshParallelUnionScanToString;
+	fn.cardinality = [](ClientContext &, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
+		if (!bind_data_p) {
+			return nullptr;
+		}
+		const auto &bind = bind_data_p->Cast<MeshParallelUnionScanBindData>();
+		uint64_t total_est = 0;
+		for (const auto &br : bind.branches) {
+			total_est += br.est_rows;
+		}
+		if (bind.limit.IsValid()) {
+			const uint64_t lim = bind.limit.GetIndex();
+			const uint64_t est = total_est > 0 ? std::min<uint64_t>(total_est, lim) : lim;
+			return make_uniq<NodeStatistics>(est, est);
+		}
+		if (total_est == 0) {
+			return nullptr;
+		}
+		return make_uniq<NodeStatistics>(total_est, total_est);
 	};
 	return fn;
 }

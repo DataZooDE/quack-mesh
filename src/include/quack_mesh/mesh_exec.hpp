@@ -66,6 +66,9 @@ private:
 /// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
+/// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
+void InvalidateBindSchemaCache(MeshInstanceState &state);
+
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);
 

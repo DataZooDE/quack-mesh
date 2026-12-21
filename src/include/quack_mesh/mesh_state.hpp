@@ -2,6 +2,7 @@
 
 #include "duckdb/common/optional_idx.hpp"
 #include "duckdb/common/string.hpp"
+#include "duckdb/common/types.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -36,6 +38,13 @@ class IMeshAuthorizer;
 struct MeshAuthResult;
 
 inline constexpr size_t kMaxTraceRingEntries = 4096;
+inline constexpr size_t kMaxBindSchemaCacheEntries = 256;
+
+struct MeshBindSchemaCacheEntry {
+	string key;
+	vector<LogicalType> return_types;
+	vector<string> names;
+};
 
 struct MeshTraceRecord {
 	int64_t rowid = 0;
@@ -236,6 +245,15 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::mutex trace_mu;
 	std::deque<MeshTraceRecord> trace_ring;
 	int64_t next_trace_rowid = 1;
+
+	// Bounded LRU cache for MeshExecBind QUERY schema resolution & verified schema hashes (W3)
+	std::mutex bind_schema_mu;
+	string bind_schema_catalog_key;
+	std::list<MeshBindSchemaCacheEntry> bind_schema_lru;
+	std::unordered_map<string, std::list<MeshBindSchemaCacheEntry>::iterator> bind_schema_cache;
+	std::unordered_set<string> verified_schema_hashes;
+	std::atomic<uint64_t> bind_schema_cache_hits{0};
+	std::atomic<uint64_t> bind_schema_cache_misses{0};
 
 	// Active deadline watchdog (OPT-2)
 	std::mutex watchdog_mu;

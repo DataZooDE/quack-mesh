@@ -1,0 +1,543 @@
+# name: test/sql/w2_exec_transport.test
+# description: Wave 2 Red/Green TDD tests for W1 (MeshParallelUnionScan), W3 (Bind Schema LRU Cache), W4 (VARCHAR StringStats Zone-Map Pruning), and W5 (Opt-In mesh_partial_results)
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ===========================================================================
+# W1 / W5: Extension Settings Defaults
+# ===========================================================================
+query TT
+SELECT current_setting('mesh_parallel_union')::BOOLEAN, current_setting('mesh_partial_results')::BOOLEAN;
+----
+true	false
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+statement ok
+CREATE TABLE main.orders_apac (id INTEGER, region VARCHAR, amount DOUBLE);
+
+statement ok
+CREATE TABLE main.orders_emea (id INTEGER, region VARCHAR, amount DOUBLE);
+
+statement ok
+CREATE TABLE main.orders_us (id INTEGER, region VARCHAR, amount DOUBLE);
+
+statement ok
+INSERT INTO main.orders_apac VALUES
+    (1, 'APAC', 10.0),
+    (2, 'APAC', 20.0),
+    (3, 'APAC', 30.0);
+
+statement ok
+INSERT INTO main.orders_emea VALUES
+    (4, 'EMEA', 40.0),
+    (5, 'EMEA', 50.0),
+    (6, 'EMEA', 60.0);
+
+statement ok
+INSERT INTO main.orders_us VALUES
+    (7, 'US', 70.0),
+    (8, 'US', 80.0),
+    (9, 'US', 90.0);
+
+statement ok
+CREATE TABLE main.str_edge (
+    id INTEGER,
+    long_key VARCHAR,
+    uni_key VARCHAR,
+    empty_key VARCHAR,
+    null_only VARCHAR
+);
+
+statement ok
+INSERT INTO main.str_edge VALUES
+    (1, 'tenant_enterprise_0001', 'München', '', NULL),
+    (2, 'tenant_enterprise_0002', 'Zürich', 'abc', NULL);
+
+statement ok
+CREATE TABLE main.empty_str_tbl (id INTEGER, region VARCHAR);
+
+# Refresh self LSA digests
+statement ok
+CALL mesh_up();
+
+statement ok
+ATTACH 'mesh:hub' AS s_apac (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s_emea (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s_us (TYPE mesh);
+
+# ===========================================================================
+# W4: VARCHAR / StringStats Zone-Map Pruning
+# ===========================================================================
+# Prime stats caches
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.orders_apac;
+----
+3
+
+query I
+SELECT count(*)::BIGINT FROM s_emea.main.orders_emea;
+----
+3
+
+query I
+SELECT count(*)::BIGINT FROM s_us.main.orders_us;
+----
+3
+
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.str_edge;
+----
+2
+
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.empty_str_tbl;
+----
+0
+
+# Disjoint equality on VARCHAR prunes individual shards to Empty Result
+query TT
+EXPLAIN SELECT id FROM s_apac.main.orders_apac WHERE region = 'EMEA';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+query TT
+EXPLAIN SELECT id FROM s_us.main.orders_us WHERE region = 'EMEA';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+# Multi-shard UNION ALL with WHERE region = 'EMEA' prunes APAC & US to 0 RPCs
+query TT
+EXPLAIN
+SELECT id, region
+FROM (
+    SELECT id, region FROM s_apac.main.orders_apac
+    UNION ALL
+    SELECT id, region FROM s_emea.main.orders_emea
+    UNION ALL
+    SELECT id, region FROM s_us.main.orders_us
+) u
+WHERE region = 'EMEA';
+----
+physical_plan	<REGEX>:(?s).*orders_emea.*
+
+query TT
+EXPLAIN
+SELECT id, region
+FROM (
+    SELECT id, region FROM s_apac.main.orders_apac
+    UNION ALL
+    SELECT id, region FROM s_emea.main.orders_emea
+    UNION ALL
+    SELECT id, region FROM s_us.main.orders_us
+) u
+WHERE region = 'EMEA';
+----
+physical_plan	<!REGEX>:(?s).*(orders_apac|orders_us|Union).*
+
+statement ok
+CREATE OR REPLACE TEMP TABLE trace_mark AS
+SELECT COALESCE(MAX(rowid), 0)::BIGINT AS r FROM mesh_trace_local();
+
+query IT
+SELECT id, region
+FROM (
+    SELECT id, region FROM s_apac.main.orders_apac
+    UNION ALL
+    SELECT id, region FROM s_emea.main.orders_emea
+    UNION ALL
+    SELECT id, region FROM s_us.main.orders_us
+) u
+WHERE region = 'EMEA'
+ORDER BY id;
+----
+4	EMEA
+5	EMEA
+6	EMEA
+
+# Exactly 1 coordinator RPC (EMEA only; 0 RPCs to APAC and US)
+query I
+SELECT count(*)::BIGINT
+FROM mesh_trace_local()
+WHERE rowid > (SELECT r FROM trace_mark) AND role = 'coordinator';
+----
+1
+
+# Range filter pruning on VARCHAR
+query TT
+EXPLAIN SELECT id FROM s_apac.main.orders_apac WHERE region > 'M';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+query I
+SELECT count(*)::BIGINT FROM s_us.main.orders_us WHERE region > 'M';
+----
+3
+
+# Long >12-byte strings with shared prefix: exact match NOT falsely pruned, disjoint prefix IS pruned
+query I
+SELECT id FROM s_apac.main.str_edge WHERE long_key = 'tenant_enterprise_0002';
+----
+2
+
+query TT
+EXPLAIN SELECT id FROM s_apac.main.str_edge WHERE long_key = 'other_tenant_0001';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+# Unicode strings: matching values NOT falsely pruned, disjoint value IS pruned
+query I
+SELECT id FROM s_apac.main.str_edge WHERE uni_key = 'München';
+----
+1
+
+query I
+SELECT id FROM s_apac.main.str_edge WHERE uni_key = 'Zürich';
+----
+2
+
+query TT
+EXPLAIN SELECT id FROM s_apac.main.str_edge WHERE uni_key = 'Aachen';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+# Empty string '' min edge case
+query I
+SELECT id FROM s_apac.main.str_edge WHERE empty_key = '';
+----
+1
+
+query TT
+EXPLAIN SELECT id FROM s_apac.main.str_edge WHERE empty_key = 'zzz';
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+# All-NULL VARCHAR column prunes IS NOT NULL to Empty Result, returns 0 for equality, preserves IS NULL
+query TT
+EXPLAIN SELECT id FROM s_apac.main.str_edge WHERE null_only IS NOT NULL;
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.str_edge WHERE null_only = 'EMEA';
+----
+0
+
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.str_edge WHERE null_only IS NULL;
+----
+2
+
+# Empty table VARCHAR column prunes IS NULL to Empty Result and returns 0 rows on equality
+query TT
+EXPLAIN SELECT id FROM s_apac.main.empty_str_tbl WHERE region IS NULL;
+----
+physical_plan	<REGEX>:(?s).*(Empty Result|EMPTY_RESULT).*
+
+query I
+SELECT count(*)::BIGINT FROM s_apac.main.empty_str_tbl WHERE region = 'EMEA';
+----
+0
+
+# Remote INSERT invalidates cached string stats so newly out-of-range value is immediately visible
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
+INSERT INTO s_apac.main.orders_apac VALUES (100, 'EMEA', 999.0);
+
+query IT
+SELECT id, region FROM s_apac.main.orders_apac WHERE region = 'EMEA';
+----
+100	EMEA
+
+# Clean up inserted row back to pure APAC
+statement ok
+DELETE FROM s_apac.main.orders_apac WHERE id = 100;
+
+# ===========================================================================
+# W3: Shard Bind Schema LRU Cache (Hit, DDL Invalidation, WRITE Invalidation)
+# ===========================================================================
+query I
+SELECT capacity::BIGINT FROM mesh_exec_cache_stats();
+----
+256
+
+# Run identical query twice against s_emea; second run must hit cache without incrementing misses
+query I
+SELECT count(*)::BIGINT FROM s_emea.main.orders_emea WHERE amount > 45.0;
+----
+2
+
+statement ok
+CREATE OR REPLACE TEMP TABLE cache_mark AS
+SELECT hits, misses, size FROM mesh_exec_cache_stats();
+
+query I
+SELECT count(*)::BIGINT FROM s_emea.main.orders_emea WHERE amount > 45.0;
+----
+2
+
+query TT
+SELECT (c.hits > m.hits), (c.misses = m.misses)
+FROM mesh_exec_cache_stats() c, cache_mark m;
+----
+true	true
+
+# Local DDL (ALTER TABLE) invalidates verified schema hash + bind schema cache immediately!
+statement ok
+ALTER TABLE main.orders_emea ADD COLUMN extra VARCHAR DEFAULT 'v1';
+
+statement error
+SELECT count(*)::BIGINT FROM s_emea.main.orders_emea WHERE amount > 45.0;
+----
+MESH_SCHEMA_CHANGED
+
+# After cache invalidation, next query refreshes catalog and sees new column
+query IT
+SELECT id, extra FROM s_emea.main.orders_emea WHERE id = 4;
+----
+4	v1
+
+# Remote WRITE clears bind schema cache cleanly
+statement ok
+INSERT INTO s_us.main.orders_us VALUES (10, 'US', 100.0);
+
+query I
+SELECT size::BIGINT FROM mesh_exec_cache_stats();
+----
+0
+
+# ===========================================================================
+# W1: MeshParallelUnionScan (Parallel Multi-Branch, EXPLAIN, LIMIT Short-Circuit)
+# ===========================================================================
+query TT
+EXPLAIN
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ]
+);
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*3 branches.*orders_apac.*orders_emea.*orders_us.*
+
+query IT
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ]
+)
+ORDER BY id;
+----
+1	APAC
+2	APAC
+3	APAC
+4	EMEA
+5	EMEA
+6	EMEA
+7	US
+8	US
+9	US
+10	US
+
+# Tight mesh_max_inflight = 1 does not deadlock MeshParallelUnionScan
+statement ok
+SET mesh_max_inflight = 1;
+
+query I
+SELECT count(*)::BIGINT
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ]
+);
+----
+10
+
+statement ok
+SET mesh_max_inflight = 256;
+
+# Unordered LIMIT short-circuit
+query TT
+EXPLAIN
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ],
+    row_limit := 3
+);
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*limit.*3.*
+
+query I
+SELECT count(*)::BIGINT
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ],
+    row_limit := 3
+);
+----
+3
+
+# LIMIT 0 performs 0 RPCs
+statement ok
+CREATE OR REPLACE TEMP TABLE trace_mark_lim0 AS
+SELECT COALESCE(MAX(rowid), 0)::BIGINT AS r FROM mesh_trace_local();
+
+query I
+SELECT count(*)::BIGINT
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea'
+    ],
+    row_limit := 0
+);
+----
+0
+
+query I
+SELECT count(*)::BIGINT
+FROM mesh_trace_local()
+WHERE rowid > (SELECT r FROM trace_mark_lim0);
+----
+0
+
+# ===========================================================================
+# W5: Opt-In mesh_partial_results
+# ===========================================================================
+# Default mesh_partial_results = false: unreachable branch aborts the union
+statement error
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'offline_shard_ghost', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ]
+);
+----
+MESH_OWNER_UNREACHABLE
+
+# Opt-in mesh_partial_results = true: skips unreachable branch, returns healthy branches, logs error in trace_local
+statement ok
+SET mesh_partial_results = true;
+
+statement ok
+CREATE OR REPLACE TEMP TABLE trace_mark_pr AS
+SELECT COALESCE(MAX(rowid), 0)::BIGINT AS r FROM mesh_trace_local();
+
+query IT
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'offline_shard_ghost', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea',
+        'SELECT id, region FROM main.orders_us'
+    ]
+)
+ORDER BY id;
+----
+1	APAC
+2	APAC
+3	APAC
+7	US
+8	US
+9	US
+10	US
+
+query T
+SELECT count(*) >= 1
+FROM mesh_trace_local()
+WHERE rowid > (SELECT r FROM trace_mark_pr)
+  AND error LIKE '%offline_shard_ghost%';
+----
+true
+
+# W5 invariant: MESH_AUTHZ_DENIED must NEVER be skipped even when mesh_partial_results = true
+statement error
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT 1 AS id, node_id AS region FROM _quack_mesh.config'
+    ]
+);
+----
+MESH_AUTHZ_DENIED
+
+# W5 invariant: MESH_REVOKED must NEVER be skipped even when mesh_partial_results = true
+statement ok
+CALL mesh_link_add('revoked_peer', 'quack:127.0.0.1:19999', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
+
+statement ok
+CALL mesh_revoke('revoked_peer', reason := 'test_revocation');
+
+statement error
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'revoked_peer'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT id, region FROM main.orders_emea'
+    ]
+);
+----
+MESH_REVOKED
+
+# W5 invariant: MESH_DEADLINE must NEVER be skipped even when mesh_partial_results = true
+statement ok
+CREATE TABLE main.big_cross_w2 AS SELECT i::BIGINT AS k, 1::INTEGER AS grp FROM range(30000) t(i);
+
+statement ok
+SET mesh_query_timeout = 1000;
+
+statement error
+SELECT id, region
+FROM mesh_parallel_union_scan(
+    ['hub', 'hub'],
+    [
+        'SELECT id, region FROM main.orders_apac',
+        'SELECT count(*)::INTEGER AS id, ''X''::VARCHAR AS region FROM main.big_cross_w2 a JOIN main.big_cross_w2 b ON a.grp = b.grp WHERE a.k + b.k > 0'
+    ]
+);
+----
+MESH_DEADLINE
+
+statement ok
+SET mesh_query_timeout = 60000;
+
+statement ok
+SET mesh_partial_results = false;
+
+statement ok
+CALL mesh_down();

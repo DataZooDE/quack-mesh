@@ -14,6 +14,7 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
+#include "duckdb/storage/statistics/string_stats.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -33,6 +34,17 @@ string HexEncodeSha256(const std::array<uint8_t, quack_mesh::kSha256DigestBytes>
 	string out;
 	out.reserve(digest.size() * 2);
 	for (uint8_t b : digest) {
+		out.push_back(kHex[(b >> 4) & 0x0F]);
+		out.push_back(kHex[b & 0x0F]);
+	}
+	return out;
+}
+
+string HexEncodeBytes(const string &raw) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	string out;
+	out.reserve(raw.size() * 2);
+	for (unsigned char b : raw) {
 		out.push_back(kHex[(b >> 4) & 0x0F]);
 		out.push_back(kHex[b & 0x0F]);
 	}
@@ -281,6 +293,15 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 		string max_str;
 		bool has_null = true;
 		bool has_no_null = true;
+		bool has_string_stats = false;
+		bool has_str_min_max = false;
+		string str_min_hex;
+		string str_max_hex;
+		bool str_min_exact = false;
+		bool str_max_exact = false;
+		bool str_has_unicode = true;
+		bool str_has_max_length = false;
+		uint32_t str_max_length = 0;
 	};
 	struct TableStatsMeta {
 		uint64_t row_count = 0;
@@ -387,6 +408,34 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 									cmeta.max_str = max_v.ToString();
 								}
 							}
+						} else if (col.Type().id() == LogicalTypeId::VARCHAR &&
+						           st->GetStatsType() == StatisticsType::STRING_STATS) {
+							cmeta.has_string_stats = true;
+							cmeta.str_has_unicode = StringStats::CanContainUnicode(*st);
+							cmeta.str_has_max_length = StringStats::HasMaxStringLength(*st);
+							if (cmeta.str_has_max_length) {
+								cmeta.str_max_length = StringStats::MaxStringLength(*st);
+							}
+							if (StringStats::HasMinMax(*st)) {
+								string min_raw = StringStats::Min(*st);
+								string max_raw = StringStats::Max(*st);
+								StringStatsType min_type = StringStats::GetMinType(*st);
+								StringStatsType max_type = StringStats::GetMaxType(*st);
+								constexpr size_t kMaxPrefixBytes = StringStatsData::CURRENT_MAX_STRING_MINMAX_SIZE;
+								if (min_raw.size() > kMaxPrefixBytes) {
+									min_raw.resize(kMaxPrefixBytes);
+									min_type = StringStatsType::TRUNCATED_STATS;
+								}
+								if (max_raw.size() > kMaxPrefixBytes) {
+									max_raw.resize(kMaxPrefixBytes);
+									max_type = StringStatsType::TRUNCATED_STATS;
+								}
+								cmeta.has_str_min_max = true;
+								cmeta.str_min_hex = HexEncodeBytes(min_raw);
+								cmeta.str_max_hex = HexEncodeBytes(max_raw);
+								cmeta.str_min_exact = (min_type == StringStatsType::EXACT_STATS);
+								cmeta.str_max_exact = (max_type == StringStatsType::EXACT_STATS);
+							}
 						}
 					} else {
 						cmeta.ndv = meta.row_count;
@@ -416,6 +465,14 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 				if (c.has_min_max) {
 					digest_input += "[" + c.min_str + "," + c.max_str + "]";
 				}
+				if (c.has_string_stats) {
+					digest_input += ":s" + string(c.str_has_unicode ? "1" : "0") +
+					                (c.str_has_max_length ? ("L" + std::to_string(c.str_max_length)) : "L?");
+					if (c.has_str_min_max) {
+						digest_input += "[" + c.str_min_hex + (c.str_min_exact ? "E" : "T") + "," + c.str_max_hex +
+						                (c.str_max_exact ? "E" : "T") + "]";
+					}
+				}
 				if (build_json) {
 					Json cj = Json::object();
 					cj["ndv"] = c.ndv;
@@ -424,6 +481,19 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 					if (c.has_min_max) {
 						cj["min"] = c.min_str;
 						cj["max"] = c.max_str;
+					}
+					if (c.has_string_stats) {
+						cj["has_unicode"] = c.str_has_unicode;
+						cj["has_max_string_length"] = c.str_has_max_length;
+						if (c.str_has_max_length) {
+							cj["max_string_length"] = c.str_max_length;
+						}
+						if (c.has_str_min_max) {
+							cj["str_min_hex"] = c.str_min_hex;
+							cj["str_max_hex"] = c.str_max_hex;
+							cj["str_min_exact"] = c.str_min_exact;
+							cj["str_max_exact"] = c.str_max_exact;
+						}
 					}
 					cols[c.name] = std::move(cj);
 				}

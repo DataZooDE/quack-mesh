@@ -325,3 +325,22 @@ TEST_CASE("LSDB propagates updated catalog_digest and stats_digest across sequen
 	REQUIRE_FALSE(VerifyLsaFields("shard_01", 1, 2, "[]", lsa2.catalog_digest, lsa1.stats_digest, shard_pk, "", sig,
 	                              shard_pk));
 }
+
+TEST_CASE("LSDB delta propagates string zone-map stats_digest invalidation across peers", "[lsdb][w4]") {
+	Lsdb lsdb;
+	Lsa shard_emea = MakeSampleLsa("shard_emea", 1, 1, "pk_emea");
+	shard_emea.stats_digest = "str_stats_emea_v1";
+	REQUIRE(lsdb.MergeLsa(shard_emea, 1000) == LsaMergeStatus::ACCEPTED);
+	const uint64_t rx1 = lsdb.HeadRxSeq();
+
+	// Inserting a new string region value bumps stats_digest + seq; delta since rx1 carries only the update.
+	Lsa shard_emea_v2 = shard_emea;
+	shard_emea_v2.seq = 2;
+	shard_emea_v2.stats_digest = "str_stats_emea_v2_with_apac";
+	REQUIRE(lsdb.MergeLsa(shard_emea_v2, 2000) == LsaMergeStatus::ACCEPTED);
+
+	auto deltas = lsdb.GetDeltasSince(rx1);
+	REQUIRE(deltas.size() == 1);
+	REQUIRE(deltas[0].node_id == "shard_emea");
+	REQUIRE(deltas[0].stats_digest == "str_stats_emea_v2_with_apac");
+}

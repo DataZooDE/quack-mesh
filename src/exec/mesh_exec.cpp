@@ -18,6 +18,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
+#include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
@@ -860,10 +861,88 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 			bind_data->has_auth_result = true;
 			maybe_pin_after_oauth();
 		}
-		if (!env.schema_hash.empty()) {
-			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
+
+		// W3: Resolve current local catalog version + digest in O(1) without spawning a Connection.
+		string catalog_key;
+		bool cacheable_catalog = false;
+		bool has_host_binder = false;
+		{
+			string state_catalog;
+			string self_cat_digest;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state_catalog = state.state_catalog;
+				has_host_binder = static_cast<bool>(state.host_execution_binder);
+				auto lsit = state.lsdb.find(state.node_id);
+				if (lsit != state.lsdb.end()) {
+					self_cat_digest = lsit->second.catalog_digest;
+				}
+			}
+			if (!state_catalog.empty()) {
+				auto local_cat = Catalog::GetCatalogEntry(context, Identifier(state_catalog));
+				if (local_cat) {
+					auto cat_ver = local_cat->GetCatalogVersion(context);
+					if (cat_ver.IsValid() && cat_ver.GetIndex() < TRANSACTION_ID_START) {
+						catalog_key = self_cat_digest + "@v" + std::to_string(cat_ver.GetIndex());
+						cacheable_catalog = true;
+					}
+				}
+			}
 		}
+
+		if (!env.schema_hash.empty()) {
+			bool schema_already_verified = false;
+			if (cacheable_catalog) {
+				std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+				if (state.bind_schema_catalog_key != catalog_key) {
+					state.bind_schema_catalog_key = catalog_key;
+					state.bind_schema_cache.clear();
+					state.bind_schema_lru.clear();
+					state.verified_schema_hashes.clear();
+				}
+				schema_already_verified = state.verified_schema_hashes.count(env.schema_hash) > 0;
+			}
+			if (!schema_already_verified) {
+				VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
+				if (cacheable_catalog) {
+					std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+					if (state.bind_schema_catalog_key == catalog_key) {
+						if (state.verified_schema_hashes.size() >= kMaxBindSchemaCacheEntries) {
+							state.verified_schema_hashes.clear();
+						}
+						state.verified_schema_hashes.insert(env.schema_hash);
+					}
+				}
+			}
+		}
+
 		bind_data->downstream_sql = env.sql;
+		const bool use_bind_cache = cacheable_catalog && !has_host_binder;
+		string cache_key;
+		if (use_bind_cache) {
+			cache_key = catalog_key + "\x1f" + env.schema_hash + "\x1f" + env.sql;
+			std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+			if (state.bind_schema_catalog_key != catalog_key) {
+				state.bind_schema_catalog_key = catalog_key;
+				state.bind_schema_cache.clear();
+				state.bind_schema_lru.clear();
+				state.verified_schema_hashes.clear();
+			} else {
+				auto it = state.bind_schema_cache.find(cache_key);
+				if (it != state.bind_schema_cache.end()) {
+					state.bind_schema_lru.splice(state.bind_schema_lru.begin(), state.bind_schema_lru, it->second);
+					return_types = it->second->return_types;
+					names.clear();
+					names.reserve(it->second->names.size());
+					for (const auto &col_name : it->second->names) {
+						names.emplace_back(col_name);
+					}
+					state.bind_schema_cache_hits.fetch_add(1, std::memory_order_relaxed);
+					return std::move(bind_data);
+				}
+			}
+		}
+
 		Connection prep_conn(*context.db);
 		InvokeMeshExecutionBinder(state, prep_conn, env, bind_data->auth_result);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
@@ -871,9 +950,42 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 			throw InvalidInputException("MESH_QUERY_ERROR: %s", prep->GetError());
 		}
 		return_types = prep->GetTypes();
+		const auto &prep_names = prep->GetNames();
 		names.clear();
-		for (const auto &col_name : prep->GetNames()) {
+		names.reserve(prep_names.size());
+		vector<string> cached_names;
+		cached_names.reserve(prep_names.size());
+		for (const auto &col_name : prep_names) {
 			names.emplace_back(col_name);
+			cached_names.push_back(col_name.GetIdentifierName());
+		}
+		if (use_bind_cache) {
+			state.bind_schema_cache_misses.fetch_add(1, std::memory_order_relaxed);
+			std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+			if (state.bind_schema_catalog_key != catalog_key) {
+				state.bind_schema_catalog_key = catalog_key;
+				state.bind_schema_cache.clear();
+				state.bind_schema_lru.clear();
+				state.verified_schema_hashes.clear();
+			}
+			auto existing = state.bind_schema_cache.find(cache_key);
+			if (existing != state.bind_schema_cache.end()) {
+				existing->second->return_types = return_types;
+				existing->second->names = std::move(cached_names);
+				state.bind_schema_lru.splice(state.bind_schema_lru.begin(), state.bind_schema_lru, existing->second);
+			} else {
+				MeshBindSchemaCacheEntry entry;
+				entry.key = cache_key;
+				entry.return_types = return_types;
+				entry.names = std::move(cached_names);
+				state.bind_schema_lru.push_front(std::move(entry));
+				state.bind_schema_cache[cache_key] = state.bind_schema_lru.begin();
+				while (state.bind_schema_lru.size() > kMaxBindSchemaCacheEntries) {
+					const string &evict_key = state.bind_schema_lru.back().key;
+					state.bind_schema_cache.erase(evict_key);
+					state.bind_schema_lru.pop_back();
+				}
+			}
 		}
 		return std::move(bind_data);
 	}
@@ -1224,6 +1336,8 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			}
 			if (!was_replay && (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 			                    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT)) {
+				// W3: Invalidate owner bind schema LRU cache on remote write commit.
+				InvalidateBindSchemaCache(state);
 				// OPT-7: Bump self LSA stats_digest/catalog_digest so peers detect write changes automatically.
 				try {
 					PublishSelfLsa(*context.db, state);
@@ -1801,6 +1915,14 @@ vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest
 	return {};
 }
 
+void InvalidateBindSchemaCache(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+	state.bind_schema_catalog_key.clear();
+	state.bind_schema_cache.clear();
+	state.bind_schema_lru.clear();
+	state.verified_schema_hashes.clear();
+}
+
 void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms) {
 	if (!conn.context) {
 		return;
@@ -1808,23 +1930,24 @@ void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms) {
 	auto &db_config = DBConfig::GetConfig(*conn.context);
 	const uint64_t http_timeout_s =
 	    std::max<uint64_t>(2, static_cast<uint64_t>((std::max<int64_t>(1000, timeout_ms) + 999) / 1000) + 1);
-	auto set_local = [&](const char *opt_name, uint64_t val) {
+	auto set_local = [&](const char *opt_name, const Value &raw_val) {
 		Identifier id(opt_name);
 		ExtensionOption ext_opt;
 		if (db_config.TryGetExtensionOption(id, ext_opt) && ext_opt.setting_index.IsValid()) {
-			Value v = Value::UBIGINT(val).DefaultCastAs(ext_opt.type);
+			Value v = raw_val.DefaultCastAs(ext_opt.type);
 			conn.context->config.user_settings.SetUserSetting(ext_opt.setting_index.GetIndex(), std::move(v));
 			return;
 		}
 		optional_ptr<const ConfigurationOption> cfg_opt;
 		auto idx = db_config.TryGetSettingIndex(id, cfg_opt);
 		if (idx.IsValid() && cfg_opt) {
-			Value v = Value::UBIGINT(val).DefaultCastAs(DBConfig::ParseLogicalType(cfg_opt->parameter_type));
+			Value v = raw_val.DefaultCastAs(DBConfig::ParseLogicalType(cfg_opt->parameter_type));
 			conn.context->config.user_settings.SetUserSetting(idx.GetIndex(), std::move(v));
 		}
 	};
-	set_local("http_retries", 0);
-	set_local("http_timeout", http_timeout_s);
+	set_local("http_retries", Value::UBIGINT(0));
+	set_local("http_timeout", Value::UBIGINT(http_timeout_s));
+	set_local("http_keep_alive", Value::BOOLEAN(true));
 }
 
 std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
@@ -2111,6 +2234,12 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	               LogicalType::UBIGINT, Value::UBIGINT(60000));
 	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default false)",
 	               LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	add_global_opt("mesh_parallel_union",
+	               "Execute multi-shard UNION ALL scans in parallel via MeshParallelUnionScan (default true)",
+	               LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	add_global_opt("mesh_partial_results",
+	               "Opt-in degraded mode: skip unreachable shards in MeshParallelUnionScan instead of aborting (default false)",
+	               LogicalType::BOOLEAN, Value::BOOLEAN(false));
 
 	{
 		ScalarFunctionSet bloom_set("mesh_bloom_contains");
@@ -2142,6 +2271,43 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 		sig.AddParameter(LogicalType::VARCHAR);
 		sig.AddKeywordOnly(Identifier("count"), LogicalType::INTEGER, Value::INTEGER(1));
 		TableFunction fn("mesh_ping", std::move(sig), MeshPingScan, MeshPingBind, MeshPingInitGlobal);
+		loader.RegisterFunction(fn);
+	}
+	{
+		struct CacheStatsState : public GlobalTableFunctionState {
+			bool done = false;
+		};
+		auto bind_fn = [](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+		                  vector<Identifier> &names) -> unique_ptr<FunctionData> {
+			types = {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT};
+			names = {"hits", "misses", "size", "capacity"};
+			return nullptr;
+		};
+		auto init_fn = [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+			return make_uniq<CacheStatsState>();
+		};
+		auto scan_fn = [](ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+			auto &gs = data.global_state->Cast<CacheStatsState>();
+			if (gs.done) {
+				output.SetCardinalityUnsafe(0);
+				return;
+			}
+			gs.done = true;
+			auto &state = GetMeshState(context);
+			const int64_t hits = static_cast<int64_t>(state.bind_schema_cache_hits.load(std::memory_order_relaxed));
+			const int64_t misses = static_cast<int64_t>(state.bind_schema_cache_misses.load(std::memory_order_relaxed));
+			int64_t sz = 0;
+			{
+				std::lock_guard<std::mutex> guard(state.bind_schema_mu);
+				sz = static_cast<int64_t>(state.bind_schema_cache.size());
+			}
+			output.data[0].SetValue(0, Value::BIGINT(hits));
+			output.data[1].SetValue(0, Value::BIGINT(misses));
+			output.data[2].SetValue(0, Value::BIGINT(sz));
+			output.data[3].SetValue(0, Value::BIGINT(static_cast<int64_t>(kMaxBindSchemaCacheEntries)));
+			output.SetCardinalityUnsafe(1);
+		};
+		TableFunction fn("mesh_exec_cache_stats", {}, scan_fn, bind_fn, init_fn);
 		loader.RegisterFunction(fn);
 	}
 }

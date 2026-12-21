@@ -31,6 +31,16 @@ struct MeshColumnStats {
 	string max_str;
 	bool has_null = true;
 	bool has_no_null = true;
+	// W4: VARCHAR / StringStats zone-map fields
+	bool has_string_stats = false;
+	bool has_str_min_max = false;
+	string str_min_bytes;
+	string str_max_bytes;
+	bool str_min_exact = false;
+	bool str_max_exact = false;
+	bool str_has_unicode = true;
+	bool str_has_max_length = false;
+	uint32_t str_max_length = 0;
 };
 
 class MeshCatalog;
@@ -262,6 +272,15 @@ struct MeshFragmentScanBindData : public TableFunctionData {
 };
 
 TableFunction MakeMeshFragmentScanFunction();
+
+struct MeshParallelUnionScanBindData : public TableFunctionData {
+	vector<MeshFragmentScanBindData> branches;
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+	optional_idx limit;
+};
+
+TableFunction MakeMeshParallelUnionScanFunction();
 
 /// Registers the `"mesh"` StorageExtension and multi-node write OptimizerExtension.
 void RegisterMeshStorage(ExtensionLoader &loader);
