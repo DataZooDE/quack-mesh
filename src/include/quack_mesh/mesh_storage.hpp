@@ -12,8 +12,10 @@
 #include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
+#include <condition_variable>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -21,6 +23,15 @@
 #include <vector>
 
 namespace duckdb {
+
+struct MeshColumnStats {
+	uint64_t ndv = 0;
+	bool has_min_max = false;
+	string min_str;
+	string max_str;
+	bool has_null = true;
+	bool has_no_null = true;
+};
 
 class MeshCatalog;
 class MeshSchemaEntry;
@@ -156,29 +167,41 @@ public:
 	void EnsureCatalogLoaded(ClientContext &context, const string &requested_schema = "",
 	                         const string &requested_table = "");
 	void InvalidateCache();
+	void InvalidateStatsCache();
 
 	/// Fetches & caches remote table statistics (row_count, bytes, ndv) via EnvelopeKind::STATS.
 	bool GetTableStats(ClientContext &context, const string &schema, const string &table, quack_mesh::TableStats &out,
 	                   const string &column_name = "");
 
+	/// Fetches & caches per-column min/max/nullability statistics for zone-map pruning (OPT-7).
+	bool GetColumnStats(ClientContext &context, const string &schema, const string &table, const string &column_name,
+	                    uint64_t &row_count_out, MeshColumnStats &out);
+
 	/// Returns already-cached remote tables as a JSON array of `{schema, table, columns}` without any network RPC.
 	string GetCachedTablesJson();
 
 private:
-	void RefreshCatalogLocked(ClientContext &context);
-	void RefreshStatsLocked(ClientContext &context);
+	void EnsureStatsLoaded(ClientContext &context);
 
 	std::mutex cache_mu;
+	std::condition_variable cache_cv;
 	bool has_catalog = false;
-	bool is_refreshing = false;
-	std::thread::id refreshing_thread;
+	bool catalog_refresh_in_flight = false;
+	std::thread::id catalog_refresh_thread;
+	uint64_t catalog_generation = 0;
+	string last_catalog_error;
 	string cached_catalog_digest;
+	string last_seen_lsdb_catalog_digest;
 	case_insensitive_map_t<unique_ptr<MeshSchemaEntry>> schemas;
 
 	bool has_stats = false;
+	bool stats_refresh_in_flight = false;
+	std::thread::id stats_refresh_thread;
+	uint64_t stats_generation = 0;
 	string cached_stats_digest;
+	string last_seen_lsdb_stats_digest;
 	std::unordered_map<string, quack_mesh::TableStats> table_stats;
-	std::unordered_map<string, std::unordered_map<string, uint64_t>> col_ndv;
+	std::unordered_map<string, std::unordered_map<string, MeshColumnStats>> col_stats;
 };
 
 struct MeshSemiJoinState {
@@ -191,6 +214,27 @@ struct MeshSemiJoinState {
 	std::unordered_set<int64_t> int_keys;
 	bool is_integral = false;
 	bool finalized = false;
+	std::optional<string> cached_predicate;
+	string cached_probe_col_sql;
+
+	bool IsEmptyLocked() const {
+		return is_integral ? int_keys.empty() : str_keys.empty();
+	}
+
+	static bool IsSignedInt64Compatible(const LogicalType &type) {
+		switch (type.id()) {
+		case LogicalTypeId::TINYINT:
+		case LogicalTypeId::SMALLINT:
+		case LogicalTypeId::INTEGER:
+		case LogicalTypeId::BIGINT:
+		case LogicalTypeId::UTINYINT:
+		case LogicalTypeId::USMALLINT:
+		case LogicalTypeId::UINTEGER:
+			return true;
+		default:
+			return false;
+		}
+	}
 };
 
 struct MeshScanBindData : public TableFunctionData {
@@ -227,5 +271,8 @@ void SyncAttachedPeerCatalogs(DatabaseInstance &db, MeshInstanceState &state);
 
 /// Invalidates cached MeshCatalog state for `remote_node_id` across all attached databases.
 void InvalidatePeerCatalogCache(DatabaseInstance &db, const string &remote_node_id);
+
+/// Invalidates cached MeshCatalog statistics for `remote_node_id` across all attached databases.
+void InvalidatePeerStatsCache(DatabaseInstance &db, const string &remote_node_id);
 
 } // namespace duckdb

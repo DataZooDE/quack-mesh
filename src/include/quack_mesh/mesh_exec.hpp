@@ -23,8 +23,15 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 /// Builds canonical CATALOG JSON payload (`catalog_digest`, `schemas -> tables -> {schema_hash, table_type, columns}`).
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv}}`).
+/// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv, min, max, has_null, has_no_null}}`).
 string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Lightweight digest-only helpers for PublishSelfLsa (never trigger remote catalog binds).
+string ComputeLocalCatalogDigest(DatabaseInstance &db, MeshInstanceState &state);
+string ComputeLocalStatsDigest(DatabaseInstance &db, MeshInstanceState &state);
+
+/// Sets per-connection `http_retries = 0` and `http_timeout` without mutating global DBConfig.
+void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms);
 
 /// Reads a uint64_t / string / bool extension setting (with fallback default).
 uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_t default_val);
@@ -46,7 +53,8 @@ private:
 /// RAII concurrency guard bounded by `mesh_max_inflight`.
 class MeshInflightGuard {
 public:
-	MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight);
+	MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight, ClientContext *context = nullptr,
+	                  int64_t deadline_ms = 0);
 	~MeshInflightGuard();
 	MeshInflightGuard(const MeshInflightGuard &) = delete;
 	MeshInflightGuard &operator=(const MeshInflightGuard &) = delete;
@@ -57,12 +65,6 @@ private:
 
 /// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
-
-/// Computes local catalog JSON + `catalog_digest` for `EnvelopeKind::CATALOG`.
-string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
-
-/// Computes local table/column statistics JSON + `stats_digest` for `EnvelopeKind::STATS`.
-string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);

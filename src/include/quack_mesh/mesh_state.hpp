@@ -15,6 +15,8 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +25,34 @@
 #include <vector>
 
 namespace duckdb {
+
+class Connection;
+
+inline constexpr size_t kMaxTraceRingEntries = 4096;
+
+struct MeshTraceRecord {
+	int64_t rowid = 0;
+	string qid;
+	int32_t attempt = 1;
+	int32_t hop = 0;
+	string node_id;
+	string role;
+	string peer_in;
+	string peer_out;
+	int64_t t0 = 0;
+	int64_t t_first = 0;
+	int64_t t_end = 0;
+	int64_t rows = 0;
+	int64_t bytes = 0;
+	string error;
+};
+
+struct MeshWatchdogEntry {
+	uint64_t id = 0;
+	Connection *conn = nullptr;
+	int64_t deadline_ms = 0;
+	std::shared_ptr<std::atomic<bool>> triggered;
+};
 
 struct MeshPeerLink {
 	string peer_id;
@@ -190,6 +220,20 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::condition_variable inflight_cv;
 	uint64_t inflight_count = 0;
 
+	// Bounded O(1) in-memory trace ring buffer (OPT-3)
+	std::mutex trace_mu;
+	std::deque<MeshTraceRecord> trace_ring;
+	int64_t next_trace_rowid = 1;
+
+	// Active deadline watchdog (OPT-2)
+	std::mutex watchdog_mu;
+	std::condition_variable watchdog_cv;
+	std::thread watchdog_thread;
+	bool watchdog_started = false;
+	bool watchdog_stop = false;
+	uint64_t next_watchdog_id = 1;
+	std::unordered_map<uint64_t, MeshWatchdogEntry> active_deadlines;
+
 	static string ObjectType() {
 		return "quack_mesh_state";
 	}
@@ -267,6 +311,52 @@ void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const stri
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
                       int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt = 1,
                       int32_t hop = 0, const string &node_id_override = "");
+vector<MeshTraceRecord> SnapshotTraceLocal(MeshInstanceState &state, const string &qid_filter = "");
+
+/// Per-instance active query deadline watchdog helpers (OPT-2).
+uint64_t RegisterDeadlineWatchdog(MeshInstanceState &state, Connection *conn, int64_t deadline_ms,
+                                  std::shared_ptr<std::atomic<bool>> triggered);
+void UnregisterDeadlineWatchdog(MeshInstanceState &state, uint64_t id);
+void StopDeadlineWatchdog(MeshInstanceState &state);
+
+class ScopedDeadlineWatchdog {
+public:
+	ScopedDeadlineWatchdog() = default;
+	ScopedDeadlineWatchdog(MeshInstanceState &state, Connection *conn, int64_t deadline_ms) {
+		Arm(state, conn, deadline_ms);
+	}
+	~ScopedDeadlineWatchdog() {
+		Reset();
+	}
+	ScopedDeadlineWatchdog(const ScopedDeadlineWatchdog &) = delete;
+	ScopedDeadlineWatchdog &operator=(const ScopedDeadlineWatchdog &) = delete;
+
+	void Arm(MeshInstanceState &state, Connection *conn, int64_t deadline_ms) {
+		Reset();
+		if (!conn || deadline_ms <= 0) {
+			return;
+		}
+		state_ = &state;
+		triggered_ = std::make_shared<std::atomic<bool>>(false);
+		id_ = RegisterDeadlineWatchdog(state, conn, deadline_ms, triggered_);
+	}
+
+	void Reset() {
+		if (state_ && id_ != 0) {
+			UnregisterDeadlineWatchdog(*state_, id_);
+			id_ = 0;
+		}
+	}
+
+	bool Triggered() const {
+		return triggered_ && triggered_->load(std::memory_order_acquire);
+	}
+
+private:
+	MeshInstanceState *state_ = nullptr;
+	uint64_t id_ = 0;
+	std::shared_ptr<std::atomic<bool>> triggered_;
+};
 
 /// Restores all `_quack_mesh.*` tables + secrets into `state`. Returns false if `_quack_mesh.config` is missing/empty.
 bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state);

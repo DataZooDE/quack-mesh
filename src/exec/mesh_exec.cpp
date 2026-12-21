@@ -334,9 +334,28 @@ struct MeshExecBindData : public TableFunctionData {
 };
 
 struct MeshExecGlobalState : public GlobalTableFunctionState {
+	~MeshExecGlobalState() override {
+		deadline_watchdog.Reset();
+		if (stream) {
+			try {
+				stream->Close();
+			} catch (...) {
+			}
+		}
+		if (stream_conn) {
+			try {
+				stream_conn->Interrupt();
+			} catch (...) {
+			}
+		}
+		stream.reset();
+		stream_conn.reset();
+	}
+
 	unique_ptr<Connection> stream_conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
+	ScopedDeadlineWatchdog deadline_watchdog;
 
 	vector<vector<Value>> static_rows;
 	idx_t static_offset = 0;
@@ -1082,23 +1101,23 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TRACE) {
-			const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
-			Connection tconn(*context.db);
-			auto tres = tconn.Query(StringUtil::Format(
-			    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
-			    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
-			    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
-			    tbl, SqlQuote(bind.env.sql)));
-			if (!tres->HasError()) {
-				while (auto chunk = tres->Fetch()) {
-					for (idx_t r = 0; r < chunk->size(); ++r) {
-						vector<Value> row;
-						for (idx_t c = 0; c < chunk->ColumnCount(); ++c) {
-							row.push_back(chunk->GetValue(c, r));
-						}
-						gs->static_rows.push_back(std::move(row));
-					}
+			auto traces = SnapshotTraceLocal(state, bind.env.sql);
+			std::sort(traces.begin(), traces.end(), [](const MeshTraceRecord &a, const MeshTraceRecord &b) {
+				if (a.attempt != b.attempt) {
+					return a.attempt < b.attempt;
 				}
+				if (a.hop != b.hop) {
+					return a.hop < b.hop;
+				}
+				return a.t0 < b.t0;
+			});
+			for (const auto &rec : traces) {
+				gs->static_rows.push_back({Value(rec.qid), Value::INTEGER(rec.attempt), Value::INTEGER(rec.hop),
+				                           Value(rec.node_id), Value(rec.role), Value(rec.peer_in),
+				                           Value(rec.peer_out), Value::BIGINT(rec.t0),
+				                           Value::BIGINT(rec.t_first > 0 ? rec.t_first : 0),
+				                           Value::BIGINT(rec.t_end > 0 ? rec.t_end : 0), Value::BIGINT(rec.rows),
+				                           Value::BIGINT(rec.bytes), Value(rec.error)});
 			}
 			return std::move(gs);
 		}
@@ -1110,9 +1129,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			gs->static_rows.push_back({Value(ComputeStatsJsonAndDigest(*context.db, state))});
 			return std::move(gs);
 		}
-		if (bind.env.kind == quack_mesh::EnvelopeKind::QUERY && !bind.env.schema_hash.empty()) {
-			VerifySchemaHashOnOwner(*context.db, state, bind.env.schema_hash);
-		}
+		// OPT-3: Schema hash for QUERY was already verified in MeshExecBind; avoid duplicate catalog scan/SHA-256 here.
 		if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
@@ -1192,6 +1209,14 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				                 NowEpochMs(), 0, 0, write_err);
 				throw InvalidInputException("MESH_WRITE_ERROR: %s", write_err);
 			}
+			if (!was_replay && (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
+			                    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT)) {
+				// OPT-7: Bump self LSA stats_digest/catalog_digest so peers detect write changes automatically.
+				try {
+					PublishSelfLsa(*context.db, state);
+				} catch (...) {
+				}
+			}
 			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
 			                 NowEpochMs(), affected_rows, 0, was_replay ? "idempotent_replay" : "");
@@ -1201,16 +1226,31 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	}
 
 	// Streaming path (relay OR owner QUERY)
-	gs->stream_conn = make_uniq<Connection>(*context.db);
-	if (bind.is_relay) {
-		gs->stream_conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
-	}
-	auto res = gs->stream_conn->Submit(bind.downstream_sql);
-	if (res->HasError()) {
-		const string err_msg = res->GetError();
+	if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
 		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs->t0_ms, 0,
-		                 NowEpochMs(), 0, 0, err_msg);
+		                 NowEpochMs(), 0, 0, "MESH_DEADLINE", 1, static_cast<int32_t>(bind.env.hop));
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	gs->stream_conn = make_uniq<Connection>(*context.db);
+	if (bind.is_relay) {
+		const int64_t remaining_ms =
+		    bind.env.deadline_ms > 0 ? std::max<int64_t>(1000, bind.env.deadline_ms - NowEpochMs()) : 60000;
+		ApplyPerConnectionHttpSettings(*gs->stream_conn, remaining_ms);
+	}
+	gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
+	auto res = gs->stream_conn->Submit(bind.downstream_sql);
+	if (res->HasError()) {
+		const bool hit_deadline =
+		    gs->deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
+		gs->deadline_watchdog.Reset();
+		const string err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : res->GetError();
+		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
+		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs->t0_ms, 0,
+		                 NowEpochMs(), 0, 0, err_msg, 1, static_cast<int32_t>(bind.env.hop));
+		if (hit_deadline) {
+			throw InvalidInputException("%s", err_msg);
+		}
 		if (bind.is_relay) {
 			throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, bind.next_hop_id, err_msg);
 		}
@@ -1238,23 +1278,49 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		return;
 	}
 
-	if (NowEpochMs() >= bind.env.deadline_ms) {
-		gs.stream->Close();
-		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
-		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE", 1,
-		                 static_cast<int32_t>(bind.env.hop));
+	auto abort_on_deadline = [&]() {
+		gs.deadline_watchdog.Reset();
+		if (gs.stream) {
+			try {
+				gs.stream->Close();
+			} catch (...) {
+			}
+		}
+		if (gs.stream_conn) {
+			try {
+				gs.stream_conn->Interrupt();
+			} catch (...) {
+			}
+		}
+		if (!gs.trace_recorded) {
+			gs.trace_recorded = true;
+			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
+			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE", 1,
+			                 static_cast<int32_t>(bind.env.hop));
+		}
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded during stream");
+	};
+
+	if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
+		abort_on_deadline();
 	}
 
 	try {
 		gs.current_chunk = gs.stream->Fetch();
 	} catch (std::exception &ex) {
+		if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
+			abort_on_deadline();
+		}
+		gs.deadline_watchdog.Reset();
 		const string msg = ex.what();
-		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
-		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-		                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, msg, 1,
-		                 static_cast<int32_t>(bind.env.hop));
+		if (!gs.trace_recorded) {
+			gs.trace_recorded = true;
+			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
+			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, msg, 1,
+			                 static_cast<int32_t>(bind.env.hop));
+		}
 		if (bind.is_relay) {
 			if (gs.total_rows > 0) {
 				throw InvalidInputException("MESH_STREAM_ABORTED(%s, hop=%llu): %s", bind.next_hop_id,
@@ -1265,7 +1331,12 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		throw;
 	}
 
+	if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
+		abort_on_deadline();
+	}
+
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
+		gs.deadline_watchdog.Reset();
 		output.SetCardinalityUnsafe(0);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
@@ -1712,16 +1783,54 @@ vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest
 	return {};
 }
 
+void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms) {
+	if (!conn.context) {
+		return;
+	}
+	auto &db_config = DBConfig::GetConfig(*conn.context);
+	const uint64_t http_timeout_s =
+	    std::max<uint64_t>(2, static_cast<uint64_t>((std::max<int64_t>(1000, timeout_ms) + 999) / 1000) + 1);
+	auto set_local = [&](const char *opt_name, uint64_t val) {
+		Identifier id(opt_name);
+		ExtensionOption ext_opt;
+		if (db_config.TryGetExtensionOption(id, ext_opt) && ext_opt.setting_index.IsValid()) {
+			Value v = Value::UBIGINT(val).DefaultCastAs(ext_opt.type);
+			conn.context->config.user_settings.SetUserSetting(ext_opt.setting_index.GetIndex(), std::move(v));
+			return;
+		}
+		optional_ptr<const ConfigurationOption> cfg_opt;
+		auto idx = db_config.TryGetSettingIndex(id, cfg_opt);
+		if (idx.IsValid() && cfg_opt) {
+			Value v = Value::UBIGINT(val).DefaultCastAs(DBConfig::ParseLogicalType(cfg_opt->parameter_type));
+			conn.context->config.user_settings.SetUserSetting(idx.GetIndex(), std::move(v));
+		}
+	};
+	set_local("http_retries", 0);
+	set_local("http_timeout", http_timeout_s);
+}
+
 std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
 SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const vector<string> &route,
                            quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
                            const string &qid, int64_t batch, int64_t timeout_ms) {
-	const string exec_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
+	const int64_t effective_timeout_ms = std::max<int64_t>(100, timeout_ms);
+	const int64_t submit_deadline_ms = NowEpochMs() + effective_timeout_ms;
+	const string exec_sql =
+	    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, effective_timeout_ms);
 	auto conn = make_uniq<Connection>(db);
-	conn->Query("SET GLOBAL http_retries = 0; SET GLOBAL http_timeout = 10;");
+	ApplyPerConnectionHttpSettings(*conn, effective_timeout_ms);
+	ScopedDeadlineWatchdog submit_wd(state, conn.get(), submit_deadline_ms);
 	auto res = conn->Submit(exec_sql);
+	const bool hit_deadline = submit_wd.Triggered() || NowEpochMs() >= submit_deadline_ms;
+	submit_wd.Reset();
 	if (res->HasError()) {
+		if (hit_deadline) {
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+		}
 		throw InvalidInputException("%s", res->GetError());
+	}
+	if (hit_deadline) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 	}
 	return {std::move(conn), std::move(res)};
 }
@@ -1852,11 +1961,22 @@ ScopedMeshPrincipalToken::~ScopedMeshPrincipalToken() {
 	g_tls_principal_token = prev_;
 }
 
-MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight) : state_(&state) {
+MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight, ClientContext *context,
+                                     int64_t deadline_ms) {
 	const uint64_t cap = std::max<uint64_t>(max_inflight, 1);
-	std::unique_lock<std::mutex> lock(state_->inflight_mu);
-	state_->inflight_cv.wait(lock, [&]() { return state_->inflight_count < cap; });
-	state_->inflight_count++;
+	std::unique_lock<std::mutex> lock(state.inflight_mu);
+	while (state.inflight_count >= cap) {
+		if (context && context->IsInterrupted()) {
+			throw InterruptException();
+		}
+		if (deadline_ms > 0 && NowEpochMs() >= deadline_ms) {
+			throw InvalidInputException("MESH_OVERLOADED: timed out waiting for inflight slot (mesh_max_inflight=%llu)",
+			                            static_cast<unsigned long long>(cap));
+		}
+		state.inflight_cv.wait_for(lock, std::chrono::milliseconds(50));
+	}
+	state.inflight_count++;
+	state_ = &state;
 }
 
 MeshInflightGuard::~MeshInflightGuard() {
@@ -1960,7 +2080,7 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	               "Maximum distinct keys for runtime IN-list semi-join before switching to Bloom filter",
 	               LogicalType::UBIGINT, Value::UBIGINT(quack_mesh::kDefaultMeshInListMax));
 	add_global_opt("mesh_max_inflight", "Maximum concurrent remote mesh fragment executions",
-	               LogicalType::UBIGINT, Value::UBIGINT(16));
+	               LogicalType::UBIGINT, Value::UBIGINT(256));
 	add_global_opt("mesh_auth_mode", "Mesh authentication mode ('mesh_key' or 'quack_oauth')",
 	               LogicalType::VARCHAR, Value("mesh_key"));
 	add_global_opt("mesh_principal_token", "Caller bearer JWT forwarded in quack_oauth mode",
