@@ -294,3 +294,22 @@ TEST_CASE("FragmentPlanner greedy multi-way join reduction and safe fallback on 
 	REQUIRE(fallback_plan.fragments.size() == 1);
 	REQUIRE(fallback_plan.fragments[0].owner_node == "plant_17");
 }
+
+TEST_CASE("FragmentPlanner collapses single-owner Top-N with updated row estimate", "[fragment_planner][topn]") {
+	auto rt = BuildPlannerRoutes();
+	PlannerContext ctx;
+	ctx.coordinator_id = "hub";
+	ctx.routes = &rt;
+	ctx.table_stats[MakeTableStatsKey("plant_17", "mes", "orders")] = TableStats{1000000, 100000000, 500000, true, 16.0};
+
+	auto scan = FragmentNode::Scan("plant_17", "mes", "orders");
+	auto ordered = FragmentNode::OrderBy(scan, {{SqlExpr::Column("qty"), false, NullsOrder::NULLS_LAST}});
+	auto topn = FragmentNode::Limit(ordered, 20, 10);
+
+	auto plan = PlanQueryFragments(topn, ctx);
+	REQUIRE(plan.ok);
+	REQUIRE_FALSE(plan.has_coordinator_fallback);
+	REQUIRE(plan.fragments.size() == 1);
+	REQUIRE(plan.fragments[0].est_rows == 20);
+	REQUIRE(plan.fragments[0].sql.find("ORDER BY \"qty\" DESC NULLS LAST LIMIT 20 OFFSET 10") != std::string::npos);
+}

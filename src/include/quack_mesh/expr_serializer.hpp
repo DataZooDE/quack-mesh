@@ -15,6 +15,9 @@ struct BindingSqlInfo {
 
 using BindingMap = column_binding_map_t<BindingSqlInfo>;
 
+/// Returns true if `expr` contains any VOLATILE scalar or aggregate function (e.g., random(), uuid()).
+bool IsVolatileExpression(const Expression &expr);
+
 /// Shared bound-expression -> SQL deparser using a ColumnBinding -> SQL identifier map.
 bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, string &sql_out);
 
