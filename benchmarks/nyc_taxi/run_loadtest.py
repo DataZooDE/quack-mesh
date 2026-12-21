@@ -55,16 +55,23 @@ def percentile(values: list[float], pct: float) -> float:
 def summarize_explain(explain_text: str) -> dict[str, Any]:
     """Extract concise planner diagnostics from DuckDB EXPLAIN output."""
     mesh_scans = len(re.findall(r"MeshFragmentScan:\s*\S+", explain_text))
+    for m in re.findall(r"MeshParallelUnionScan:\s*(\d+)\s+branches", explain_text):
+        mesh_scans += int(m)
     empty_results = len(re.findall(r"EMPTY_RESULT|Empty Result", explain_text))
     strategies = sorted(set(m.strip() for m in re.findall(r"strategy:\s*([^\u2502\n]+)", explain_text)))
 
-    # Extract SQL snippets printed inside Meshfragmentscan boxes
+    # Extract SQL snippets printed inside MeshFragmentScan and MeshParallelUnionScan boxes
     frag_matches: list[str] = []
     for line in explain_text.splitlines():
         for cell in line.split("\u2502"):
             stripped = cell.strip()
             if stripped.startswith("SELECT ") and len(stripped) > 15:
                 frag_matches.append(stripped)
+            elif stripped.startswith("[") and "] SELECT " in stripped:
+                for part in stripped.split(" | "):
+                    idx = part.find("] SELECT ")
+                    if idx != -1:
+                        frag_matches.append(part[idx + 2 :].strip())
 
     upper = explain_text.upper()
     frags_upper = " ".join(frag_matches).upper()

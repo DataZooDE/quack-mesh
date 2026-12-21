@@ -41,7 +41,103 @@ bool IsSafeSqlFunctionIdentifier(const string &name) {
 	return true;
 }
 
+bool IsVarcharBlobComparisonMismatch(LogicalTypeId lhs, LogicalTypeId rhs) {
+	return (lhs == LogicalTypeId::VARCHAR && rhs == LogicalTypeId::BLOB) ||
+	       (lhs == LogicalTypeId::BLOB && rhs == LogicalTypeId::VARCHAR);
+}
+
 } // namespace
+
+bool ContainsAggregateStateType(const LogicalType &type) {
+	if (type.IsAggregateState() || type.id() == LogicalTypeId::LEGACY_AGGREGATE_STATE) {
+		return true;
+	}
+	switch (type.id()) {
+	case LogicalTypeId::LIST:
+		return ContainsAggregateStateType(ListType::GetChildType(type));
+	case LogicalTypeId::ARRAY:
+		return ContainsAggregateStateType(ArrayType::GetChildType(type));
+	case LogicalTypeId::MAP:
+		return ContainsAggregateStateType(MapType::KeyType(type)) ||
+		       ContainsAggregateStateType(MapType::ValueType(type));
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
+		for (const auto &child : StructType::GetChildTypes(type)) {
+			if (ContainsAggregateStateType(child.second)) {
+				return true;
+			}
+		}
+		return false;
+	case LogicalTypeId::UNION:
+		for (idx_t i = 0; i < UnionType::GetMemberCount(type); ++i) {
+			if (ContainsAggregateStateType(UnionType::GetMemberType(type, i))) {
+				return true;
+			}
+		}
+		return false;
+	default:
+		return false;
+	}
+}
+
+bool ContainsAggregateState(const Expression &expr) {
+	if (ContainsAggregateStateType(expr.GetReturnType())) {
+		return true;
+	}
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_AGGREGATE: {
+		const auto &agg = expr.Cast<BoundAggregateExpression>();
+		if (agg.StateExportMode() == AggregateStateExportMode::STATE_EXPORT) {
+			return true;
+		}
+		if (agg.GetFilter() && ContainsAggregateState(*agg.GetFilter())) {
+			return true;
+		}
+		for (const auto &c : agg.GetChildren()) {
+			if (c && ContainsAggregateState(*c)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_FUNCTION:
+		for (const auto &c : expr.Cast<BoundFunctionExpression>().GetChildren()) {
+			if (c && ContainsAggregateState(*c)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionClass::BOUND_CONJUNCTION:
+		for (const auto &c : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (c && ContainsAggregateState(*c)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionClass::BOUND_OPERATOR:
+		for (const auto &c : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (c && ContainsAggregateState(*c)) {
+				return true;
+			}
+		}
+		return false;
+	case ExpressionClass::BOUND_CASE: {
+		const auto &ce = expr.Cast<BoundCaseExpression>();
+		for (const auto &chk : ce.CaseChecks()) {
+			if ((chk.when_expr && ContainsAggregateState(*chk.when_expr)) ||
+			    (chk.then_expr && ContainsAggregateState(*chk.then_expr))) {
+				return true;
+			}
+		}
+		if (ce.ElseExpression() && ContainsAggregateState(*ce.ElseExpression())) {
+			return true;
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
 
 bool IsVolatileExpression(const Expression &expr) {
 	switch (expr.GetExpressionClass()) {
@@ -107,11 +203,14 @@ bool IsVolatileExpression(const Expression &expr) {
 }
 
 bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, string &sql_out) {
+	if (ContainsAggregateStateType(expr.GetReturnType())) {
+		return false;
+	}
 	switch (expr.GetExpressionClass()) {
 	case ExpressionClass::BOUND_COLUMN_REF: {
 		const auto &ref = expr.Cast<BoundColumnRefExpression>();
 		auto it = bindings.find(ref.Binding());
-		if (it == bindings.end()) {
+		if (it == bindings.end() || ContainsAggregateStateType(it->second.type)) {
 			return false;
 		}
 		sql_out = it->second.sql_name;
@@ -190,12 +289,16 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 		}
 		if ((etype == ExpressionType::COMPARE_IN || etype == ExpressionType::COMPARE_NOT_IN) &&
 		    children.size() >= 2) {
+			const auto lhs_tid = children[0]->GetReturnType().id();
 			string lhs;
 			if (!TryDeparseBoundExpr(*children[0], bindings, lhs)) {
 				return false;
 			}
 			string out = "(" + lhs + (etype == ExpressionType::COMPARE_NOT_IN ? " NOT IN (" : " IN (");
 			for (size_t i = 1; i < children.size(); ++i) {
+				if (IsVarcharBlobComparisonMismatch(lhs_tid, children[i]->GetReturnType().id())) {
+					return false;
+				}
 				string item;
 				if (!TryDeparseBoundExpr(*children[i], bindings, item)) {
 					return false;
@@ -242,9 +345,14 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			return false;
 		}
 		if (BoundComparisonExpression::IsComparison(expr)) {
+			const auto &left_expr = BoundComparisonExpression::Left(fn);
+			const auto &right_expr = BoundComparisonExpression::Right(fn);
+			if (IsVarcharBlobComparisonMismatch(left_expr.GetReturnType().id(), right_expr.GetReturnType().id())) {
+				return false;
+			}
 			string lhs, rhs;
-			if (!TryDeparseBoundExpr(BoundComparisonExpression::Left(fn), bindings, lhs) ||
-			    !TryDeparseBoundExpr(BoundComparisonExpression::Right(fn), bindings, rhs)) {
+			if (!TryDeparseBoundExpr(left_expr, bindings, lhs) ||
+			    !TryDeparseBoundExpr(right_expr, bindings, rhs)) {
 				return false;
 			}
 			string cmp;
@@ -293,10 +401,18 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 		}
 		if (expr.GetExpressionType() == ExpressionType::COMPARE_BETWEEN ||
 		    expr.GetExpressionType() == ExpressionType::COMPARE_NOT_BETWEEN) {
+			const auto &input_expr = BoundBetweenExpression::Input(fn);
+			const auto &lo_expr = BoundBetweenExpression::LowerBound(fn);
+			const auto &hi_expr = BoundBetweenExpression::UpperBound(fn);
+			const auto in_tid = input_expr.GetReturnType().id();
+			if (IsVarcharBlobComparisonMismatch(in_tid, lo_expr.GetReturnType().id()) ||
+			    IsVarcharBlobComparisonMismatch(in_tid, hi_expr.GetReturnType().id())) {
+				return false;
+			}
 			string input_sql, lo_sql, hi_sql;
-			if (!TryDeparseBoundExpr(BoundBetweenExpression::Input(fn), bindings, input_sql) ||
-			    !TryDeparseBoundExpr(BoundBetweenExpression::LowerBound(fn), bindings, lo_sql) ||
-			    !TryDeparseBoundExpr(BoundBetweenExpression::UpperBound(fn), bindings, hi_sql)) {
+			if (!TryDeparseBoundExpr(input_expr, bindings, input_sql) ||
+			    !TryDeparseBoundExpr(lo_expr, bindings, lo_sql) ||
+			    !TryDeparseBoundExpr(hi_expr, bindings, hi_sql)) {
 				return false;
 			}
 			string op_low = BoundBetweenExpression::LowerInclusive(fn) ? " >= " : " > ";
@@ -388,7 +504,8 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 	}
 	case ExpressionClass::BOUND_AGGREGATE: {
 		const auto &agg = expr.Cast<BoundAggregateExpression>();
-		if (agg.GetOrderBys() || agg.IsVolatile()) {
+		if (agg.GetOrderBys() || agg.IsVolatile() ||
+		    agg.StateExportMode() == AggregateStateExportMode::STATE_EXPORT || ContainsAggregateState(agg)) {
 			return false;
 		}
 		string filter_sql;

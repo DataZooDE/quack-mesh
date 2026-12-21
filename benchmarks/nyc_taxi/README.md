@@ -101,23 +101,37 @@ Each runner writes both `.json` (machine-readable full metrics + full `EXPLAIN` 
 
 ## Reference Results (12 Shards, H1 2024 — 20,332,093 Rows, Layout A Time-Sharded)
 
-Measured on a single host (`bigfox`, DuckDB `2.0.1`, 12 local shards + `query_peer`, `9/9` exact numerical parity):
+Measured on a single host (`bigfox`, DuckDB `2.0.1`, 12 local shards + `query_peer`, `9/9` exact numerical parity, default `preserve_insertion_order = true`):
 
-| Query | Single-Node Oracle | Baseline (Before) | Optimized (After) | Speedup | Wire Rows (Before → After) | Shards (Before → After) |
-|---|---:|---:|---:|---:|---:|---:|
-| **Q1** | 8.4 ms | 172.1 ms | **21.3 ms** | **8.1×** | 32 → 32 | 12 → 12 |
-| **Q2** | 20.9 ms | 3,461.9 ms | **34.5 ms** | **100.3×** | 20,332,093 → **188** | 12 → 12 |
-| **Q3** | 2.4 ms | 117.9 ms | **15.3 ms** | **7.7×** | 5 → 5 | 12 → **1** |
-| **Q4** | 3.7 ms | 3,309.3 ms | **19.9 ms** | **166.3×** | 20,332,093 → **240** | 12 → 12 |
-| **Q5** | 10.0 ms | 3,153.9 ms | **28.2 ms** | **111.8×** | 20,332,093 → **823** | 12 → 12 |
-| **Q6** | 36.1 ms | 3,625.4 ms | **22.9 ms** | **158.3×** | 20,332,093 → **3,053** | 12 → 12 |
-| **Q7** | 16.5 ms | 2,841.5 ms | **141.4 ms** | **20.1×** | 20,332,093 → **12,674** | 12 → 12 |
-| **Q8** | 4.1 ms | 249.2 ms | **22.2 ms** | **11.2×** | 14,547 → **600** | 12 → 12 |
-| **Q9** | 22.1 ms | 292.8 ms | **211.7 ms** (`59.6 ms` w/ `preserve_insertion_order=false`) | **1.4×** (**4.9×**) | 1,144,698 → 1,144,698 | 12 → 12 |
+| Query | Single-Node Oracle | Baseline (Pre-PR #6) | PR #6 | Wave 2 | Wave 2 vs. Baseline | Wire Rows (Baseline → Wave 2) | Shards (Baseline → Wave 2) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Q1** | 8.8 ms | 172.1 ms | 21.3 ms | **20.0 ms** | **8.6×** | 32 → 32 | 12 → 12 |
+| **Q2** | 21.9 ms | 3,461.9 ms | 34.5 ms | **34.5 ms** | **100.3×** | 20,332,093 → **188** | 12 → 12 |
+| **Q3** | 2.7 ms | 117.9 ms | 15.3 ms | **14.5 ms** | **8.1×** | 5 → 5 | 12 → **1** |
+| **Q4** | 6.2 ms | 3,309.3 ms | 19.9 ms | **20.2 ms** | **163.8×** | 20,332,093 → **240** | 12 → 12 |
+| **Q5** | 10.5 ms | 3,153.9 ms | 28.2 ms | **26.5 ms** | **119.0×** | 20,332,093 → **823** | 12 → 12 |
+| **Q6** | 35.9 ms | 3,625.4 ms | 22.9 ms | **22.2 ms** | **163.3×** | 20,332,093 → **3,053** | 12 → 12 |
+| **Q7** | 17.0 ms | 2,841.5 ms | 141.4 ms | **26.1 ms** | **108.9×** (**5.4×** vs PR #6) | 20,332,093 → **12,674** | 12 → 12 |
+| **Q8** | 4.2 ms | 249.2 ms | 22.2 ms | **19.6 ms** | **12.7×** | 14,547 → **600** | 12 → 12 |
+| **Q9** | 21.9 ms | 292.8 ms | 211.7 ms | **58.7 ms** | **5.0×** (**3.6×** vs PR #6) | 1,144,698 → 1,144,698 | 12 → 12 |
 
-Stress highlights (`S1`–`S5`):
-- **S1 (16 concurrent clients × 60s):** Deadlock (`0.15 QPS`, `944` FDs `EMFILE`) → **`75.0 QPS`** (**`4,515/4,515` OK, `0` errors**, `7` FDs, `0` deadlocks); 8 clients **`70.4 QPS`** (`4,237/4,237` OK).
-- **S2 (200-query endurance):** `239.9s` (`+3.06 GiB` RSS) → **`9.27s`** (`-77 MiB` RSS delta, `0` FD growth).
-- **S4 (`mesh_query_timeout = 1000ms`):** `0/5` aborts (20s hangs) → **`5/5 MESH_DEADLINE`** in `1.00–1.03s`, `0` leaked inflight slots.
-- **S5 (`1 → 12` shard scaling):** `Q1` `52.0 → 21.2 ms` (`2.5×` parallel speedup), `Q2` `91.3 → 34.5 ms` (`2.6×`), `Q5` `84.1 → 28.8 ms` (`2.9×`), `Q3` flat `14.5 → 15.8 ms`.
+Stress highlights (`S1`–`S5`, Wave 2 vs. PR #6):
+- **S1 (Concurrent client storm, 0 errors across 14,049 total queries):**
+  - `4` clients: `62.1 → 75.2 QPS` (`p95`: `245.1 → 76.5 ms`, `4,518/4,518` OK)
+  - `8` clients: `70.4 → 80.2 QPS` (`p95`: `397.2 → 142.1 ms`, `4,816/4,816` OK)
+  - `16` clients: `75.0 → 78.4 QPS` (`p95`: `720.0 → 438.0 ms`, `4,715/4,715` OK, `7` FDs, `0` deadlocks)
+- **S2 (200-query endurance):** `239.9s` (baseline) → `9.27s` (PR #6) → **`4.43s`** (**2.1×** faster vs PR #6; `p95`: `141.7 → 26.9 ms`, `0` FD growth).
+- **S3 (Mid-load `SIGKILL` of `shard_07`):** Crisp `MESH_OWNER_UNREACHABLE` in `19.9 ms`, clean recovery in `0.20s` with exact row restoration.
+- **S4 (`mesh_query_timeout = 1000ms`):** `5/5 MESH_DEADLINE`, `0` leaked inflight slots.
+- **S5 (`1 → 12` shard scaling):** `Q1` `50.6 → 21.1 ms` (`2.4×`), `Q2` `90.0 → 34.1 ms` (`2.6×`), `Q5` `85.5 → 37.5 ms` (`2.3×`), `Q3` `11.3 → 14.4 ms`.
+
+## Dense Single-Host Tuning Guide
+
+When co-locating 12–32 DuckDB shard processes on a single host (for benchmarking, CI, or dense edge deployments):
+
+- **`SET threads = 4`** on each shard (`--shard-threads 4`) and `SET threads = 8` (or host core count) on the coordinator: avoids `N_shards × host_cores` thread oversubscription while keeping per-shard scans and parallel `MeshParallelUnionScan` saturated.
+- **`SET memory_limit = '2GB'`** per shard (sized to `0.7 × host_RAM / (N_shards + 1)`): keeps total cluster RSS predictable under concurrent load.
+- **`SET mesh_max_inflight = 256`** (default): bounds concurrent outbound shard RPCs on the coordinator without deadlocking multi-shard queries under high client concurrency; raise to `512` on 24–32 shard clusters with `32+` concurrent clients.
+- **`SET mesh_parallel_union = true`** (default): automatically rewrites order-dependent remote `UNION ALL` scans (raw streaming `SELECT`, unordered `LIMIT`, `CTAS`, `CTE`) into multi-threaded `MeshParallelUnionScan` without requiring `preserve_insertion_order = false`. Set to `false` only if deterministic branch emission order is explicitly required.
+- **`SET mesh_partial_results = false`** (default, fail-closed): set to `true` on opt-in fleet/edge queries where offline/unreachable shards should be skipped gracefully (logging errors in `_quack_mesh.trace_local`) instead of aborting the query. Security, auth, revocation, schema-change, and deadline errors (`MESH_AUTHZ_DENIED`, `MESH_REVOKED`, `MESH_DEADLINE`, `MESH_SCHEMA_CHANGED`) are never skipped.
 

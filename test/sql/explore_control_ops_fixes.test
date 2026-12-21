@@ -1,0 +1,308 @@
+# name: test/sql/explore_control_ops_fixes.test
+# description: Regression tests for BUG-1 (VIEW SIGSEGV), BUG-7 (transactional mesh_up, TLS, validation, UX), BUG-9 (double key rotation)
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ---------------------------------------------------------------------------
+# 1. BUG-7 (F16): Uninitialized control calls include consistent MESH_NOT_READY
+# ---------------------------------------------------------------------------
+statement error
+SELECT * FROM mesh_trace();
+----
+MESH_NOT_READY
+
+statement error
+SELECT * FROM mesh_discover();
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_reconcile(dry_run := true);
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_invite();
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_join('dummy');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_approve('peer_a');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_reject('peer_a');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_link_add('peer_a', 'quack:127.0.0.1:19801', 'pk_a');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_link_drop('peer_a');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_revoke('peer_a');
+----
+MESH_NOT_READY
+
+statement error
+CALL mesh_rotate_key();
+----
+MESH_NOT_READY
+
+# ---------------------------------------------------------------------------
+# 2. BUG-7 (F6, F2, F14): Upfront validation & TLS checks BEFORE mutating state
+# ---------------------------------------------------------------------------
+# F6: disable_ssl := false without cert/key fails with MESH_TLS_CONFIG_MISSING on initial mesh_up
+statement error
+CALL mesh_up(
+    node_id     := 'tls_test',
+    listen      := 'quack:127.0.0.1:19805',
+    advertise   := 'quack:127.0.0.1:19805',
+    disable_ssl := false
+);
+----
+MESH_TLS_CONFIG_MISSING
+
+# F6: non-existent cert/key files fail with MESH_TLS_CONFIG_MISSING before mutating state
+statement error
+CALL mesh_up(
+    node_id       := 'tls_test',
+    listen        := 'quack:127.0.0.1:19805',
+    advertise     := 'quack:127.0.0.1:19805',
+    disable_ssl   := false,
+    ssl_cert_file := '/nonexistent/quack_mesh_cert.pem',
+    ssl_key_file  := '/nonexistent/quack_mesh_key.pem'
+);
+----
+MESH_TLS_CONFIG_MISSING
+
+# F14: Invalid node_id (spaces / SQL injection chars) rejected
+statement error
+CALL mesh_up(node_id := 'bad node id', listen := '', advertise := 'quack:127.0.0.1:19805');
+----
+invalid node_id
+
+statement error
+CALL mesh_up(node_id := 'a''; DROP TABLE x;--', listen := '', advertise := 'quack:127.0.0.1:19805');
+----
+invalid node_id
+
+# F14: Invalid listen / advertise URIs (missing port, bad scheme, port out of range) rejected
+statement error
+CALL mesh_up(node_id := 'uri_bad', listen := 'not-a-uri', advertise := 'quack:127.0.0.1:19805');
+----
+listen
+
+statement error
+CALL mesh_up(node_id := 'uri_bad', listen := 'quack:127.0.0.1', advertise := 'quack:127.0.0.1:19805');
+----
+listen
+
+statement error
+CALL mesh_up(node_id := 'uri_bad', listen := 'quack:127.0.0.1:99999', advertise := 'quack:127.0.0.1:19805');
+----
+listen
+
+statement error
+CALL mesh_up(node_id := 'uri_bad', listen := '', advertise := 'totally_invalid');
+----
+advertise
+
+# F14: Negative pull_interval rejected
+statement error
+CALL mesh_up(node_id := 'pi_bad', listen := '', advertise := 'quack:127.0.0.1:19805', pull_interval := INTERVAL '-5 seconds');
+----
+pull_interval
+
+# F14: Invalid mesh_auth_mode setting rejected by mesh_up
+statement ok
+SET mesh_auth_mode = 'invalid_mode';
+
+statement error
+CALL mesh_up(node_id := 'am_bad', listen := '', advertise := 'quack:127.0.0.1:19805');
+----
+invalid auth_mode
+
+statement ok
+SET mesh_auth_mode = 'mesh_key';
+
+# F2: After all those failed mesh_up attempts, node is still cleanly DOWN and NOT bricked!
+query T
+SELECT state FROM mesh_status();
+----
+DOWN
+
+# Now valid mesh_up succeeds cleanly on the same database!
+statement ok
+CALL mesh_up(node_id := 'ctrl_hub', listen := '', advertise := 'quack:127.0.0.1:19810', pull_interval := INTERVAL 2 SECOND);
+
+query TT
+SELECT node_id, state FROM mesh_status();
+----
+ctrl_hub	UP
+
+# ---------------------------------------------------------------------------
+# 3. BUG-1 (P0 SIGSEGV): mesh_topology_nodes() with local VIEWs must NOT crash
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE main.base_t (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO main.base_t VALUES (1, 'alpha');
+
+statement ok
+CREATE VIEW main.v_simple AS SELECT 1 AS x;
+
+statement ok
+CREATE VIEW main.v_aliased (col_a, col_b) AS SELECT id, name FROM main.base_t;
+
+query TTTT
+SELECT
+    id,
+    status,
+    (available_data LIKE '%"table":"base_t"%')::VARCHAR,
+    (available_data LIKE '%"table":"v_simple"%' AND available_data LIKE '%"table":"v_aliased"%')::VARCHAR
+FROM mesh_topology_nodes()
+WHERE id = 'ctrl_hub';
+----
+ctrl_hub	ok	true	true
+
+# ---------------------------------------------------------------------------
+# 4. BUG-7 (F7, F13, F14, F16): Control validation on a running node
+# ---------------------------------------------------------------------------
+# F7: Failed mesh_up on running node (wrong node_id or bad args) rejects cleanly and preserves UP state
+statement error
+CALL mesh_up(node_id := 'other_hub', listen := '', advertise := 'quack:127.0.0.1:19811');
+----
+already initialized
+
+query TT
+SELECT node_id, state FROM mesh_status();
+----
+ctrl_hub	UP
+
+# F13: Self-revocation is rejected even with force := true
+statement error
+CALL mesh_revoke('ctrl_hub');
+----
+cannot revoke self
+
+statement error
+CALL mesh_revoke('ctrl_hub', force := true);
+----
+cannot revoke self
+
+# F14: Negative timeout_ms on mesh_join rejected
+statement error
+CALL mesh_join('dummy_token', timeout_ms := -1);
+----
+timeout_ms
+
+# F14: Invalid mesh_link_add arguments rejected
+statement error
+CALL mesh_link_add('p1', 'not_a_uri', 'pk_p1');
+----
+uri
+
+statement error
+CALL mesh_link_add('bad peer', 'quack:127.0.0.1:19812', 'pk_p1');
+----
+invalid node_id
+
+statement error
+CALL mesh_link_add('p1', 'quack:127.0.0.1:19812', '');
+----
+pubkey
+
+statement error
+CALL mesh_link_add('ctrl_hub', 'quack:127.0.0.1:19812', 'pk_self');
+----
+self
+
+# F16: NULL inputs never stringified to 'NULL'
+statement error
+CALL mesh_approve(NULL);
+----
+required
+
+statement error
+CALL mesh_reject(NULL);
+----
+required
+
+statement error
+CALL mesh_link_drop(NULL);
+----
+required
+
+statement error
+CALL mesh_revoke(NULL);
+----
+required
+
+statement error
+CALL mesh_link_add(NULL, 'quack:127.0.0.1:19812', 'pk_p1');
+----
+NULL
+
+# quacks: URI scheme accepted in mesh_link_add
+statement ok
+CALL mesh_link_add('tls_peer', 'quacks:127.0.0.1:19815', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', token := 'tok_tls');
+
+query TT
+SELECT peer_id, state FROM mesh_links() WHERE peer_id = 'tls_peer';
+----
+tls_peer	UP
+
+# ---------------------------------------------------------------------------
+# 5. BUG-9: Back-to-back double mesh_rotate_key() preserves rotation chain
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TEMP TABLE _k0 AS SELECT pubkey FROM _quack_mesh.config;
+
+statement ok
+CALL mesh_rotate_key();
+
+statement ok
+CREATE TEMP TABLE _k1 AS SELECT pubkey, prev_pubkey FROM _quack_mesh.config;
+
+statement ok
+CALL mesh_rotate_key();
+
+statement ok
+CREATE TEMP TABLE _k2 AS SELECT pubkey, prev_pubkey, rotation_chain_json FROM _quack_mesh.config;
+
+query TTTT
+SELECT
+    (k1.prev_pubkey = k0.pubkey)::VARCHAR,
+    (k2.prev_pubkey = k1.pubkey)::VARCHAR,
+    (k2.pubkey <> k0.pubkey AND k2.pubkey <> k1.pubkey)::VARCHAR,
+    (k2.rotation_chain_json LIKE '%' || k0.pubkey || '%' AND k2.rotation_chain_json LIKE '%' || k1.pubkey || '%' AND k2.rotation_chain_json LIKE '%' || k2.pubkey || '%')::VARCHAR
+FROM _k0 k0, _k1 k1, _k2 k2;
+----
+true	true	true	true
+
+# Local self-query still works cleanly after back-to-back double rotation
+statement ok
+ATTACH 'mesh:ctrl_hub' AS ctrl_remote (TYPE mesh);
+
+query I
+SELECT count(*)::BIGINT FROM ctrl_remote.main.base_t;
+----
+1
+
+statement ok
+CALL mesh_down();

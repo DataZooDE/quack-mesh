@@ -31,6 +31,16 @@ struct MeshColumnStats {
 	string max_str;
 	bool has_null = true;
 	bool has_no_null = true;
+	// W4: VARCHAR / StringStats zone-map fields
+	bool has_string_stats = false;
+	bool has_str_min_max = false;
+	string str_min_bytes;
+	string str_max_bytes;
+	bool str_min_exact = false;
+	bool str_max_exact = false;
+	bool str_has_unicode = true;
+	bool str_has_max_length = false;
+	uint32_t str_max_length = 0;
 };
 
 class MeshCatalog;
@@ -43,6 +53,7 @@ struct PendingMeshWrite {
 	string schema_hash;
 	string qid;
 	int64_t batch = 0;
+	bool invalidates_catalog = false;
 };
 
 class MeshTransaction : public Transaction {
@@ -198,6 +209,7 @@ private:
 	bool stats_refresh_in_flight = false;
 	std::thread::id stats_refresh_thread;
 	uint64_t stats_generation = 0;
+	int64_t stats_fetched_at_ms = 0;
 	string cached_stats_digest;
 	string last_seen_lsdb_stats_digest;
 	std::unordered_map<string, quack_mesh::TableStats> table_stats;
@@ -262,6 +274,15 @@ struct MeshFragmentScanBindData : public TableFunctionData {
 };
 
 TableFunction MakeMeshFragmentScanFunction();
+
+struct MeshParallelUnionScanBindData : public TableFunctionData {
+	vector<MeshFragmentScanBindData> branches;
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+	optional_idx limit;
+};
+
+TableFunction MakeMeshParallelUnionScanFunction();
 
 /// Registers the `"mesh"` StorageExtension and multi-node write OptimizerExtension.
 void RegisterMeshStorage(ExtensionLoader &loader);

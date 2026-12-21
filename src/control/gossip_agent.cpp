@@ -25,6 +25,32 @@ namespace {
 
 using Json = nlohmann::json;
 
+bool CheckLocalDigestsChanged(DatabaseInstance &db, MeshInstanceState &state) {
+	string last_cat;
+	string last_stats;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || state.stop_gossip.load()) {
+			return false;
+		}
+		auto it = state.lsdb.find(state.node_id);
+		if (it == state.lsdb.end()) {
+			return true;
+		}
+		last_cat = it->second.catalog_digest;
+		last_stats = it->second.stats_digest;
+	}
+	string cur_cat;
+	string cur_stats;
+	try {
+		cur_cat = ComputeLocalCatalogDigest(db, state);
+		cur_stats = ComputeLocalStatsDigest(db, state);
+	} catch (...) {
+		return false;
+	}
+	return cur_cat != last_cat || cur_stats != last_stats;
+}
+
 void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 	struct LinkSnapshot {
 		string peer_id;
@@ -38,6 +64,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 	vector<LinkSnapshot> links_snap;
 	string self_id;
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> keys_copy;
+	vector<std::shared_ptr<const quack_mesh::Ed25519KeyPair>> prev_keys_snap;
 	int64_t last_originated = 0;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -46,6 +73,7 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 		}
 		self_id = state.node_id;
 		keys_copy = state.identity_keys;
+		prev_keys_snap = state.prev_identity_keys_history;
 		last_originated = state.last_lsa_originated_ms;
 		for (const auto &kv : state.links) {
 			if (kv.second.uri.empty() || state.revocations.find(kv.first) != state.revocations.end()) {
@@ -63,39 +91,59 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 			return;
 		}
 
-		quack_mesh::Envelope env;
-		env.v = quack_mesh::kEnvelopeVersion;
-		env.qid = GenerateQid();
-		env.kind = quack_mesh::EnvelopeKind::LSDB_DELTA;
-		env.origin = self_id;
-		env.route = {self_id, ls.peer_id};
-		env.hop = 1;
-		env.deadline_ms = NowEpochMs() + 4000;
-		env.sql = std::to_string(ls.rx_cursor);
+		auto attempt_pull = [&](const quack_mesh::Ed25519KeyPair &sign_keys, string &sync_json_out) -> bool {
+			quack_mesh::Envelope env;
+			env.v = quack_mesh::kEnvelopeVersion;
+			env.qid = GenerateQid();
+			env.kind = quack_mesh::EnvelopeKind::LSDB_DELTA;
+			env.origin = self_id;
+			env.route = {self_id, ls.peer_id};
+			env.hop = 1;
+			env.deadline_ms = NowEpochMs() + 4000;
+			env.sql = std::to_string(ls.rx_cursor);
 
-		string err;
-		if (!keys_copy || !quack_mesh::SignEnvelope(env, keys_copy->private_key, err)) {
+			string err;
+			if (!quack_mesh::SignEnvelope(env, sign_keys.private_key, err)) {
+				return false;
+			}
+			const string wire = quack_mesh::EncodeEnvelopeWire(env);
+			const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+			const string q = BuildQuackQueryCall(ls.uri, inner, ls.disable_ssl, ls.outbound_token);
+
+			try {
+				Connection conn(db);
+				InvokeMeshHostConnectionMarker(state, conn);
+				auto res = conn.Query(q);
+				if (!res->HasError()) {
+					if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
+						sync_json_out = chunk->GetValue(0, 0).ToString();
+						return true;
+					}
+				}
+			} catch (...) {
+			}
+			return false;
+		};
+
+		if (!keys_copy) {
 			continue;
 		}
-		const string wire = quack_mesh::EncodeEnvelopeWire(env);
-		const string inner = "FROM mesh_exec(" + SqlQuote(wire) + ")";
-		const string q = BuildQuackQueryCall(ls.uri, inner, ls.disable_ssl, ls.outbound_token);
-
 		const auto t0 = std::chrono::steady_clock::now();
-		bool ok = false;
 		string sync_json;
-		try {
-			Connection conn(db);
-			InvokeMeshHostConnectionMarker(state, conn);
-			auto res = conn.Query(q);
-			if (!res->HasError()) {
-				if (auto chunk = res->Fetch(); chunk && chunk->size() > 0) {
-					sync_json = chunk->GetValue(0, 0).ToString();
+		bool ok = attempt_pull(*keys_copy, sync_json);
+		// BUG-9: If peer hasn't learned our newly rotated key yet (simultaneous or back-to-back
+		// rotation), retry LSDB_DELTA signed with recent previous identity keys (newest -> oldest)
+		// so gossip NEVER deadlocks across key rotations!
+		if (!ok && !prev_keys_snap.empty()) {
+			for (auto it = prev_keys_snap.rbegin(); it != prev_keys_snap.rend(); ++it) {
+				if (state.stop_gossip.load()) {
+					return;
+				}
+				if (*it && attempt_pull(**it, sync_json)) {
 					ok = true;
+					break;
 				}
 			}
-		} catch (...) {
-			ok = false;
 		}
 		const double rtt_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 		const int64_t now_ms = NowEpochMs();
@@ -176,6 +224,13 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 	}
 
 	const int64_t now_ms = NowEpochMs();
+	// BUG-5: Detect local stats/catalog changes immediately on every tick instead of waiting 30s,
+	// while emitting zero extra LSAs when idle (periodic 30s heartbeat preserved).
+	if (!lsa_dirty && (now_ms - last_originated < 30000)) {
+		if (CheckLocalDigestsChanged(db, state)) {
+			lsa_dirty = true;
+		}
+	}
 	if (lsa_dirty || (now_ms - last_originated >= 30000)) {
 		try {
 			PublishSelfLsa(db, state);
@@ -209,10 +264,15 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 		std::mt19937_64 rng(seed);
 		// Short initial delay so newly joined nodes discover multi-hop topology quickly.
 		{
+			const uint64_t init_wake = state.gossip_wake_epoch.load(std::memory_order_acquire);
 			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
-			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(400), [&]() { return state.stop_gossip.load(); });
+			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(400), [&]() {
+				return state.stop_gossip.load() ||
+				       state.gossip_wake_epoch.load(std::memory_order_acquire) != init_wake;
+			});
 		}
 		while (!state.stop_gossip.load()) {
+			const uint64_t seen_wake = state.gossip_wake_epoch.load(std::memory_order_acquire);
 			try {
 				GossipTick(db, state);
 			} catch (...) {
@@ -225,10 +285,29 @@ void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state) 
 			// +/- 15% per-node decorrelated jitter to prevent 20-node gossip herd synchronization
 			const int64_t jitter_span = std::max<int64_t>(interval_ms / 7, 1);
 			std::uniform_int_distribution<int64_t> dist(-jitter_span, jitter_span);
-			const int64_t wait_ms = std::max<int64_t>(200, interval_ms + dist(rng));
-			std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
-			state.gossip_cv.wait_for(lk, std::chrono::milliseconds(wait_ms),
-			                         [&]() { return state.stop_gossip.load(); });
+			int64_t remaining_ms = std::max<int64_t>(200, interval_ms + dist(rng));
+			while (remaining_ms > 0 && !state.stop_gossip.load() &&
+			       state.gossip_wake_epoch.load(std::memory_order_acquire) == seen_wake) {
+				const int64_t slice_ms = std::min<int64_t>(remaining_ms, 1000);
+				{
+					std::unique_lock<std::mutex> lk(state.gossip_cv_mu);
+					state.gossip_cv.wait_for(lk, std::chrono::milliseconds(slice_ms), [&]() {
+						return state.stop_gossip.load() ||
+						       state.gossip_wake_epoch.load(std::memory_order_acquire) != seen_wake;
+					});
+				}
+				remaining_ms -= slice_ms;
+				if (remaining_ms > 0 && !state.stop_gossip.load() &&
+				    state.gossip_wake_epoch.load(std::memory_order_acquire) == seen_wake) {
+					// Fast <= 1s local stats/catalog change detection even when pull_interval > 1s.
+					if (CheckLocalDigestsChanged(db, state)) {
+						try {
+							PublishSelfLsa(db, state);
+						} catch (...) {
+						}
+					}
+				}
+			}
 		}
 	});
 }
@@ -240,6 +319,11 @@ void StopBackgroundGossipAgent(MeshInstanceState &state) {
 	if (state.gossip_thread.joinable()) {
 		state.gossip_thread.join();
 	}
+}
+
+void WakeBackgroundGossipAgent(MeshInstanceState &state) {
+	state.gossip_wake_epoch.fetch_add(1, std::memory_order_release);
+	state.gossip_cv.notify_all();
 }
 
 } // namespace duckdb

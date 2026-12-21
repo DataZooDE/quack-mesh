@@ -1,0 +1,546 @@
+# name: test/sql/explore_planner_fixes.test
+# description: Red/Green TDD regression tests for exploratory planner & SQL correctness bugs (BUG-3, BUG-4, BUG-11a, BUG-11b, BUG-11c)
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+statement ok
+CREATE TABLE main.facts_s1 (
+    fact_id INTEGER,
+    tenant_id INTEGER,
+    dim_id INTEGER,
+    region VARCHAR,
+    category VARCHAR,
+    amount DOUBLE,
+    dec_amount DECIMAL(18, 4),
+    dec_small DECIMAL(9, 2),
+    is_active BOOLEAN,
+    event_dt DATE,
+    event_ts TIMESTAMP,
+    uuid_val UUID,
+    blob_val BLOB,
+    note VARCHAR
+);
+
+statement ok
+CREATE TABLE main.facts_s2 AS SELECT * FROM main.facts_s1 WHERE FALSE;
+
+statement ok
+CREATE TABLE main.facts_s3 AS SELECT * FROM main.facts_s1 WHERE FALSE;
+
+statement ok
+CREATE TABLE main.facts_s4 AS SELECT * FROM main.facts_s1 WHERE FALSE;
+
+statement ok
+INSERT INTO main.facts_s1 VALUES
+    (1001, 1, 10, 'R1', 'books', 100.5, 100.5000, 10.25, true,  DATE '2024-01-01', TIMESTAMP '2024-01-01 10:00:00', '00000000-0000-0000-0000-000000000001'::UUID, '\x01\x02'::BLOB, 'note_1'),
+    (1002, 1, 10, 'R1', 'toys',   25.25,  25.2500, 20.50, false, DATE '2024-01-02', TIMESTAMP '2024-01-02 11:00:00', '00000000-0000-0000-0000-000000000002'::UUID, '\x02\x03'::BLOB, 'note_2'),
+    (1003, 2, 20, 'R1', 'books',  50.0,   50.0000, 30.00, true,  DATE '2024-01-03', TIMESTAMP '2024-01-03 12:00:00', '00000000-0000-0000-0000-000000000003'::UUID, '\x03\x04'::BLOB, 'other_3'),
+    (1004, 2, 30, 'R2', 'toys',   NULL,   NULL,    NULL,  true,  DATE '2024-01-04', TIMESTAMP '2024-01-04 13:00:00', '00000000-0000-0000-0000-000000000004'::UUID, '\x04\x05'::BLOB, '🦆hello');
+
+statement ok
+INSERT INTO main.facts_s2 VALUES
+    (2001, 1, 10, 'R1', 'books',  40.0,   40.0000, 15.00, true,  DATE '2024-02-01', TIMESTAMP '2024-02-01 10:00:00', '00000000-0000-0000-0000-000000000005'::UUID, '\x05\x06'::BLOB, 'note_1'),
+    (2002, 2, 20, 'R2', 'toys',   60.0,   60.0000, 25.00, false, DATE '2024-02-02', TIMESTAMP '2024-02-02 11:00:00', '00000000-0000-0000-0000-000000000006'::UUID, '\x06\x07'::BLOB, 'note_2');
+
+statement ok
+INSERT INTO main.facts_s3 VALUES
+    (3001, 3, 10, 'R2', 'books',  80.0,   80.0000, 40.00, true,  DATE '2024-03-01', TIMESTAMP '2024-03-01 10:00:00', '00000000-0000-0000-0000-000000000007'::UUID, '\x07\x08'::BLOB, 'note_3');
+
+statement ok
+INSERT INTO main.facts_s4 VALUES
+    (4001, 1, 20, 'R1', 'toys',   20.0,   20.0000, 10.00, true,  DATE '2024-04-01', TIMESTAMP '2024-04-01 10:00:00', '00000000-0000-0000-0000-000000000008'::UUID, '\x08\x09'::BLOB, '🦆world');
+
+statement ok
+CREATE TABLE main.dim_remote (tenant_id INTEGER, tier_name VARCHAR, multiplier DECIMAL(4, 1));
+
+statement ok
+INSERT INTO main.dim_remote VALUES
+    (1, 'tier_gold', 1.5),
+    (2, 'tier_free', 2.0),
+    (3, 'tier_vip',  3.0);
+
+statement ok
+CREATE TABLE main.dim_local (dim_id INTEGER, dim_label VARCHAR);
+
+statement ok
+INSERT INTO main.dim_local VALUES
+    (10, 'D10'),
+    (20, 'D20');
+
+# High-cardinality tables (>100k HLL approx_unique NDV per shard, 100% unique) for BUG-11b NDV guard tests
+statement ok
+CREATE TABLE main.hc_int_s1 AS SELECT (i % 5)::INTEGER AS grp, i::INTEGER AS u FROM range(1, 150001) t(i);
+
+statement ok
+CREATE TABLE main.hc_int_s2 AS SELECT (i % 5)::INTEGER AS grp, (i + 150000)::INTEGER AS u FROM range(1, 150001) t(i);
+
+statement ok
+CREATE TABLE main.hc_bigint_s1 AS SELECT (i % 5)::INTEGER AS grp, i::BIGINT AS u FROM range(1, 150001) t(i);
+
+statement ok
+CREATE TABLE main.hc_bigint_s2 AS SELECT (i % 5)::INTEGER AS grp, (i + 150000)::BIGINT AS u FROM range(1, 150001) t(i);
+
+statement ok
+CREATE TABLE main.hc_str_s1 AS SELECT (i % 5)::INTEGER AS grp, ('u_' || i::VARCHAR) AS u FROM range(1, 150001) t(i);
+
+statement ok
+CREATE TABLE main.hc_str_s2 AS SELECT (i % 5)::INTEGER AS grp, ('u_' || (i + 150000)::VARCHAR) AS u FROM range(1, 150001) t(i);
+
+statement ok
+ATTACH 'mesh:hub' AS s1 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s2 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s3 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s4 (TYPE mesh);
+
+statement ok
+CREATE VIEW main.all_facts AS
+SELECT * FROM s1.main.facts_s1
+UNION ALL
+SELECT * FROM s2.main.facts_s2
+UNION ALL
+SELECT * FROM s3.main.facts_s3
+UNION ALL
+SELECT * FROM s4.main.facts_s4;
+
+statement ok
+CREATE VIEW main.half1 AS
+SELECT * FROM s1.main.facts_s1
+UNION ALL
+SELECT * FROM s2.main.facts_s2;
+
+statement ok
+CREATE VIEW main.half2 AS
+SELECT * FROM s3.main.facts_s3
+UNION ALL
+SELECT * FROM s4.main.facts_s4;
+
+statement ok
+CREATE VIEW main.nested_facts AS
+SELECT * FROM main.half1
+UNION ALL
+SELECT * FROM main.half2;
+
+statement ok
+CREATE VIEW main.v_hc_int AS
+SELECT * FROM s1.main.hc_int_s1
+UNION ALL
+SELECT * FROM s2.main.hc_int_s2;
+
+statement ok
+CREATE VIEW main.v_hc_bigint AS
+SELECT * FROM s1.main.hc_bigint_s1
+UNION ALL
+SELECT * FROM s2.main.hc_bigint_s2;
+
+statement ok
+CREATE VIEW main.v_hc_str AS
+SELECT * FROM s1.main.hc_str_s1
+UNION ALL
+SELECT * FROM s2.main.hc_str_s2;
+
+# ===========================================================================
+# BUG-3: Co-located Same-Node JOIN must respect left_projection_map / right_projection_map
+# ===========================================================================
+
+# 3a: Self-join with SUM(a.amount + b.amount)
+query IIR
+SELECT a.tenant_id, COUNT(*)::BIGINT, SUM(a.amount + b.amount)
+FROM s1.main.facts_s1 a
+JOIN s1.main.facts_s1 b ON a.dim_id = b.dim_id AND a.tenant_id = b.tenant_id
+WHERE a.fact_id < 1004 AND b.fact_id < 1004
+GROUP BY a.tenant_id
+ORDER BY a.tenant_id;
+----
+1	4	503.0
+2	1	100.0
+
+# 3b: Two-table same-node INNER JOIN with GROUP BY d.tier_name
+query TIR
+SELECT d.tier_name, COUNT(*)::BIGINT, SUM(f.amount * d.multiplier)
+FROM s1.main.facts_s1 f
+JOIN s1.main.dim_remote d ON f.tenant_id = d.tenant_id
+GROUP BY d.tier_name
+ORDER BY d.tier_name;
+----
+tier_free	2	100.0
+tier_gold	2	188.625
+
+# 3c: Same-node INNER JOIN without aggregation (column projection order)
+query ITRR
+SELECT f.fact_id, d.tier_name, f.amount, d.multiplier
+FROM s1.main.facts_s1 f
+JOIN s1.main.dim_remote d ON f.tenant_id = d.tenant_id
+ORDER BY f.fact_id;
+----
+1001	tier_gold	100.5	1.5
+1002	tier_gold	25.25	1.5
+1003	tier_free	50.0	2.0
+1004	tier_free	NULL	2.0
+
+# 3d: Same-node LEFT JOIN
+query IT
+SELECT f.fact_id, d.tier_name
+FROM s1.main.facts_s1 f
+LEFT JOIN (SELECT tenant_id, tier_name FROM s1.main.dim_remote WHERE tenant_id = 1) d
+  ON f.tenant_id = d.tenant_id
+ORDER BY f.fact_id;
+----
+1001	tier_gold
+1002	tier_gold
+1003	NULL
+1004	NULL
+
+# 3e: Same-node SEMI JOIN (IN / EXISTS)
+query R
+SELECT SUM(f.amount)
+FROM s1.main.facts_s1 f
+WHERE f.tenant_id IN (SELECT d.tenant_id FROM s1.main.dim_remote d WHERE d.tier_name = 'tier_gold');
+----
+125.75
+
+# 3f: Same-node ANTI JOIN (NOT EXISTS)
+query R
+SELECT SUM(f.amount)
+FROM s1.main.facts_s1 f
+WHERE NOT EXISTS (SELECT 1 FROM s1.main.dim_remote d WHERE d.tenant_id = f.tenant_id AND d.tier_name = 'tier_gold');
+----
+50.0
+
+# ===========================================================================
+# BUG-4: GROUP BY ROLLUP / CUBE / GROUPING SETS (AGGREGATE_STATE safety)
+# ===========================================================================
+
+# 4a: Multi-shard ROLLUP on DECIMAL(18,4) and DECIMAL(9,2) must NOT divide by 10^s!
+query TTRR
+SELECT region, category, SUM(dec_amount), SUM(dec_small)
+FROM main.all_facts
+GROUP BY ROLLUP(region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	books	190.5000	55.25
+R1	toys	45.2500	30.50
+R1	NULL	235.7500	85.75
+R2	books	80.0000	40.00
+R2	toys	60.0000	25.00
+R2	NULL	140.0000	65.00
+NULL	NULL	375.7500	150.75
+
+# 4b: Multi-shard ROLLUP with SUM FILTER (WHERE is_active) on DECIMAL(18,4)
+query TTR
+SELECT region, category, SUM(dec_amount) FILTER (WHERE is_active)
+FROM main.all_facts
+GROUP BY ROLLUP(region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	books	190.5000
+R1	toys	20.0000
+R1	NULL	210.5000
+R2	books	80.0000
+R2	toys	NULL
+R2	NULL	80.0000
+NULL	NULL	290.5000
+
+# 4c: Single-shard ROLLUP on DECIMAL(18,4) must NOT divide by 10^4!
+query TTR
+SELECT region, category, SUM(dec_amount)
+FROM s1.main.facts_s1
+GROUP BY ROLLUP(region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	books	150.5000
+R1	toys	25.2500
+R1	NULL	175.7500
+R2	toys	NULL
+R2	NULL	NULL
+NULL	NULL	175.7500
+
+# 4d: Multi-shard & single-shard CUBE with AVG(amount) (previously crashed: DOUBLE -> AGGREGATE_STATE)
+query TTR
+SELECT region, category, ROUND(AVG(amount), 4)
+FROM main.all_facts
+GROUP BY CUBE(region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	books	63.5
+R1	toys	22.625
+R1	NULL	47.15
+R2	books	80.0
+R2	toys	60.0
+R2	NULL	70.0
+NULL	books	67.625
+NULL	toys	35.0833
+NULL	NULL	53.6786
+
+query TTR
+SELECT region, category, ROUND(AVG(amount), 4)
+FROM s1.main.facts_s1
+GROUP BY CUBE(region, category)
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	books	75.25
+R1	toys	25.25
+R1	NULL	58.5833
+R2	toys	NULL
+R2	NULL	NULL
+NULL	books	75.25
+NULL	toys	25.25
+NULL	NULL	58.5833
+
+# 4e: Single-shard ROLLUP with STDDEV(amount)
+query TTR
+SELECT category, is_active::VARCHAR, ROUND(STDDEV(amount), 4)
+FROM s1.main.facts_s1
+GROUP BY ROLLUP(category, is_active)
+ORDER BY category NULLS LAST, is_active NULLS LAST;
+----
+books	true	35.7089
+books	NULL	35.7089
+toys	false	NULL
+toys	true	NULL
+toys	NULL	NULL
+NULL	NULL	38.3082
+
+# 4f: Multi-shard GROUPING SETS with MIN(DATE), MAX(TIMESTAMP), MIN(UUID), MAX(BLOB)
+query TTTTTT
+SELECT region, category, MIN(event_dt)::VARCHAR, MAX(event_ts)::VARCHAR, MIN(uuid_val)::VARCHAR, hex(MAX(blob_val))
+FROM main.all_facts
+GROUP BY GROUPING SETS ((region), (category), ())
+ORDER BY region NULLS LAST, category NULLS LAST;
+----
+R1	NULL	2024-01-01	2024-04-01 10:00:00	00000000-0000-0000-0000-000000000001	0809
+R2	NULL	2024-01-04	2024-03-01 10:00:00	00000000-0000-0000-0000-000000000004	0708
+NULL	books	2024-01-01	2024-03-01 10:00:00	00000000-0000-0000-0000-000000000001	0708
+NULL	toys	2024-01-02	2024-04-01 10:00:00	00000000-0000-0000-0000-000000000002	0809
+NULL	NULL	2024-01-01	2024-04-01 10:00:00	00000000-0000-0000-0000-000000000001	0809
+
+# ===========================================================================
+# BUG-11a: SIMILAR TO / regexp_full_match (VARCHAR vs BLOB) & residual table_filters
+# ===========================================================================
+
+query I
+SELECT COUNT(*)::BIGINT FROM main.all_facts WHERE note SIMILAR TO 'note_(1|2)';
+----
+4
+
+query I
+SELECT COUNT(*)::BIGINT FROM s1.main.facts_s1 WHERE note SIMILAR TO 'note_(1|2)';
+----
+2
+
+query I
+SELECT COUNT(*)::BIGINT FROM main.all_facts WHERE regexp_full_match(note, 'note_(1|2)');
+----
+4
+
+# Filtered column `note` NOT projected in output (tests residual LogicalFilter column retention!)
+query I
+SELECT fact_id FROM s1.main.facts_s1 WHERE note SIMILAR TO 'note_(1|2)' ORDER BY fact_id;
+----
+1001
+1002
+
+# Unicode SIMILAR TO across shards
+query I
+SELECT fact_id FROM main.all_facts WHERE note SIMILAR TO '🦆.*' ORDER BY fact_id;
+----
+1004
+4001
+
+# ===========================================================================
+# BUG-11b: NDV Guard on BOUND_CAST (BIGINT) & Pure COUNT(DISTINCT u)
+# ===========================================================================
+
+# Pure COUNT(DISTINCT u) on INTEGER -> must NOT push GROUP BY u to shards!
+query TT
+EXPLAIN SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_int;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query I
+SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_int;
+----
+300000
+
+# Pure COUNT(DISTINCT u) on BIGINT (CompressedMaterialization CAST) -> must NOT push GROUP BY to shards!
+query TT
+EXPLAIN SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_bigint;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query I
+SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_bigint;
+----
+300000
+
+# Pure COUNT(DISTINCT u) on VARCHAR -> must NOT push GROUP BY to shards!
+query TT
+EXPLAIN SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_str;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query I
+SELECT COUNT(DISTINCT u)::BIGINT FROM main.v_hc_str;
+----
+300000
+
+# Grouped pure COUNT(DISTINCT u) on BIGINT -> must NOT push GROUP BY to shards!
+query TT
+EXPLAIN SELECT grp, COUNT(DISTINCT u)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query II
+SELECT grp, COUNT(DISTINCT u)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+0	60000
+1	60000
+2	60000
+3	60000
+4	60000
+
+# Mixed COUNT(DISTINCT u), COUNT(*) on BIGINT (CTE path + BOUND_CAST) -> must NOT push GROUP BY to shards!
+query TT
+EXPLAIN SELECT COUNT(DISTINCT u)::BIGINT, COUNT(*)::BIGINT FROM main.v_hc_bigint;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query II
+SELECT COUNT(DISTINCT u)::BIGINT, COUNT(*)::BIGINT FROM main.v_hc_bigint;
+----
+300000	300000
+
+# Grouped mixed COUNT(DISTINCT u), COUNT(*) on BIGINT (CTE path + BOUND_CAST)
+query TT
+EXPLAIN SELECT grp, COUNT(DISTINCT u)::BIGINT, COUNT(*)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+physical_plan	<!REGEX>:(?s).*GROUP BY.*
+
+query III
+SELECT grp, COUNT(DISTINCT u)::BIGINT, COUNT(*)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+0	60000	60000
+1	60000	60000
+2	60000	60000
+3	60000	60000
+4	60000	60000
+
+# Low-cardinality GROUP BY grp on same BIGINT table MUST STILL push PARTIAL_AGG_PUSHDOWN!
+query TT
+EXPLAIN SELECT grp, COUNT(*)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query II
+SELECT grp, COUNT(*)::BIGINT FROM main.v_hc_bigint GROUP BY grp ORDER BY grp;
+----
+0	60000
+1	60000
+2	60000
+3	60000
+4	60000
+
+# ===========================================================================
+# BUG-11c: Nested UNION ALL Flattening
+# ===========================================================================
+
+# 11c-1: Partial-agg pushdown fires on all 4 shards of nested_facts!
+query TT
+EXPLAIN
+SELECT region, COUNT(*)::BIGINT, SUM(amount)
+FROM main.nested_facts
+GROUP BY region
+ORDER BY region;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query TIR
+SELECT region, COUNT(*)::BIGINT, SUM(amount)
+FROM main.nested_facts
+GROUP BY region
+ORDER BY region;
+----
+R1	5	235.75
+R2	3	140.0
+
+# 11c-2: Top-N pushdown fires on all 4 shards of nested_facts!
+query TT
+EXPLAIN
+SELECT fact_id, amount
+FROM main.nested_facts
+WHERE amount IS NOT NULL
+ORDER BY amount DESC, fact_id ASC
+LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*ORDER BY.*LIMIT 3.*ORDER BY.*LIMIT 3.*ORDER BY.*LIMIT 3.*ORDER BY.*LIMIT 3.*
+
+query IR
+SELECT fact_id, amount
+FROM main.nested_facts
+WHERE amount IS NOT NULL
+ORDER BY amount DESC, fact_id ASC
+LIMIT 3;
+----
+1001	100.5
+3001	80.0
+2002	60.0
+
+# 11c-3: Eager join partial-agg pushdown fires on nested_facts JOIN dim_local!
+query TT
+EXPLAIN
+SELECT d.dim_label, COUNT(*)::BIGINT, SUM(f.amount)
+FROM main.nested_facts f
+JOIN main.dim_local d ON f.dim_id = d.dim_id
+GROUP BY d.dim_label
+ORDER BY d.dim_label;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query TIR
+SELECT d.dim_label, COUNT(*)::BIGINT, SUM(f.amount)
+FROM main.nested_facts f
+JOIN main.dim_local d ON f.dim_id = d.dim_id
+GROUP BY d.dim_label
+ORDER BY d.dim_label;
+----
+D10	4	245.75
+D20	3	130.0
+
+# 11c-4: MeshParallelUnionScan fires on raw scan of nested_facts!
+query TT
+EXPLAIN
+SELECT fact_id, region FROM main.nested_facts;
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*
+
+# 11c-5: 3-level nested UNION ALL with empty branch pruning
+query TIR
+SELECT region, COUNT(*)::BIGINT, SUM(amount)
+FROM (
+    SELECT * FROM (
+        SELECT * FROM s1.main.facts_s1 WHERE FALSE
+        UNION ALL
+        SELECT * FROM s2.main.facts_s2
+    ) a
+    UNION ALL
+    SELECT * FROM s3.main.facts_s3
+    UNION ALL
+    SELECT * FROM s4.main.facts_s4
+) u
+GROUP BY region
+ORDER BY region;
+----
+R1	2	60.0
+R2	2	140.0
+
+statement ok
+CALL mesh_down();

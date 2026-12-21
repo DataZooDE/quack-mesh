@@ -17,6 +17,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
@@ -47,6 +48,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <thread>
 
 namespace duckdb {
@@ -653,6 +655,55 @@ bool HasNamedParam(const CallArgsBindData &input, const char *name) {
 	return it != input.named_parameters.end() && !it->second.IsNull();
 }
 
+void ValidateNodeId(const string &node_id, const char *fn_name) {
+	if (node_id.empty() || node_id.size() > 128) {
+		throw InvalidInputException("%s: invalid node_id '%s' (must be 1..128 characters)", fn_name, node_id);
+	}
+	for (unsigned char c : node_id) {
+		const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+		                c == '_' || c == '-';
+		if (!ok) {
+			throw InvalidInputException(
+			    "%s: invalid node_id '%s' (allowed characters: A-Z, a-z, 0-9, '.', '_', '-')", fn_name, node_id);
+		}
+	}
+}
+
+void ValidateMeshUri(const string &uri, const char *fn_name, const char *param_name) {
+	string normalized = uri;
+	if (StringUtil::StartsWith(uri, "quacks:")) {
+		normalized = "quack:" + uri.substr(7);
+	} else if (!StringUtil::StartsWith(uri, "quack:")) {
+		throw InvalidInputException("%s: invalid %s URI '%s' (must start with 'quack:' or 'quacks:')", fn_name,
+		                            param_name, uri);
+	}
+	string host;
+	uint16_t port = 0;
+	string err;
+	if (!quack_mesh::ParseQuackHostPort(normalized, host, port, err)) {
+		throw InvalidInputException("%s: invalid %s URI '%s': %s", fn_name, param_name, uri, err);
+	}
+}
+
+void ValidatePubkeyArg(const string &pubkey, const char *fn_name) {
+	if (pubkey.empty()) {
+		throw InvalidInputException("%s: pubkey must not be empty", fn_name);
+	}
+	for (unsigned char c : pubkey) {
+		if (c <= 0x20 || c == 0x7F) {
+			throw InvalidInputException("%s: pubkey must not contain whitespace or control characters", fn_name);
+		}
+	}
+}
+
+void ValidateReadableFile(const string &path, const char *param_name) {
+	std::ifstream ifs(path);
+	if (!ifs.good()) {
+		throw InvalidInputException("MESH_TLS_CONFIG_MISSING: %s '%s' does not exist or is not readable", param_name,
+		                            path);
+	}
+}
+
 uint16_t InferPortFromUri(const string &uri, uint16_t fallback) {
 	const auto colon = uri.rfind(':');
 	if (colon == string::npos || colon + 1 >= uri.size()) {
@@ -721,7 +772,8 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		if (!state.initialized) {
-			throw InvalidInputException("mesh_discover: node is not initialized; run CALL mesh_up(...) first");
+			throw InvalidInputException(
+			    "MESH_NOT_READY: mesh_discover: node is not initialized; run CALL mesh_up(...) first");
 		}
 		if (state.dns_domain.empty() && state.tunnel_secret.empty() && !state.mdns_enabled) {
 			throw InvalidInputException(
@@ -951,6 +1003,18 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const string req_listen = GetStringParam(input, "listen");
 	const string req_advertise = GetStringParam(input, "advertise");
 	const string req_join = GetStringParam(input, "join");
+
+	// Upfront parameter validation BEFORE stopping gossip or mutating state (BUG-7 F6/F7/F14).
+	if (!req_node_id.empty()) {
+		ValidateNodeId(req_node_id, "mesh_up");
+	}
+	if (!req_listen.empty()) {
+		ValidateMeshUri(req_listen, "mesh_up", "listen");
+	}
+	if (!req_advertise.empty()) {
+		ValidateMeshUri(req_advertise, "mesh_up", "advertise");
+	}
+
 	const bool has_auth_mode_param = HasNamedParam(input, "auth_mode");
 	const string req_auth_mode =
 	    has_auth_mode_param ? GetStringParam(input, "auth_mode", "mesh_key")
@@ -973,6 +1037,16 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool has_tunnel_port_param = HasNamedParam(input, "tunnel_port");
 	const bool has_tunnel_remote_port_param = HasNamedParam(input, "tunnel_remote_port");
 	const bool has_mdns_param = HasNamedParam(input, "mdns");
+	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
+	const bool has_pull_interval_param = HasNamedParam(input, "pull_interval");
+
+	if (has_pull_interval_param) {
+		const int64_t raw_ms =
+		    IntervalToMs(input.named_parameters.at(Identifier("pull_interval")).GetValue<interval_t>());
+		if (raw_ms < 0) {
+			throw InvalidInputException("mesh_up: pull_interval must be >= 0");
+		}
+	}
 
 	string req_dns_domain;
 	if (has_dns_domain_param) {
@@ -1023,40 +1097,102 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool default_disable_ssl = ssl_cert.empty() && ssl_key.empty();
 	const bool req_disable_ssl = GetBoolParam(input, "disable_ssl", default_disable_ssl);
 
-	ResolveStateCatalog(context, state, req_catalog);
-	StopBackgroundGossipAgent(state);
-	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
-	const bool has_pull_interval_param = HasNamedParam(input, "pull_interval");
+	// Resolve target state_catalog into locals first (do NOT mutate state yet).
+	string target_catalog;
+	bool target_in_memory = true;
+	{
+		auto &db_mgr = DatabaseManager::Get(context);
+		string cat_req = req_catalog.empty() ? db_mgr.GetDefaultDatabase(context).GetIdentifierName() : req_catalog;
+		auto attached = db_mgr.GetDatabase(context, Identifier(cat_req));
+		if (!attached) {
+			throw InvalidInputException("quack_mesh: state_catalog '%s' is not attached", cat_req);
+		}
+		target_catalog = attached->GetName().GetIdentifierName();
+		target_in_memory = attached->GetStorageManager().InMemory();
+	}
 
-	const bool loaded = LoadStateFromSql(context, state);
+	bool was_initialized = false;
+	string prev_state_catalog;
+	string prev_node_id;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		was_initialized = state.initialized;
+		prev_state_catalog = state.state_catalog;
+		prev_node_id = state.node_id;
+	}
+	if (was_initialized && prev_state_catalog == target_catalog && !req_node_id.empty() &&
+	    req_node_id != prev_node_id) {
+		throw InvalidInputException("mesh_up: catalog '%s' is already initialized as node '%s'", target_catalog,
+		                            prev_node_id);
+	}
 
-	// Compute effective flat-DNS settings and validate fail-closed BEFORE mutating identity/config on disk.
-	string eff_dns_domain = has_dns_domain_param ? req_dns_domain : (loaded ? state.dns_domain : "");
-	uint16_t eff_dns_port = loaded ? state.dns_port : 9494;
+	// Read-only peek of persisted config so ALL validation runs BEFORE stopping gossip or mutating state.
+	MeshPersistedConfigPreview persisted;
+	const bool has_persisted = PeekPersistedConfig(context, target_catalog, persisted);
+	if (has_persisted) {
+		if (!req_node_id.empty() && req_node_id != persisted.node_id) {
+			throw InvalidInputException("mesh_up: catalog '%s' is already initialized as node '%s'", target_catalog,
+			                            persisted.node_id);
+		}
+	} else if (req_node_id.empty()) {
+		throw InvalidInputException(
+		    "mesh_up: no existing _quack_mesh.config in catalog '%s'; pass node_id and advertise to bootstrap",
+		    target_catalog);
+	}
+
+	// Compute ALL effective configuration values into locals and validate fail-closed BEFORE any mutation.
+	const string eff_listen = !req_listen.empty() ? req_listen : (has_persisted ? persisted.listen : "");
+	const string eff_advertise =
+	    !req_advertise.empty() ? req_advertise : (has_persisted ? persisted.advertise : eff_listen);
+	const string eff_ssl_cert = !ssl_cert.empty() ? ssl_cert : (has_persisted ? persisted.ssl_cert_file : "");
+	const string eff_ssl_key = !ssl_key.empty() ? ssl_key : (has_persisted ? persisted.ssl_key_file : "");
+	const string eff_ssl_ca = !ssl_ca.empty() ? ssl_ca : (has_persisted ? persisted.ssl_ca_file : "");
+	const bool eff_disable_ssl = (has_disable_ssl_param || !ssl_cert.empty() || !ssl_key.empty() || !has_persisted)
+	                                 ? req_disable_ssl
+	                                 : persisted.disable_ssl;
+
+	// BUG-7 (F6): Check TLS config against effective requested listen & disable_ssl AND verify files exist!
+	if (!eff_disable_ssl && !eff_listen.empty() && !req_host_managed_listener) {
+		if (eff_ssl_cert.empty() || eff_ssl_key.empty()) {
+			throw InvalidInputException(
+			    "MESH_TLS_CONFIG_MISSING: disable_ssl=false requires ssl_cert_file and ssl_key_file");
+		}
+		ValidateReadableFile(eff_ssl_cert, "ssl_cert_file");
+		ValidateReadableFile(eff_ssl_key, "ssl_key_file");
+	}
+	if (!eff_ssl_ca.empty()) {
+		ValidateReadableFile(eff_ssl_ca, "ssl_ca_file");
+	}
+
+	string eff_dns_domain = has_dns_domain_param ? req_dns_domain : (has_persisted ? persisted.dns_domain : "");
+	uint16_t eff_dns_port = has_persisted ? persisted.dns_port : 9494;
 	if (has_dns_port_param) {
 		eff_dns_port = static_cast<uint16_t>(req_dns_port);
-	} else if (!loaded || (has_dns_domain_param && eff_dns_port == 9494)) {
-		eff_dns_port = InferPortFromUri(req_listen.empty() ? state.listen : req_listen, eff_dns_port);
+	} else if (!has_persisted || (has_dns_domain_param && eff_dns_port == 9494)) {
+		eff_dns_port = InferPortFromUri(eff_listen, eff_dns_port);
 	}
-	string eff_dns_trust = has_dns_trust_param ? req_dns_trust : (loaded ? state.dns_trust : "auto");
-	bool eff_dns_srv = has_dns_srv_param ? req_dns_srv : (loaded ? state.dns_srv : false);
-	string eff_dns_srv_name = has_dns_srv_name_param ? req_dns_srv_name : (loaded ? state.dns_srv_name : "");
-	string eff_tunnel_secret = has_tunnel_secret_param ? req_tunnel_secret : (loaded ? state.tunnel_secret : "");
-	string eff_tunnel_tag = has_tunnel_tag_param ? req_tunnel_tag : (loaded ? state.tunnel_tag : "tag:quack-tunnel");
-	uint16_t eff_tunnel_port = loaded ? state.tunnel_port : 9494;
+	string eff_dns_trust = has_dns_trust_param ? req_dns_trust : (has_persisted ? persisted.dns_trust : "auto");
+	bool eff_dns_srv = has_dns_srv_param ? req_dns_srv : (has_persisted ? persisted.dns_srv : false);
+	string eff_dns_srv_name = has_dns_srv_name_param ? req_dns_srv_name : (has_persisted ? persisted.dns_srv_name : "");
+	string eff_tunnel_secret =
+	    has_tunnel_secret_param ? req_tunnel_secret : (has_persisted ? persisted.tunnel_secret : "");
+	string eff_tunnel_tag =
+	    has_tunnel_tag_param ? req_tunnel_tag : (has_persisted ? persisted.tunnel_tag : "tag:quack-tunnel");
+	uint16_t eff_tunnel_port = has_persisted ? persisted.tunnel_port : 9494;
 	if (has_tunnel_port_param) {
 		eff_tunnel_port = static_cast<uint16_t>(req_tunnel_port);
-	} else if (!loaded || (has_tunnel_secret_param && eff_tunnel_port == 9494)) {
-		eff_tunnel_port = InferPortFromUri(req_listen.empty() ? state.listen : req_listen, eff_tunnel_port);
+	} else if (!has_persisted || (has_tunnel_secret_param && eff_tunnel_port == 9494)) {
+		eff_tunnel_port = InferPortFromUri(eff_listen, eff_tunnel_port);
 	}
-	int32_t eff_tunnel_remote_port =
-	    has_tunnel_remote_port_param ? static_cast<int32_t>(req_tunnel_remote_port)
-	                                 : (loaded ? state.tunnel_remote_port : -1);
-	bool eff_mdns_enabled = has_mdns_param ? req_mdns : (loaded ? state.mdns_enabled : false);
-	string eff_cluster_token = has_cluster_token_param ? req_cluster_token : (loaded ? state.cluster_token : "");
-	string eff_auth_mode =
-	    (!req_node_id.empty() && (!loaded || has_auth_mode_param)) ? canonical_auth_mode
-	                                                               : (loaded ? state.auth_mode : canonical_auth_mode);
+	int32_t eff_tunnel_remote_port = has_tunnel_remote_port_param
+	                                     ? static_cast<int32_t>(req_tunnel_remote_port)
+	                                     : (has_persisted ? persisted.tunnel_remote_port : -1);
+	bool eff_mdns_enabled = has_mdns_param ? req_mdns : (has_persisted ? persisted.mdns_enabled : false);
+	string eff_cluster_token =
+	    has_cluster_token_param ? req_cluster_token : (has_persisted ? persisted.cluster_token : "");
+	string eff_auth_mode = (!req_node_id.empty() && (!has_persisted || has_auth_mode_param))
+	                           ? canonical_auth_mode
+	                           : (has_persisted ? persisted.auth_mode : canonical_auth_mode);
 	if (!has_dns_trust_param) {
 		// When explicitly switching auth_mode or cluster_token on an existing node without pinning dns_trust,
 		// re-derive the default trust mode cleanly instead of keeping a stale mode from an earlier mesh_up.
@@ -1078,106 +1214,108 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	ValidateFlatDnsTrust(eff_dns_domain, eff_tunnel_secret, eff_mdns_enabled, eff_auth_mode, eff_cluster_token,
 	                     eff_dns_trust);
 
-	// Fail closed BEFORE mutating state on disk if erpl_tunnel is requested but not loaded.
+	// Fail closed BEFORE stopping gossip or mutating state on disk if erpl_tunnel is requested but not loaded.
 	string eff_tunnel_backend;
 	if (!eff_tunnel_secret.empty()) {
 		EnsureErplTunnelLoaded(*context.db);
 		eff_tunnel_backend = GetTunnelSecretBackend(context, eff_tunnel_secret);
 	}
 
-	if (!ssl_cert.empty()) {
-		state.ssl_cert_file = ssl_cert;
-	}
-	if (!ssl_key.empty()) {
-		state.ssl_key_file = ssl_key;
-	}
-	if (!ssl_ca.empty()) {
-		state.ssl_ca_file = ssl_ca;
-	}
-	if (has_disable_ssl_param || !ssl_cert.empty() || !ssl_key.empty() || !loaded) {
-		state.disable_ssl = req_disable_ssl;
-	}
-	if (!state.disable_ssl && !state.listen.empty() && !req_host_managed_listener &&
-	    (state.ssl_cert_file.empty() || state.ssl_key_file.empty())) {
-		throw InvalidInputException(
-		    "MESH_TLS_CONFIG_MISSING: disable_ssl=false requires ssl_cert_file and ssl_key_file");
-	}
-	if (!state.ssl_ca_file.empty()) {
-		if (!Settings::Get<LockConfigurationSetting>(*context.db)) {
-			EnsureQuackExtensionLoaded(*context.db);
-			Connection ca_conn(*context.db);
-			InvokeMeshHostConnectionMarker(state, ca_conn);
-			ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
-			              "; SET GLOBAL enable_server_cert_verification = true;");
-		}
-		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
-		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
-	}
-	state.started_at_ms = NowEpochMs();
-	const bool has_paired_links = std::any_of(state.links.begin(), state.links.end(),
-	                                          [](const auto &kv) { return kv.second.source == "paired"; });
-	const bool has_flat_discovery = !eff_dns_domain.empty() || !eff_tunnel_secret.empty() || eff_mdns_enabled;
-	if (has_pull_interval_param) {
-		const int64_t raw_ms = IntervalToMs(input.named_parameters.at(Identifier("pull_interval")).GetValue<interval_t>());
-		state.pull_interval_ms = raw_ms <= 0 ? 0 : std::max<int64_t>(200, raw_ms);
-	} else if (has_flat_discovery && !has_paired_links) {
-		// Standard/provider-native discovery modes default to 0s idle gossip (0 bytes/sec).
-		state.pull_interval_ms = 0;
-	} else if (!loaded && state.pull_interval_ms <= 0) {
-		state.pull_interval_ms = 5000;
-	} else if (loaded && !has_flat_discovery && state.pull_interval_ms <= 0) {
-		state.pull_interval_ms = 5000;
-	}
+	// All validation succeeded! Now stop gossip and perform transactional startup/reconfiguration.
+	StopBackgroundGossipAgent(state);
 
-	const bool dns_config_changed =
-	    (state.dns_domain != eff_dns_domain) || (state.dns_trust != eff_dns_trust);
-	state.dns_domain = std::move(eff_dns_domain);
-	state.dns_port = eff_dns_port;
-	state.dns_trust = std::move(eff_dns_trust);
-	state.dns_srv = eff_dns_srv;
-	state.dns_srv_name = std::move(eff_dns_srv_name);
-	state.tunnel_secret = std::move(eff_tunnel_secret);
-	state.tunnel_tag = std::move(eff_tunnel_tag);
-	state.tunnel_port = eff_tunnel_port;
-	state.tunnel_remote_port = eff_tunnel_remote_port;
-	state.tunnel_backend = std::move(eff_tunnel_backend);
-	state.mdns_enabled = eff_mdns_enabled;
-	state.host_managed_listener = req_host_managed_listener;
-	state.host_managed_export = req_host_managed_export;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		RefreshLazyDiscoveryFlagLocked(state);
-	}
-	state.cluster_token = std::move(eff_cluster_token);
-	if (dns_config_changed) {
-		ClearDnsCache(state);
-	}
+	bool wrote_config = false;
+	const bool is_fresh_bootstrap = !has_persisted;
+	try {
+		state.state_catalog = target_catalog;
+		state.state_in_memory = target_in_memory;
+		const bool loaded = has_persisted ? LoadStateFromSql(context, state) : false;
 
-	if (req_node_id.empty()) {
-		// Zero-arg restart recovery: CALL mesh_up()
-		if (!loaded) {
-			throw InvalidInputException(
-			    "mesh_up: no existing _quack_mesh.config in catalog '%s'; pass node_id and advertise to bootstrap",
-			    state.state_catalog);
+		state.ssl_cert_file = eff_ssl_cert;
+		state.ssl_key_file = eff_ssl_key;
+		state.ssl_ca_file = eff_ssl_ca;
+		state.disable_ssl = eff_disable_ssl;
+
+		if (!state.ssl_ca_file.empty()) {
+			if (!Settings::Get<LockConfigurationSetting>(*context.db)) {
+				EnsureQuackExtensionLoaded(*context.db);
+				Connection ca_conn(*context.db);
+				InvokeMeshHostConnectionMarker(state, ca_conn);
+				ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
+				              "; SET GLOBAL enable_server_cert_verification = true;");
+			}
+			setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
+			setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
 		}
-		if (!req_listen.empty()) {
-			state.listen = req_listen;
+		state.started_at_ms = NowEpochMs();
+		const bool has_paired_links = std::any_of(state.links.begin(), state.links.end(),
+		                                          [](const auto &kv) { return kv.second.source == "paired"; });
+		const bool has_flat_discovery = !eff_dns_domain.empty() || !eff_tunnel_secret.empty() || eff_mdns_enabled;
+		if (has_pull_interval_param) {
+			const int64_t raw_ms =
+			    IntervalToMs(input.named_parameters.at(Identifier("pull_interval")).GetValue<interval_t>());
+			state.pull_interval_ms = raw_ms <= 0 ? 0 : std::max<int64_t>(200, raw_ms);
+		} else if (has_flat_discovery && !has_paired_links) {
+			// Standard/provider-native discovery modes default to 0s idle gossip (0 bytes/sec).
+			state.pull_interval_ms = 0;
+		} else if (!loaded && state.pull_interval_ms <= 0) {
+			state.pull_interval_ms = 5000;
+		} else if (loaded && !has_flat_discovery && state.pull_interval_ms <= 0) {
+			state.pull_interval_ms = 5000;
 		}
-		if (!req_advertise.empty()) {
-			state.advertise = req_advertise;
+
+		const bool dns_config_changed =
+		    (state.dns_domain != eff_dns_domain) || (state.dns_trust != eff_dns_trust);
+		state.dns_domain = std::move(eff_dns_domain);
+		state.dns_port = eff_dns_port;
+		state.dns_trust = std::move(eff_dns_trust);
+		state.dns_srv = eff_dns_srv;
+		state.dns_srv_name = std::move(eff_dns_srv_name);
+		state.tunnel_secret = std::move(eff_tunnel_secret);
+		state.tunnel_tag = std::move(eff_tunnel_tag);
+		state.tunnel_port = eff_tunnel_port;
+		state.tunnel_remote_port = eff_tunnel_remote_port;
+		state.tunnel_backend = std::move(eff_tunnel_backend);
+		state.mdns_enabled = eff_mdns_enabled;
+		state.host_managed_listener = req_host_managed_listener;
+		state.host_managed_export = req_host_managed_export;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			RefreshLazyDiscoveryFlagLocked(state);
 		}
-		if (has_dns_domain_param || has_dns_port_param || has_dns_trust_param || has_dns_srv_param ||
-		    has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param || has_tunnel_tag_param ||
-		    has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param) {
-			PersistConfigRow(*context.db, state, NowEpochMs());
+		state.cluster_token = std::move(eff_cluster_token);
+		if (dns_config_changed) {
+			ClearDnsCache(state);
 		}
-		if (has_cluster_token_param || has_dns_trust_param) {
-			PersistClusterTokenSecret(context, state);
-		}
-	} else {
-		if (loaded && state.node_id == req_node_id) {
+
+		if (req_node_id.empty()) {
+			// Zero-arg restart recovery: CALL mesh_up()
 			if (!req_listen.empty()) {
-				if (!state.host_managed_listener && state.serving && (req_listen != state.listen || !ssl_cert.empty())) {
+				if (!state.host_managed_listener && state.serving &&
+				    (req_listen != state.listen || !ssl_cert.empty())) {
+					StopQuackListener(*context.db, state);
+				}
+				state.listen = req_listen;
+			}
+			if (!req_advertise.empty()) {
+				state.advertise = req_advertise;
+			}
+			if (!state.listen.empty() && !state.host_managed_listener) {
+				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+			}
+			if (has_dns_domain_param || has_dns_port_param || has_dns_trust_param || has_dns_srv_param ||
+			    has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param || has_tunnel_tag_param ||
+			    has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param || !req_listen.empty() ||
+			    !req_advertise.empty()) {
+				PersistConfigRow(*context.db, state, NowEpochMs());
+			}
+			if (has_cluster_token_param || has_dns_trust_param) {
+				PersistClusterTokenSecret(context, state);
+			}
+		} else if (loaded && state.node_id == req_node_id) {
+			if (!req_listen.empty()) {
+				if (!state.host_managed_listener && state.serving &&
+				    (req_listen != state.listen || !ssl_cert.empty())) {
 					StopQuackListener(*context.db, state);
 				}
 				state.listen = req_listen;
@@ -1188,22 +1326,28 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			if (has_auth_mode_param) {
 				state.auth_mode = canonical_auth_mode;
 			}
+			if (!state.listen.empty() && !state.host_managed_listener) {
+				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+			}
 			PersistClusterTokenSecret(context, state);
 			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
-			if (loaded && state.node_id != req_node_id) {
-				throw InvalidInputException("mesh_up: catalog '%s' is already initialized as node '%s'",
-				                            state.state_catalog, state.node_id);
+			// BUG-7 (F2): On initial bootstrap, bind Quack listener BEFORE persisting _quack_mesh.config
+			// or setting state.initialized = true so port-in-use errors never brick the database!
+			state.listen = eff_listen;
+			if (!state.listen.empty() && !state.host_managed_listener) {
+				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
 			}
-			EnsureMeshSchema(*context.db, state);
+
 			string err;
 			auto gen_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 			if (!quack_mesh::GenerateEd25519KeyPair(*gen_keys, err)) {
 				throw InternalException("mesh_up: Ed25519 keygen failed: %s", err);
 			}
+			EnsureMeshSchema(*context.db, state);
 			state.node_id = req_node_id;
-			state.listen = req_listen;
-			state.advertise = req_advertise.empty() ? req_listen : req_advertise;
+			state.listen = eff_listen;
+			state.advertise = eff_advertise;
 			state.epoch = 1;
 			state.lsa_seq = 0;
 			state.auth_mode = canonical_auth_mode;
@@ -1215,97 +1359,138 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			PersistIdentitySecret(context, state);
 			PersistClusterTokenSecret(context, state);
 			PersistConfigRow(*context.db, state, NowEpochMs());
+			wrote_config = true;
 			state.initialized = true;
 		}
-	}
 
-	EnsureMeshSchema(*context.db, state);
-	PublishSelfLsa(*context.db, state);
+		EnsureMeshSchema(*context.db, state);
+		PublishSelfLsa(*context.db, state);
 
-	if (!state.listen.empty()) {
-		if (!state.host_managed_listener) {
-			StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
-		}
-		// Auto-export local Quack listener via erpl_tunnel when tunnel_secret is configured.
-		if (!state.tunnel_secret.empty() && !state.host_managed_export) {
-			string lhost = "127.0.0.1";
-			uint16_t lport = state.tunnel_port;
-			string perr;
-			if (quack_mesh::ParseQuackHostPort(state.listen, lhost, lport, perr)) {
-				if (lhost == "0.0.0.0" || lhost == "::" || lhost.empty()) {
-					lhost = "127.0.0.1";
-				}
-			}
-			const int32_t exp_remote_port =
-			    state.tunnel_remote_port >= 0 ? state.tunnel_remote_port : static_cast<int32_t>(lport);
-			auto exp = ExportViaTunnel(*context.db, state, state.tunnel_secret, state.tunnel_backend, lhost, lport,
-			                           exp_remote_port);
-			state.tunnel_self_ip = exp.self_mesh_ip;
-			if (req_advertise.empty() && !exp.advertise_uri.empty()) {
-				state.advertise = exp.advertise_uri;
-				PersistConfigRow(*context.db, state, NowEpochMs());
-				// Re-publish self LSA with the tunnel mesh advertise URI instead of 127.0.0.1.
-				PublishSelfLsa(*context.db, state);
-			}
-		}
-	}
-
-	// Re-open persisted via_tunnel links transparently on restart (including client-only listen := '' hubs).
-	{
-		vector<MeshPeerLink> snapshot;
-		{
-			std::lock_guard<std::mutex> guard(state.mu);
-			for (const auto &kv : state.links) {
-				snapshot.push_back(kv.second);
-			}
-		}
-		for (const auto &link : snapshot) {
-			MeshPeerLink updated = link;
-			if (!link.via_tunnel.empty() && !link.remote_uri.empty()) {
-				try {
-					string rhost;
-					uint16_t rport = 0;
-					string perr;
-					if (quack_mesh::ParseQuackHostPort(link.remote_uri, rhost, rport, perr)) {
-						auto imp = EnsureImportTunnel(*context.db, state, link.peer_id, link.via_tunnel, rhost, rport);
-						std::lock_guard<std::mutex> guard(state.mu);
-						auto it = state.links.find(link.peer_id);
-						if (it != state.links.end()) {
-							it->second.uri = imp.local_uri;
-							it->second.tunnel_id = imp.tunnel_id;
-							it->second.disable_ssl = true;
-							it->second.has_disable_ssl_override = true;
-							updated = it->second;
-						}
+		if (!state.listen.empty()) {
+			// Auto-export local Quack listener via erpl_tunnel when tunnel_secret is configured.
+			if (!state.tunnel_secret.empty() && !state.host_managed_export) {
+				string lhost = "127.0.0.1";
+				uint16_t lport = state.tunnel_port;
+				string perr;
+				if (quack_mesh::ParseQuackHostPort(state.listen, lhost, lport, perr)) {
+					if (lhost == "0.0.0.0" || lhost == "::" || lhost.empty()) {
+						lhost = "127.0.0.1";
 					}
-				} catch (...) {
-					// Best-effort on startup; mesh_doctor() reports tunnel health.
+				}
+				const int32_t exp_remote_port =
+				    state.tunnel_remote_port >= 0 ? state.tunnel_remote_port : static_cast<int32_t>(lport);
+				auto exp = ExportViaTunnel(*context.db, state, state.tunnel_secret, state.tunnel_backend, lhost, lport,
+				                           exp_remote_port);
+				state.tunnel_self_ip = exp.self_mesh_ip;
+				if (req_advertise.empty() && !exp.advertise_uri.empty()) {
+					state.advertise = exp.advertise_uri;
+					PersistConfigRow(*context.db, state, NowEpochMs());
+					// Re-publish self LSA with the tunnel mesh advertise URI instead of 127.0.0.1.
+					PublishSelfLsa(*context.db, state);
 				}
 			}
-			if (!state.listen.empty()) {
-				PersistPeerSecrets(context, state, updated);
+		}
+
+		// Re-open persisted via_tunnel links transparently on restart (including client-only listen := '' hubs).
+		{
+			vector<MeshPeerLink> snapshot;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				for (const auto &kv : state.links) {
+					snapshot.push_back(kv.second);
+				}
+			}
+			for (const auto &link : snapshot) {
+				MeshPeerLink updated = link;
+				if (!link.via_tunnel.empty() && !link.remote_uri.empty()) {
+					try {
+						string rhost;
+						uint16_t rport = 0;
+						string perr;
+						if (quack_mesh::ParseQuackHostPort(link.remote_uri, rhost, rport, perr)) {
+							auto imp =
+							    EnsureImportTunnel(*context.db, state, link.peer_id, link.via_tunnel, rhost, rport);
+							std::lock_guard<std::mutex> guard(state.mu);
+							auto it = state.links.find(link.peer_id);
+							if (it != state.links.end()) {
+								it->second.uri = imp.local_uri;
+								it->second.tunnel_id = imp.tunnel_id;
+								it->second.disable_ssl = true;
+								it->second.has_disable_ssl_override = true;
+								updated = it->second;
+							}
+						}
+					} catch (...) {
+						// Best-effort on startup; mesh_doctor() reports tunnel health.
+					}
+				}
+				if (!state.listen.empty()) {
+					PersistPeerSecrets(context, state, updated);
+				}
 			}
 		}
-	}
 
-	if (state.mdns_enabled) {
-		StartMdnsService(state);
-	}
-
-	if (!req_join.empty()) {
-		PerformJoin(context, state, req_join, 30000);
-	}
-
-	if (state.dns_srv && !state.dns_domain.empty()) {
-		try {
-			RunSrvDiscovery(*context.db, state);
-		} catch (...) {
-			// Best-effort on startup; peers may still be booting.
+		if (state.mdns_enabled) {
+			StartMdnsService(state);
 		}
-	}
 
-	SyncAttachedPeerCatalogs(*context.db, state);
-	StartBackgroundGossipAgent(*context.db, state);
+		if (!req_join.empty()) {
+			PerformJoin(context, state, req_join, 30000);
+		}
+
+		if (state.dns_srv && !state.dns_domain.empty()) {
+			try {
+				RunSrvDiscovery(*context.db, state);
+			} catch (...) {
+				// Best-effort on startup; peers may still be booting.
+			}
+		}
+
+		SyncAttachedPeerCatalogs(*context.db, state);
+		StartBackgroundGossipAgent(*context.db, state);
+	} catch (...) {
+		if (is_fresh_bootstrap) {
+			StopMdnsService(state);
+			CloseAllManagedTunnels(*context.db, state);
+			if (!state.host_managed_listener) {
+				StopQuackListener(*context.db, state);
+			}
+			if (wrote_config) {
+				ClearConfigRow(*context.db, state);
+			}
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.initialized = false;
+			state.serving = false;
+			state.host_managed_listener = false;
+			state.host_managed_export = false;
+			state.node_id.clear();
+			state.listen.clear();
+			state.advertise.clear();
+			state.identity_keys.reset();
+			state.prev_identity_keys_history.clear();
+			state.identity_pubkey_b64.clear();
+			state.prev_identity_pubkey_b64.clear();
+			state.key_rotation_sig.clear();
+			state.key_rotation_chain.clear();
+			state.identity_fingerprint.clear();
+			state.links.clear();
+			state.lsdb.clear();
+			state.has_lazy_discovery.store(false, std::memory_order_release);
+		} else if (!was_initialized) {
+			StopMdnsService(state);
+			if (!state.host_managed_listener) {
+				StopQuackListener(*context.db, state);
+			}
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.initialized = false;
+		} else {
+			// Running node failed reconfiguration — keep gossip alive.
+			if (state.initialized) {
+				StartBackgroundGossipAgent(*context.db, state);
+			}
+		}
+		throw;
+	}
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(state.node_id), Value("UP"), Value(state.identity_pubkey_b64),
@@ -1358,7 +1543,8 @@ unique_ptr<GlobalTableFunctionState> MeshInviteInit(ClientContext &context, Tabl
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_invite: node is not initialized; run CALL mesh_up(...) first");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_invite: node is not initialized; run CALL mesh_up(...) first");
 	}
 
 	int64_t ttl_ms = 15LL * 60LL * 1000LL;
@@ -1446,19 +1632,26 @@ unique_ptr<GlobalTableFunctionState> MeshJoinInit(ClientContext &context, TableF
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_join: node is not initialized; run CALL mesh_up(...) first");
+		throw InvalidInputException("MESH_NOT_READY: mesh_join: node is not initialized; run CALL mesh_up(...) first");
 	}
 	if (input.inputs.empty() || input.inputs[0].IsNull()) {
 		throw InvalidInputException("mesh_join: token argument is required");
+	}
+	const string token_str = input.inputs[0].ToString();
+	if (token_str.empty()) {
+		throw InvalidInputException("mesh_join: token argument must not be empty");
 	}
 	int64_t timeout_ms = 30000;
 	auto to_it = input.named_parameters.find(Identifier("timeout_ms"));
 	if (to_it != input.named_parameters.end() && !to_it->second.IsNull()) {
 		timeout_ms = to_it->second.GetValue<int64_t>();
+		if (timeout_ms < 0) {
+			throw InvalidInputException("mesh_join: timeout_ms must be >= 0");
+		}
 	}
 
 	const string via_tunnel = GetStringParam(input, "via_tunnel");
-	PerformJoin(context, state, input.inputs[0].ToString(), timeout_ms, via_tunnel);
+	PerformJoin(context, state, token_str, timeout_ms, via_tunnel);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(state.node_id), Value("APPROVED")});
@@ -1502,9 +1695,16 @@ unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, Tab
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_approve: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_approve: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_approve: node_id argument is required");
 	}
 	const string target_id = input.inputs[0].ToString();
+	if (target_id.empty()) {
+		throw InvalidInputException("mesh_approve: node_id argument must not be empty");
+	}
 
 	MeshPendingPeer approved;
 	MeshPeerLink link;
@@ -1558,9 +1758,16 @@ unique_ptr<GlobalTableFunctionState> MeshRejectInit(ClientContext &context, Tabl
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_reject: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_reject: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_reject: node_id argument is required");
 	}
 	const string target_id = input.inputs[0].ToString();
+	if (target_id.empty()) {
+		throw InvalidInputException("mesh_reject: node_id argument must not be empty");
+	}
 
 	MeshPendingPeer rejected;
 	{
@@ -1594,13 +1801,23 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_link_add: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_link_add: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.size() < 3 || input.inputs[0].IsNull() || input.inputs[1].IsNull() || input.inputs[2].IsNull()) {
+		throw InvalidInputException("mesh_link_add: peer_id, uri, and pubkey arguments must not be NULL");
 	}
 
 	MeshPeerLink link;
 	link.peer_id = input.inputs[0].ToString();
 	link.uri = input.inputs[1].ToString();
 	link.pubkey = input.inputs[2].ToString();
+	ValidateNodeId(link.peer_id, "mesh_link_add");
+	if (link.peer_id == state.node_id) {
+		throw InvalidInputException("mesh_link_add: cannot add link to self ('%s')", state.node_id);
+	}
+	ValidateMeshUri(link.uri, "mesh_link_add", "uri");
+	ValidatePubkeyArg(link.pubkey, "mesh_link_add");
 	link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(link.peer_id);
 	link.state = "UP";
 	{
@@ -1674,9 +1891,16 @@ unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, Ta
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_link_drop: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_link_drop: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_link_drop: peer_id argument is required");
 	}
 	const string peer_id = input.inputs[0].ToString();
+	if (peer_id.empty()) {
+		throw InvalidInputException("mesh_link_drop: peer_id argument must not be empty");
+	}
 	int64_t drop_tunnel_id = -1;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -1710,9 +1934,19 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_revoke: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_revoke: node is not initialized; run CALL mesh_up(...) first");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_revoke: node_id argument is required");
 	}
 	const string target_id = input.inputs[0].ToString();
+	if (target_id.empty()) {
+		throw InvalidInputException("mesh_revoke: node_id argument must not be empty");
+	}
+	if (target_id == state.node_id) {
+		throw InvalidInputException("mesh_revoke: cannot revoke self ('%s')", state.node_id);
+	}
 	const string reason = GetStringParam(input, "reason", "revoked");
 	const bool force = GetBoolParam(input, "force", false);
 	const int64_t now_ms = NowEpochMs();
@@ -1897,7 +2131,8 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_trace: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_trace: node is not initialized; run CALL mesh_up(...) first");
 	}
 	string qid;
 	if (!input.inputs.empty() && !input.inputs[0].IsNull()) {
@@ -2283,7 +2518,29 @@ string CollectLocalAvailableDataJson(ClientContext &context) {
 					return;
 				}
 				schema_entry.Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-					if (entry.type != CatalogType::TABLE_ENTRY && entry.type != CatalogType::VIEW_ENTRY) {
+					if (entry.internal) {
+						return;
+					}
+					if (entry.type == CatalogType::VIEW_ENTRY) {
+						auto &view = entry.Cast<ViewCatalogEntry>();
+						nlohmann::json cols = nlohmann::json::array();
+						auto col_info = view.GetColumnInfo();
+						if (col_info && !col_info->names.empty()) {
+							for (const auto &cname : col_info->names) {
+								cols.push_back(cname.GetIdentifierName());
+							}
+						} else {
+							for (const auto &alias : view.aliases) {
+								cols.push_back(alias.GetIdentifierName());
+							}
+						}
+						arr.push_back({{"schema", sname},
+						               {"table", view.name.GetIdentifierName()},
+						               {"type", "VIEW"},
+						               {"columns", std::move(cols)}});
+						return;
+					}
+					if (entry.type != CatalogType::TABLE_ENTRY) {
 						return;
 					}
 					auto &tbl = entry.Cast<TableCatalogEntry>();
@@ -2754,7 +3011,8 @@ unique_ptr<GlobalTableFunctionState> MeshReconcileInit(ClientContext &context, T
 
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_reconcile: node is not initialized (run CALL mesh_up)");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_reconcile: node is not initialized; run CALL mesh_up(...) first");
 	}
 
 	// Load desired_links & decisions outside state.mu.
@@ -2922,7 +3180,8 @@ unique_ptr<FunctionData> MeshRotateKeyBind(ClientContext &, TableFunctionBindInp
 unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, TableFunctionInitInput &) {
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_rotate_key: node is not initialized");
+		throw InvalidInputException(
+		    "MESH_NOT_READY: mesh_rotate_key: node is not initialized; run CALL mesh_up(...) first");
 	}
 	auto next_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 	string err;
@@ -2938,6 +3197,20 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 		    !quack_mesh::SignLsaRotation(state.node_id, new_pub_b64, state.identity_keys->private_key, rot_sig, err)) {
 			throw InternalException("mesh_rotate_key: rotation proof signing failed: %s", err);
 		}
+		// BUG-9: Retain bounded history of previous identity keypairs & signed rotation chain
+		// so simultaneous adjacent rotation and back-to-back double rotation never deadlock/isolate.
+		if (state.identity_keys) {
+			state.prev_identity_keys_history.push_back(state.identity_keys);
+			if (state.prev_identity_keys_history.size() > kMaxKeyRotationHistory) {
+				state.prev_identity_keys_history.erase(state.prev_identity_keys_history.begin());
+			}
+		}
+		if (!state.identity_pubkey_b64.empty() && !rot_sig.empty()) {
+			state.key_rotation_chain.push_back({state.identity_pubkey_b64, new_pub_b64, rot_sig});
+			if (state.key_rotation_chain.size() > kMaxKeyRotationHistory) {
+				state.key_rotation_chain.erase(state.key_rotation_chain.begin());
+			}
+		}
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
 		state.key_rotated_at_ms = NowEpochMs();
 		state.key_rotation_sig = std::move(rot_sig);
@@ -2948,6 +3221,7 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	PersistIdentitySecret(context, state);
 	PersistConfigRow(*context.db, state, NowEpochMs());
 	PublishSelfLsa(*context.db, state);
+	WakeBackgroundGossipAgent(state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
 	gs->rows.push_back({Value(state.node_id), Value(state.identity_pubkey_b64), Value(state.prev_identity_pubkey_b64),

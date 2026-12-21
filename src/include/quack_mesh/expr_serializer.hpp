@@ -18,6 +18,12 @@ using BindingMap = column_binding_map_t<BindingSqlInfo>;
 /// Returns true if `expr` contains any VOLATILE scalar or aggregate function (e.g., random(), uuid()).
 bool IsVolatileExpression(const Expression &expr);
 
+/// Returns true if `type` is an internal DuckDB aggregate state type (or contains one nested).
+bool ContainsAggregateStateType(const LogicalType &type);
+
+/// Returns true if `expr` (or any child expression) has an aggregate state type or exports aggregate state.
+bool ContainsAggregateState(const Expression &expr);
+
 /// Shared bound-expression -> SQL deparser using a ColumnBinding -> SQL identifier map.
 bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, string &sql_out);
 

@@ -325,3 +325,67 @@ TEST_CASE("LSDB propagates updated catalog_digest and stats_digest across sequen
 	REQUIRE_FALSE(VerifyLsaFields("shard_01", 1, 2, "[]", lsa2.catalog_digest, lsa1.stats_digest, shard_pk, "", sig,
 	                              shard_pk));
 }
+
+TEST_CASE("LSDB delta propagates string zone-map stats_digest invalidation across peers", "[lsdb][w4]") {
+	Lsdb lsdb;
+	Lsa shard_emea = MakeSampleLsa("shard_emea", 1, 1, "pk_emea");
+	shard_emea.stats_digest = "str_stats_emea_v1";
+	REQUIRE(lsdb.MergeLsa(shard_emea, 1000) == LsaMergeStatus::ACCEPTED);
+	const uint64_t rx1 = lsdb.HeadRxSeq();
+
+	// Inserting a new string region value bumps stats_digest + seq; delta since rx1 carries only the update.
+	Lsa shard_emea_v2 = shard_emea;
+	shard_emea_v2.seq = 2;
+	shard_emea_v2.stats_digest = "str_stats_emea_v2_with_apac";
+	REQUIRE(lsdb.MergeLsa(shard_emea_v2, 2000) == LsaMergeStatus::ACCEPTED);
+
+	auto deltas = lsdb.GetDeltasSince(rx1);
+	REQUIRE(deltas.size() == 1);
+	REQUIRE(deltas[0].node_id == "shard_emea");
+	REQUIRE(deltas[0].stats_digest == "str_stats_emea_v2_with_apac");
+}
+
+TEST_CASE("Chained back-to-back and simultaneous key rotation proofs verify cleanly and reject forgery",
+          "[lsdb][key_rotation]") {
+	Ed25519KeyPair a0, a1, a2, b0, b1, evil;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(a0, err));
+	REQUIRE(GenerateEd25519KeyPair(a1, err));
+	REQUIRE(GenerateEd25519KeyPair(a2, err));
+	REQUIRE(GenerateEd25519KeyPair(b0, err));
+	REQUIRE(GenerateEd25519KeyPair(b1, err));
+	REQUIRE(GenerateEd25519KeyPair(evil, err));
+
+	const std::string a0_pk = Base64UrlEncode(a0.public_key.data(), a0.public_key.size());
+	const std::string a1_pk = Base64UrlEncode(a1.public_key.data(), a1.public_key.size());
+	const std::string a2_pk = Base64UrlEncode(a2.public_key.data(), a2.public_key.size());
+	const std::string b0_pk = Base64UrlEncode(b0.public_key.data(), b0.public_key.size());
+	const std::string b1_pk = Base64UrlEncode(b1.public_key.data(), b1.public_key.size());
+	const std::string evil_pk = Base64UrlEncode(evil.public_key.data(), evil.public_key.size());
+
+	// Back-to-back double rotation on node_a: a0 -> a1 -> a2 before peer observes a1
+	std::string rot_a01, rot_a12, lsa_sig_a2;
+	REQUIRE(SignLsaRotation("node_a", a1_pk, a0.private_key, rot_a01, err));
+	REQUIRE(SignLsaRotation("node_a", a2_pk, a1.private_key, rot_a12, err));
+	REQUIRE(SignLsaFields("node_a", 1, 10, "[]", "cat", "st", a2_pk, a1_pk, a2.private_key, lsa_sig_a2, err));
+
+	// Peer knowing only a0 can cryptographically walk a0 -> a1 -> a2
+	REQUIRE(VerifyLsaFields("node_a", 1, 10, "[]", "cat", "st", a2_pk, a1_pk, lsa_sig_a2, a2_pk));
+	REQUIRE(VerifyLsaRotation("node_a", a1_pk, rot_a01, a0_pk));
+	REQUIRE(VerifyLsaRotation("node_a", a2_pk, rot_a12, a1_pk));
+
+	// Forged second hop a1 -> evil signed by evil (not a1) fails chain verification
+	std::string forged_rot;
+	REQUIRE(SignLsaRotation("node_a", evil_pk, evil.private_key, forged_rot, err));
+	REQUIRE_FALSE(VerifyLsaRotation("node_a", evil_pk, forged_rot, a1_pk));
+
+	// Simultaneous rotation on adjacent peer node_b: b0 -> b1 while node_a rotated a0 -> a1
+	std::string rot_b01, lsa_sig_b1;
+	REQUIRE(SignLsaRotation("node_b", b1_pk, b0.private_key, rot_b01, err));
+	REQUIRE(SignLsaFields("node_b", 1, 7, "[]", "cat", "st", b1_pk, b0_pk, b1.private_key, lsa_sig_b1, err));
+	REQUIRE(VerifyLsaFields("node_b", 1, 7, "[]", "cat", "st", b1_pk, b0_pk, lsa_sig_b1, b1_pk));
+	REQUIRE(VerifyLsaRotation("node_b", b1_pk, rot_b01, b0_pk));
+
+	// Cross-node replay of node_b's rotation proof for node_a fails
+	REQUIRE_FALSE(VerifyLsaRotation("node_a", b1_pk, rot_b01, b0_pk));
+}

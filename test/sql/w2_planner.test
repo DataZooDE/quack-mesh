@@ -1,0 +1,610 @@
+# name: test/sql/w2_planner.test
+# description: Wave 2 Red/Green TDD tests for W2 (Q7 CTE parallel pre-agg), W3 (SQL subquery flattening), W4 (mixed local+remote UNION ALL, unordered LIMIT, SELECT DISTINCT / UNION dedup, HAVING safety)
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+statement ok
+CREATE TABLE main.trips_s1 (
+    VendorID INTEGER,
+    tpep_pickup_datetime TIMESTAMP,
+    PULocationID INTEGER,
+    DOLocationID INTEGER,
+    payment_type INTEGER,
+    trip_distance DOUBLE,
+    fare_amount DOUBLE,
+    tip_amount DOUBLE,
+    total_amount DOUBLE,
+    note VARCHAR
+);
+
+statement ok
+CREATE TABLE main.trips_s2 AS SELECT * FROM main.trips_s1 WHERE FALSE;
+
+statement ok
+CREATE TABLE main.trips_local AS SELECT * FROM main.trips_s1 WHERE FALSE;
+
+statement ok
+INSERT INTO main.trips_s1 VALUES
+    (1, TIMESTAMP '2024-01-10 08:00:00', 132, 200, 1, 10.0, 40.0, 12.0, 52.0, 'JFK'),
+    (2, TIMESTAMP '2024-01-10 09:00:00', 132, 201, 1, 15.0, 60.0, 15.0, 75.0, 'JFK'),
+    (1, TIMESTAMP '2024-01-11 10:00:00', 138, 202, 2, 5.0, 20.0, 0.0, 20.0, 'LGA'),
+    (2, TIMESTAMP '2024-01-11 11:00:00', NULL, 203, 1, 3.0, 15.0, NULL, 15.0, 'NullPU');
+
+statement ok
+INSERT INTO main.trips_s2 VALUES
+    (1, TIMESTAMP '2024-02-05 12:00:00', 132, 204, 1, 20.0, 80.0, 20.0, 100.0, 'JFK'),
+    (2, TIMESTAMP '2024-02-05 13:00:00', 161, 205, 2, 8.0, 35.0, 5.0, 40.0, 'Midtown'),
+    (1, TIMESTAMP '2024-02-06 14:00:00', 999, 206, NULL, 12.0, 50.0, 12.0, 62.0, 'Unknown'),
+    (2, TIMESTAMP '2024-02-06 15:00:00', 138, 207, 1, 6.0, 25.0, 15.0, 75.0, 'LGA');
+
+statement ok
+INSERT INTO main.trips_local VALUES
+    (1, TIMESTAMP '2024-03-01 16:00:00', 161, 208, 3, 4.0, NULL, NULL, 10.0, 'Midtown'),
+    (2, TIMESTAMP '2024-03-01 17:00:00', 132, 209, 1, 25.0, 140.0, 20.0, 160.0, 'JFK'),
+    (1, TIMESTAMP '2024-03-02 18:00:00', 230, 210, 2, 9.0, 30.0, 11.0, 41.0, 'TimesSq');
+
+statement ok
+CREATE TABLE main.trips_empty AS SELECT * FROM main.trips_s1 WHERE FALSE;
+
+statement ok
+CREATE TABLE main.taxi_zones (LocationID INTEGER, Borough VARCHAR, Zone VARCHAR);
+
+statement ok
+INSERT INTO main.taxi_zones VALUES
+    (132, 'Queens', 'JFK Airport'),
+    (132, 'Queens', 'JFK Dup'),
+    (138, 'Queens', 'LaGuardia'),
+    (161, 'Manhattan', 'Midtown'),
+    (230, 'Manhattan', 'Times Square');
+
+statement ok
+ATTACH 'mesh:hub' AS s1 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS s2 (TYPE mesh);
+
+statement ok
+CREATE VIEW main.remote_trips AS
+SELECT * FROM s1.main.trips_s1
+UNION ALL
+SELECT * FROM s2.main.trips_s2;
+
+# Mixed local + remote UNION ALL (1 local DuckDB table + 2 remote MeshFragmentScans)
+statement ok
+CREATE VIEW main.mixed_trips AS
+SELECT * FROM main.trips_local
+UNION ALL
+SELECT * FROM s1.main.trips_s1
+UNION ALL
+SELECT * FROM s2.main.trips_s2;
+
+# Remote UNION ALL including an empty shard
+statement ok
+CREATE VIEW main.remote_with_empty AS
+SELECT * FROM s1.main.trips_s1
+UNION ALL
+SELECT * FROM s2.main.trips_empty;
+
+# ===========================================================================
+# W2: Q7 CTE Parallel Pre-Agg Combiner (eliminates serial PhysicalCTE UNION)
+# ===========================================================================
+
+# Q7 shape: CTE body MUST have a Hash/PerfectHash Group By sink above UNION ALL
+# so PhysicalUnion runs all shards in parallel even with preserve_insertion_order=true!
+query TT
+EXPLAIN
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+physical_plan	<REGEX>:(?s).*CTE.*Group By.*Union.*PARTIAL_AGG_PUSHDOWN.*
+
+# Q7 exactness: NULL PULocationID, NULL payment_type, multiple filtered aggs + AVG + MIN + MAX
+query IIIRRRR
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT,
+       SUM(fare_amount) FILTER (WHERE tip_amount > 10),
+       AVG(tip_amount) FILTER (WHERE tip_amount > 10),
+       MIN(total_amount) FILTER (WHERE tip_amount > 10),
+       MAX(total_amount) FILTER (WHERE tip_amount > 10)
+FROM main.remote_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+1	2	4	205.0	15.5	52.0	100.0
+2	2	0	NULL	NULL	NULL	NULL
+NULL	1	1	50.0	12.0	62.0	62.0
+
+# Q7 with an empty shard + NULLs in distinct key
+query III
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_with_empty
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+1	1	2
+2	1	0
+
+# Q7 ungrouped with 0 surviving rows must return 0, 0 (never NULL!)
+query II
+SELECT COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_trips
+WHERE total_amount > 999999;
+----
+0	0
+
+# ===========================================================================
+# W3: Fragment SQL Subquery Flattening (zero redundant __proj/__f/__pagg/__topn wrappers)
+# ===========================================================================
+
+# Q4 Top-N fragment SQL is flat (no nested __proj or __topn subqueries!)
+query TT
+EXPLAIN
+SELECT tpep_pickup_datetime, PULocationID, total_amount
+FROM main.remote_trips
+ORDER BY total_amount DESC, DOLocationID ASC
+LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*AS __proj.*
+
+query TT
+EXPLAIN
+SELECT tpep_pickup_datetime, PULocationID, total_amount
+FROM main.remote_trips
+ORDER BY total_amount DESC, DOLocationID ASC
+LIMIT 3;
+----
+physical_plan	<!REGEX>:(?s).*AS __topn.*
+
+# Q7 partial-agg fragment SQL is flat (no nested __proj or __pagg subqueries!)
+query TT
+EXPLAIN
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_trips
+GROUP BY payment_type;
+----
+physical_plan	<!REGEX>:(?s).*AS __proj.*
+
+query TT
+EXPLAIN
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_trips
+GROUP BY payment_type;
+----
+physical_plan	<!REGEX>:(?s).*AS __pagg.*
+
+# Single-owner filter + projection + GROUP BY is flat (no nested __f or __proj or __agg!)
+query TT
+EXPLAIN
+SELECT payment_type, COUNT(*)::BIGINT, AVG(tip_amount)
+FROM s1.main.trips_s1
+WHERE trip_distance > 5.0
+GROUP BY payment_type;
+----
+physical_plan	<!REGEX>:(?s).*AS __(?:proj|f|agg).*
+
+query IIR
+SELECT payment_type, COUNT(*)::BIGINT, AVG(tip_amount)
+FROM s1.main.trips_s1
+WHERE trip_distance > 5.0
+GROUP BY payment_type;
+----
+1	2	13.5
+
+# Single-owner HAVING above GROUP BY must NOT merge HAVING predicate into WHERE!
+query IR
+SELECT payment_type, SUM(total_amount)
+FROM s1.main.trips_s1
+GROUP BY payment_type
+HAVING SUM(total_amount) > 100.0;
+----
+1	142.0
+
+# ===========================================================================
+# W4.1: Mixed Local + Remote UNION ALL (Partial Agg, Q7 CTE, Top-N, Eager Join Agg)
+# ===========================================================================
+
+# Mixed local+remote partial aggregate pushdown (expression GROUP BY + SUM + AVG + FILTER)
+query TT
+EXPLAIN
+SELECT payment_type, COUNT(*)::BIGINT, SUM(fare_amount + tip_amount), AVG(tip_amount)
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query IIRR
+SELECT payment_type, COUNT(*)::BIGINT, SUM(fare_amount + tip_amount), AVG(tip_amount)
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+1	6	427.0	16.4
+2	3	101.0	5.333333333333333
+3	1	NULL	NULL
+NULL	1	62.0	12.0
+
+# Mixed local+remote COUNT(DISTINCT) + FILTER (Q7 CTE shape!)
+query TT
+EXPLAIN
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query III
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+1	2	5
+2	3	1
+3	1	0
+NULL	1	1
+
+# Mixed local+remote Top-N pushdown (with OFFSET!)
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.mixed_trips
+ORDER BY total_amount DESC, DOLocationID ASC
+LIMIT 3 OFFSET 1;
+----
+physical_plan	<REGEX>:(?s).*Top N.*MeshFragmentScan.*MeshFragmentScan.*ORDER BY.*LIMIT 4.*ORDER BY.*LIMIT 4.*
+
+query IR
+SELECT DOLocationID, total_amount
+FROM main.mixed_trips
+ORDER BY total_amount DESC, DOLocationID ASC
+LIMIT 3 OFFSET 1;
+----
+204	100.0
+201	75.0
+207	75.0
+
+# Mixed local+remote eager partial-agg below INNER JOIN (with duplicate dim key 132!)
+query TT
+EXPLAIN
+SELECT z.Borough, COUNT(*)::BIGINT, SUM(t.total_amount)
+FROM main.mixed_trips t
+INNER JOIN main.taxi_zones z ON t.PULocationID = z.LocationID
+WHERE z.Borough = 'Queens'
+GROUP BY z.Borough;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query TIR
+SELECT z.Borough, COUNT(*)::BIGINT, SUM(t.total_amount)
+FROM main.mixed_trips t
+INNER JOIN main.taxi_zones z ON t.PULocationID = z.LocationID
+WHERE z.Borough = 'Queens'
+GROUP BY z.Borough;
+----
+Queens	10	869.0
+
+# Mixed local+remote eager partial-agg below LEFT JOIN (unmatched 999 + NULL PULocationID!)
+query TIR
+SELECT z.Borough, COUNT(*)::BIGINT, SUM(t.total_amount)
+FROM main.mixed_trips t
+LEFT JOIN main.taxi_zones z ON t.PULocationID = z.LocationID
+GROUP BY z.Borough
+ORDER BY z.Borough NULLS LAST;
+----
+Manhattan	3	91.0
+Queens	10	869.0
+NULL	2	77.0
+
+# ===========================================================================
+# W1 + W4.2: Parallel Union Scan & Unordered LIMIT K Below UNION ALL
+# ===========================================================================
+
+# W1: Raw streaming SELECT ... FROM remote_trips WHERE ... rewrites to MeshParallelUnionScan by default
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+WHERE trip_distance > 8.0;
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*2 branches.*trip_distance.*
+
+query IR
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+WHERE trip_distance > 8.0
+ORDER BY DOLocationID;
+----
+200	52.0
+201	75.0
+204	100.0
+206	62.0
+
+# Unordered LIMIT 3 rewrites to MeshParallelUnionScan with limit: 3 AND pushes LIMIT 3 into every shard branch
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*2 branches.*limit.*3.*LIMIT 3.*LIMIT 3.*
+
+query I
+SELECT COUNT(*)::BIGINT FROM (SELECT DOLocationID, total_amount FROM main.remote_trips LIMIT 3) t;
+----
+3
+
+# Unordered LIMIT 3 OFFSET 2 keeps coordinator Limit + rewrites union to MeshParallelUnionScan with LIMIT 5 per branch (NO OFFSET!)
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 3 OFFSET 2;
+----
+physical_plan	<REGEX>:(?s).*Limit.*MeshParallelUnionScan.*2 branches.*LIMIT 5.*LIMIT 5.*
+
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 3 OFFSET 2;
+----
+physical_plan	<!REGEX>:(?s).*LIMIT 5 OFFSET.*
+
+query I
+SELECT COUNT(*)::BIGINT FROM (SELECT DOLocationID, total_amount FROM main.remote_trips LIMIT 3 OFFSET 2) t;
+----
+3
+
+# Disabling mesh_parallel_union falls back cleanly to Limit -> Union -> MeshFragmentScans
+statement ok
+SET mesh_parallel_union = false;
+
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Limit.*MeshFragmentScan.*MeshFragmentScan.*LIMIT 3.*LIMIT 3.*
+
+statement ok
+SET mesh_parallel_union = true;
+
+# Unordered LIMIT on mixed local+remote UNION ALL
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.mixed_trips
+LIMIT 4;
+----
+physical_plan	<REGEX>:(?s).*Limit.*MeshFragmentScan.*MeshFragmentScan.*LIMIT 4.*LIMIT 4.*
+
+query I
+SELECT COUNT(*)::BIGINT FROM (SELECT DOLocationID, total_amount FROM main.mixed_trips LIMIT 4) t;
+----
+4
+
+# Guard: unordered LIMIT > 100000 skips pushdown cleanly
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 200000;
+----
+physical_plan	<!REGEX>:(?s).*LIMIT 200000.*
+
+# ===========================================================================
+# W4.3: SELECT DISTINCT & UNION (non-ALL) Pushdown
+# ===========================================================================
+
+# SELECT DISTINCT over UNION ALL pushes SELECT DISTINCT into every shard branch (even with VARCHAR CompressedMaterialization!)
+query TT
+EXPLAIN
+SELECT DISTINCT payment_type, note
+FROM main.remote_trips
+ORDER BY payment_type NULLS LAST, note;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*MeshFragmentScan.*SELECT DISTINCT.*SELECT DISTINCT.*
+
+query IT
+SELECT DISTINCT payment_type, note
+FROM main.remote_trips
+ORDER BY payment_type NULLS LAST, note;
+----
+1	JFK
+1	LGA
+1	NullPU
+2	LGA
+2	Midtown
+NULL	Unknown
+
+# SELECT DISTINCT over mixed local+remote UNION ALL
+query TT
+EXPLAIN
+SELECT DISTINCT note
+FROM main.mixed_trips
+ORDER BY note;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*MeshFragmentScan.*SELECT DISTINCT.*SELECT DISTINCT.*
+
+query T
+SELECT DISTINCT note
+FROM main.mixed_trips
+ORDER BY note;
+----
+JFK
+LGA
+Midtown
+NullPU
+TimesSq
+Unknown
+
+# Deduplicating UNION (non-ALL) across remote shards pushes SELECT DISTINCT into every branch
+query TT
+EXPLAIN
+SELECT PULocationID, note FROM s1.main.trips_s1
+UNION
+SELECT PULocationID, note FROM s2.main.trips_s2
+ORDER BY PULocationID NULLS LAST, note;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*MeshFragmentScan.*SELECT DISTINCT.*SELECT DISTINCT.*
+
+query IT
+SELECT PULocationID, note FROM s1.main.trips_s1
+UNION
+SELECT PULocationID, note FROM s2.main.trips_s2
+ORDER BY PULocationID NULLS LAST, note;
+----
+132	JFK
+138	LGA
+161	Midtown
+999	Unknown
+NULL	NullPU
+
+# 0-agg GROUP BY over mixed local+remote UNION ALL pushes partial GROUP BY to shards
+query TT
+EXPLAIN
+SELECT payment_type
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+physical_plan	<REGEX>:(?s).*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query I
+SELECT payment_type
+FROM main.mixed_trips
+GROUP BY payment_type
+ORDER BY payment_type NULLS LAST;
+----
+1
+2
+3
+NULL
+
+# Single-owner SELECT DISTINCT on VARCHAR column pushes SELECT DISTINCT to shard
+query TT
+EXPLAIN
+SELECT DISTINCT note
+FROM s1.main.trips_s1
+ORDER BY note;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*SELECT DISTINCT.*
+
+query T
+SELECT DISTINCT note
+FROM s1.main.trips_s1
+ORDER BY note;
+----
+JFK
+LGA
+NullPU
+
+# ===========================================================================
+# W4.4: HAVING Safety
+# ===========================================================================
+
+# HAVING SUM(total_amount) > 200 pushes partial agg to all shards & filters above coordinator combiner
+query TT
+EXPLAIN
+SELECT payment_type, SUM(total_amount)
+FROM main.remote_trips
+GROUP BY payment_type
+HAVING SUM(total_amount) > 200.0;
+----
+physical_plan	<REGEX>:(?s).*Filter.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query IR
+SELECT payment_type, SUM(total_amount)
+FROM main.remote_trips
+GROUP BY payment_type
+HAVING SUM(total_amount) > 200.0;
+----
+1	317.0
+
+# HAVING on aggregate not in SELECT list + AVG + COUNT(*)
+query TT
+EXPLAIN
+SELECT payment_type
+FROM main.mixed_trips
+GROUP BY payment_type
+HAVING COUNT(*) >= 3 AND AVG(tip_amount) > 10.0;
+----
+physical_plan	<REGEX>:(?s).*Filter.*PARTIAL_AGG_PUSHDOWN.*PARTIAL_AGG_PUSHDOWN.*
+
+query I
+SELECT payment_type
+FROM main.mixed_trips
+GROUP BY payment_type
+HAVING COUNT(*) >= 3 AND AVG(tip_amount) > 10.0;
+----
+1
+
+# HAVING on Q7 COUNT(DISTINCT) + FILTER query
+query III
+SELECT payment_type,
+       COUNT(DISTINCT PULocationID)::BIGINT,
+       COUNT(*) FILTER (WHERE tip_amount > 10)::BIGINT
+FROM main.remote_trips
+GROUP BY payment_type
+HAVING COUNT(DISTINCT PULocationID) >= 2 AND COUNT(*) FILTER (WHERE tip_amount > 10) >= 1;
+----
+1	2	4
+
+# Regression CRITICAL-1: constant projection above ungrouped scalar aggregate MUST preserve 1-row scalar agg semantics
+# (both on non-empty table AND 0-row empty table!)
+query I
+SELECT 42 FROM (SELECT COUNT(*) AS c FROM s1.main.trips_s1) sub;
+----
+42
+
+query I
+SELECT 42 FROM (SELECT COUNT(*) AS c FROM s1.main.trips_empty) sub;
+----
+42
+
+# Regression CRITICAL-2: SELECT DISTINCT a FROM s1.main.t ORDER BY b (distinct_targets is strict subset of child cols)
+# MUST NOT remove coordinator LogicalDistinct or emit duplicate 'a' values!
+query I rowsort
+SELECT DISTINCT payment_type FROM s1.main.trips_s1 ORDER BY DOLocationID;
+----
+1
+2
+
+query I rowsort
+SELECT DISTINCT VendorID FROM s1.main.trips_s1 ORDER BY total_amount DESC;
+----
+1
+2
+
+query I rowsort
+SELECT DISTINCT payment_type FROM main.remote_trips ORDER BY DOLocationID;
+----
+1
+2
+NULL
+
+statement ok
+CALL mesh_down();

@@ -33,10 +33,17 @@ string ComputeLocalStatsDigest(DatabaseInstance &db, MeshInstanceState &state);
 /// Sets per-connection `http_retries = 0` and `http_timeout` without mutating global DBConfig.
 void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms);
 
-/// Reads a uint64_t / string / bool extension setting (with fallback default).
+/// Sets per-connection `TimeZone` via `user_settings` without mutating global DBConfig.
+void ApplyPerConnectionTimeZone(Connection &conn, const string &tz);
+
+/// Reads a uint64_t / int64_t / string / bool extension setting (with fallback default).
 uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_t default_val);
+int64_t GetMeshConfigInt64(ClientContext &context, const string &name, int64_t default_val);
 string GetMeshConfigString(ClientContext &context, const string &name, const string &default_val);
 bool GetMeshConfigBool(ClientContext &context, const string &name, bool default_val);
+
+/// Reads `mesh_query_timeout` clamped safely to [50, 86400000] ms (prevents int64_t overflow & allows sub-second deadlines).
+int64_t GetMeshQueryTimeoutMs(ClientContext &context);
 
 /// RAII thread-local scope for forwarding `mesh_principal_token` into envelope builders.
 class ScopedMeshPrincipalToken {
@@ -45,6 +52,18 @@ public:
 	~ScopedMeshPrincipalToken();
 	ScopedMeshPrincipalToken(const ScopedMeshPrincipalToken &) = delete;
 	ScopedMeshPrincipalToken &operator=(const ScopedMeshPrincipalToken &) = delete;
+
+private:
+	string prev_;
+};
+
+/// RAII thread-local scope for forwarding coordinator session `TimeZone` into envelope builders.
+class ScopedMeshSessionTimeZone {
+public:
+	explicit ScopedMeshSessionTimeZone(const string &tz);
+	~ScopedMeshSessionTimeZone();
+	ScopedMeshSessionTimeZone(const ScopedMeshSessionTimeZone &) = delete;
+	ScopedMeshSessionTimeZone &operator=(const ScopedMeshSessionTimeZone &) = delete;
 
 private:
 	string prev_;
@@ -65,6 +84,9 @@ private:
 
 /// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
+
+/// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
+void InvalidateBindSchemaCache(MeshInstanceState &state);
 
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);
