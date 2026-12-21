@@ -1,5 +1,6 @@
 #include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
@@ -13,6 +14,7 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/storage/storage_manager.hpp"
 
@@ -49,6 +51,7 @@ string QualifiedMeshTable(const MeshInstanceState &state, const string &table) {
 void ExecWriteSql(DatabaseInstance &db, MeshInstanceState &state, const string &sql) {
 	std::lock_guard<std::mutex> guard(state.db_write_mu);
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh SQL state error: %s", SanitizeMeshError(res->GetError()));
@@ -57,6 +60,7 @@ void ExecWriteSql(DatabaseInstance &db, MeshInstanceState &state, const string &
 
 unique_ptr<QueryResult> ExecReadSql(DatabaseInstance &db, const string &sql) {
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 	auto res = conn.Query(sql);
 	if (res->HasError()) {
 		throw InvalidInputException("quack_mesh SQL read error: %s", SanitizeMeshError(res->GetError()));
@@ -64,12 +68,18 @@ unique_ptr<QueryResult> ExecReadSql(DatabaseInstance &db, const string &sql) {
 	return res;
 }
 
-SecretPersistType PersistTypeForState(const MeshInstanceState &state) {
-	return state.state_in_memory ? SecretPersistType::TEMPORARY : SecretPersistType::PERSISTENT;
+SecretPersistType PersistTypeForState(DatabaseInstance &db, const MeshInstanceState &state) {
+	if (!SecretManager::Get(db).PersistentSecretsEnabled() || state.state_in_memory) {
+		return SecretPersistType::TEMPORARY;
+	}
+	return SecretPersistType::PERSISTENT;
 }
 
-string SecretStorageForState(const MeshInstanceState &state) {
-	return state.state_in_memory ? "memory" : "local_file";
+string SecretStorageForState(DatabaseInstance &db, const MeshInstanceState &state) {
+	if (!SecretManager::Get(db).PersistentSecretsEnabled() || state.state_in_memory) {
+		return "memory";
+	}
+	return "local_file";
 }
 
 string GetKvField(const KeyValueSecret &kv, const char *key) {
@@ -92,8 +102,8 @@ void RegisterPeerKvSecret(ClientContext &context, const MeshInstanceState &state
 	}
 	auto &sm = SecretManager::Get(context);
 	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
-	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT, PersistTypeForState(state),
-	                  SecretStorageForState(state));
+	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT,
+	                  PersistTypeForState(*context.db, state), SecretStorageForState(*context.db, state));
 }
 
 void DropSecretIfExists(ClientContext &context, const string &name) {
@@ -431,8 +441,8 @@ void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
 
 	auto &sm = SecretManager::Get(context);
 	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
-	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT, PersistTypeForState(state),
-	                  SecretStorageForState(state));
+	sm.RegisterSecret(txn, std::move(secret), OnCreateConflict::REPLACE_ON_CONFLICT,
+	                  PersistTypeForState(*context.db, state), SecretStorageForState(*context.db, state));
 }
 
 bool LoadIdentitySecret(ClientContext &context, const string &expected_pubkey, quack_mesh::Ed25519KeyPair &out) {
@@ -484,7 +494,8 @@ void PersistPeerSecrets(ClientContext &context, MeshInstanceState &state, const 
 	    std::any_of(secret_types.begin(), secret_types.end(), [](const SecretType &t) { return t.name == "quack"; });
 	if (!link.outbound_token.empty() && has_quack_secret) {
 		const string secret_name = link.secret_name.empty() ? ("quack_mesh_link_" + suffix) : link.secret_name;
-		const string persist_kw = state.state_in_memory ? "" : "PERSISTENT ";
+		const bool use_temp = state.state_in_memory || !SecretManager::Get(*context.db).PersistentSecretsEnabled();
+		const string persist_kw = use_temp ? "" : "PERSISTENT ";
 		const string sql = StringUtil::Format(
 		    "CREATE OR REPLACE %sSECRET %s (TYPE quack, TOKEN %s, SCOPE %s)", persist_kw,
 		    QuoteSqlIdentifier(secret_name), SqlQuote(link.outbound_token), SqlQuote(link.uri));

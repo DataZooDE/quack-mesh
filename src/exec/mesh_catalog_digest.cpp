@@ -1,5 +1,6 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
@@ -80,6 +81,7 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 	}
 
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	conn.BeginTransaction();
 	try {
 		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
@@ -197,6 +199,7 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
 	}
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	for (auto it = spec.begin(); it != spec.end(); ++it) {
 		if (!it.value().is_string()) {
 			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
@@ -329,6 +332,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 	};
 
 	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	conn.BeginTransaction();
 	try {
 		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));

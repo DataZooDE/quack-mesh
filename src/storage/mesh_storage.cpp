@@ -2,6 +2,7 @@
 #include "quack_mesh/bloom.hpp"
 #include "quack_mesh/expr_serializer.hpp"
 #include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
 
@@ -2186,6 +2187,7 @@ void SyncAttachedPeerCatalogs(DatabaseInstance &db, MeshInstanceState &state) {
 			continue;
 		}
 		Connection conn(db);
+		InvokeMeshHostConnectionMarker(GetMeshState(db), conn);
 		const string sql = StringUtil::Format("ATTACH IF NOT EXISTS %s AS %s (TYPE mesh)",
 		                                      SqlQuote("mesh:" + peer), QuoteMeshSqlIdentifier(peer));
 		conn.Query(sql);

@@ -1,6 +1,7 @@
 #include "quack_mesh/mesh_pre_bind.hpp"
 #include "quack_mesh/dns_naming.hpp"
 #include "quack_mesh/mesh_exec.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
 #include "duckdb/common/string_util.hpp"
@@ -494,6 +495,7 @@ void MeshPreBindFun(PlannerExtensionInput &input, SQLStatement &statement) {
 			continue;
 		}
 		Connection conn(*context.db);
+		InvokeMeshHostConnectionMarker(state, conn);
 		const string sql = StringUtil::Format("ATTACH IF NOT EXISTS %s AS %s (TYPE mesh)",
 		                                      SqlQuote("mesh:" + name), QuoteMeshSqlIdentifier(name));
 		conn.Query(sql);

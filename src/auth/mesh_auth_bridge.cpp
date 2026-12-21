@@ -1,14 +1,67 @@
 #include "quack_mesh/mesh_auth_bridge.hpp"
 #include "quack_mesh/auth_bridge_core.hpp"
+#include "quack_mesh/mesh_host.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/settings.hpp"
 
 namespace duckdb {
 
-void QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &state,
-                                     const quack_mesh::Envelope &env, bool verify_sql_policy) const {
+void SetMeshAuthorizer(DatabaseInstance &db, std::shared_ptr<IMeshAuthorizer> authorizer) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.host_authorizer = std::move(authorizer);
+}
+
+void SetMeshExecutionBinder(DatabaseInstance &db, MeshExecutionBinder binder) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.host_execution_binder = std::move(binder);
+}
+
+void SetMeshHostConnectionMarker(DatabaseInstance &db, MeshHostConnectionMarker marker) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.host_connection_marker = std::move(marker);
+}
+
+void SetMeshRemoteWritesDisabled(DatabaseInstance &db, bool disabled) {
+	auto &state = GetMeshState(db);
+	state.remote_writes_disabled.store(disabled, std::memory_order_release);
+}
+
+bool IsMeshRemoteWritesDisabled(DatabaseInstance &db) {
+	auto &state = GetMeshState(db);
+	return state.remote_writes_disabled.load(std::memory_order_acquire);
+}
+
+void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const quack_mesh::Envelope &env,
+                               const MeshAuthResult &auth) {
+	MeshExecutionBinder binder;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		binder = state.host_execution_binder;
+	}
+	if (binder) {
+		binder(conn, env, auth);
+	}
+}
+
+void InvokeMeshHostConnectionMarker(MeshInstanceState &state, Connection &conn) {
+	MeshHostConnectionMarker marker;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		marker = state.host_connection_marker;
+	}
+	if (marker) {
+		marker(conn);
+	}
+}
+
+MeshAuthResult QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &state,
+                                               const quack_mesh::Envelope &env, bool verify_sql_policy) const {
 	if (env.principal.empty()) {
 		throw InvalidInputException("MESH_AUTHN_FAILED: missing principal bearer token in quack_oauth mode");
 	}
@@ -23,7 +76,8 @@ void QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &st
 	}
 
 	Connection conn(db);
-	if (state.disable_ssl) {
+	InvokeMeshHostConnectionMarker(state, conn);
+	if (state.disable_ssl && !Settings::Get<LockConfigurationSetting>(db)) {
 		// Envelope principal is carried inside an Ed25519-signed mesh envelope rather than plaintext HTTP headers.
 		conn.Query("SET quack_oauth_trust_plaintext = true");
 	}
@@ -56,12 +110,24 @@ void QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &st
 		}
 		throw InvalidInputException("MESH_AUTHZ_DENIED: %s (action=%s, subject=%s)", reason, action, subject);
 	}
+
+	MeshAuthResult auth_result;
+	auth_result.principal = subject;
+	return auth_result;
 }
 
-void VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env,
-                                     bool verify_sql_policy) {
+MeshAuthResult VerifyAndAuthorizeOAuthEnvelope(DatabaseInstance &db, MeshInstanceState &state,
+                                               const quack_mesh::Envelope &env, bool verify_sql_policy) {
+	std::shared_ptr<IMeshAuthorizer> custom_authorizer;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		custom_authorizer = state.host_authorizer;
+	}
+	if (custom_authorizer) {
+		return custom_authorizer->Authorize(db, state, env, verify_sql_policy);
+	}
 	static const QuackOAuthAuthorizer kAuthorizer;
-	kAuthorizer.Authorize(db, state, env, verify_sql_policy);
+	return kAuthorizer.Authorize(db, state, env, verify_sql_policy);
 }
 
 } // namespace duckdb

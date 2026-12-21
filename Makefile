@@ -18,6 +18,11 @@ unit_test: release
 		exit 1; \
 	fi
 	./build/release/test/quack_mesh_unit_tests --reporter console::out=-
+	@if [ ! -x build/release/test/quack_mesh_host_tests ]; then \
+		echo "build/release/test/quack_mesh_host_tests not found"; \
+		exit 1; \
+	fi
+	./build/release/test/quack_mesh_host_tests --reporter console::out=-
 
 .PHONY: e2e
 e2e: release
