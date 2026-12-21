@@ -100,9 +100,23 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 
 		    std::lock_guard<std::mutex> guard(mesh.mu);
 		    mesh.auth_sessions.erase(sid);
-		    if (mesh.auth_sessions.size() > 10000) {
-			    mesh.auth_sessions.clear();
-		    }
+
+		    auto record_session = [&](MeshAuthSession::Kind kind, const string &id) {
+			    constexpr size_t kMaxAuthSessions = 10000;
+			    const uint64_t seq = mesh.next_auth_session_seq++;
+			    mesh.auth_sessions[sid] = {kind, id, seq};
+			    mesh.auth_session_order.emplace_back(sid, seq);
+			    while ((mesh.auth_sessions.size() > kMaxAuthSessions ||
+			            mesh.auth_session_order.size() > kMaxAuthSessions * 2) &&
+			           !mesh.auth_session_order.empty()) {
+				    const auto oldest = std::move(mesh.auth_session_order.front());
+				    mesh.auth_session_order.pop_front();
+				    auto it = mesh.auth_sessions.find(oldest.first);
+				    if (it != mesh.auth_sessions.end() && it->second.seq == oldest.second) {
+					    mesh.auth_sessions.erase(it);
+				    }
+			    }
+		    };
 
 		    // 1) Check active peer link inbound tokens (constant-time comparison).
 		    if (!tok.empty()) {
@@ -116,7 +130,7 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 					    continue;
 				    }
 				    if (quack_mesh::ConstantTimeEquals(tok, link.inbound_token)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::LINK, link.peer_id};
+					    record_session(MeshAuthSession::Kind::LINK, link.peer_id);
 					    return true;
 				    }
 			    }
@@ -137,7 +151,7 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 					    continue;
 				    }
 				    if (quack_mesh::ConstantTimeEquals(tok, inv.secret_nonce)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::INVITE, inv.token_id};
+					    record_session(MeshAuthSession::Kind::INVITE, inv.token_id);
 					    return true;
 				    }
 			    }
@@ -151,11 +165,11 @@ void CheckTokenScalarFun(DataChunk &args, ExpressionState &state, Vector &result
 		    if (flat_discovery_active) {
 			    if (!mesh.cluster_token.empty()) {
 				    if (!tok.empty() && quack_mesh::ConstantTimeEquals(tok, mesh.cluster_token)) {
-					    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+					    record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
 					    return true;
 				    }
 			    } else if (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network") {
-				    mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+				    record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
 				    return true;
 			    }
 		    }

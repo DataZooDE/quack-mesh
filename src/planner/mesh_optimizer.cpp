@@ -99,7 +99,8 @@ bool IsBareIntegerLiteral(const string &sql) {
 
 string SafeGroupBySql(const string &expr_sql) {
 	if (IsBareIntegerLiteral(expr_sql)) {
-		return "CAST(" + expr_sql + " AS BIGINT)";
+		return expr_sql.size() <= 18 ? ("CAST(" + expr_sql + " AS BIGINT)")
+		                             : ("CAST(" + expr_sql + " AS HUGEINT)");
 	}
 	return expr_sql;
 }

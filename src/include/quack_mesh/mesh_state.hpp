@@ -117,6 +117,7 @@ struct MeshAuthSession {
 	enum class Kind { LINK, INVITE, CLUSTER };
 	Kind kind = Kind::LINK;
 	string id;
+	uint64_t seq = 0;
 };
 
 struct MeshLastQueryInfo {
@@ -199,6 +200,8 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::unordered_set<string> revoked_pubkeys;
 	std::unordered_map<string, MeshLsaRecord> lsdb;
 	std::unordered_map<string, MeshAuthSession> auth_sessions;
+	std::deque<std::pair<string, uint64_t>> auth_session_order;
+	uint64_t next_auth_session_seq = 1;
 
 	quack_mesh::Lsdb pure_lsdb;
 	quack_mesh::RoutingTable routing_table;

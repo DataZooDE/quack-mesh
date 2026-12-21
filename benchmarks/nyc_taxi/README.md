@@ -116,7 +116,7 @@ Measured on a single host (`bigfox`, DuckDB `2.0.1`, 12 local shards + `query_pe
 | **Q9** | 22.1 ms | 292.8 ms | **211.7 ms** (`59.6 ms` w/ `preserve_insertion_order=false`) | **1.4×** (**4.9×**) | 1,144,698 → 1,144,698 | 12 → 12 |
 
 Stress highlights (`S1`–`S5`):
-- **S1 (16 concurrent clients × 60s):** Deadlock (`0.15 QPS`, `944` FDs `EMFILE`) → **`66.2 QPS`** (`7` FDs, `0` deadlocks, `0` `EMFILE`); 8 clients **`70.4 QPS`** (`4,237/4,237` OK).
+- **S1 (16 concurrent clients × 60s):** Deadlock (`0.15 QPS`, `944` FDs `EMFILE`) → **`75.0 QPS`** (**`4,515/4,515` OK, `0` errors**, `7` FDs, `0` deadlocks); 8 clients **`70.4 QPS`** (`4,237/4,237` OK).
 - **S2 (200-query endurance):** `239.9s` (`+3.06 GiB` RSS) → **`9.27s`** (`-77 MiB` RSS delta, `0` FD growth).
 - **S4 (`mesh_query_timeout = 1000ms`):** `0/5` aborts (20s hangs) → **`5/5 MESH_DEADLINE`** in `1.00–1.03s`, `0` leaked inflight slots.
 - **S5 (`1 → 12` shard scaling):** `Q1` `52.0 → 21.2 ms` (`2.5×` parallel speedup), `Q2` `91.3 → 34.5 ms` (`2.6×`), `Q5` `84.1 → 28.8 ms` (`2.9×`), `Q3` flat `14.5 → 15.8 ms`.
