@@ -393,6 +393,24 @@ ORDER BY DOLocationID;
 200	0	2	hi
 201	1	2	hi
 
+# Regression: LogicalFilter with projection_map (filter-only column dropped above filter) must collapse into MeshFragmentScan so GROUP BY still collapses!
+query TT
+EXPLAIN
+SELECT payment_type, COUNT(*)::BIGINT, AVG(tip_amount)
+FROM s1.main.trips_s1
+WHERE (note || '') ILIKE 'airport%' AND trip_distance > 5.0
+GROUP BY payment_type;
+----
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*GROUP BY.*
+
+query IIR
+SELECT payment_type, COUNT(*)::BIGINT, AVG(tip_amount)
+FROM s1.main.trips_s1
+WHERE (note || '') ILIKE 'airport%' AND trip_distance > 5.0
+GROUP BY payment_type;
+----
+1	2	13.5
+
 # Volatile function rejection: random() must NOT be pushed into MeshFragmentScan SQL
 query TT
 EXPLAIN
