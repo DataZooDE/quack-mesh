@@ -43,6 +43,7 @@
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
+#include "duckdb/planner/operator/logical_distinct.hpp"
 #include "duckdb/planner/operator/logical_empty_result.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -103,6 +104,194 @@ string SafeGroupBySql(const string &expr_sql) {
 		                             : ("CAST(" + expr_sql + " AS HUGEINT)");
 	}
 	return expr_sql;
+}
+
+// ---------------------------------------------------------------------------
+// W3: Flat Fragment SQL Builder / Flattener (per-optimization-pass side-table)
+// ---------------------------------------------------------------------------
+
+struct FragmentSqlState {
+	string from_sql;
+	string from_alias;
+	bool from_is_base_table = false;
+	bool has_distinct = false;
+	bool is_grouped_or_agg = false;
+	vector<string> col_names;
+	vector<string> col_exprs;
+	vector<string> where_clauses;
+	vector<string> group_by_exprs;
+	vector<string> order_by_items;
+	bool has_limit = false;
+	uint64_t limit_val = 0;
+	bool has_offset = false;
+	uint64_t offset_val = 0;
+};
+
+using FragmentSqlMap = std::unordered_map<const MeshFragmentScanBindData *, FragmentSqlState>;
+
+bool IsSimpleQuotedColumnRef(const string &expr_sql) {
+	if (expr_sql.size() < 2 || expr_sql.front() != '"' || expr_sql.back() != '"') {
+		return false;
+	}
+	for (size_t i = 1; i + 1 < expr_sql.size(); ++i) {
+		if (expr_sql[i] == '"') {
+			if (i + 2 < expr_sql.size() && expr_sql[i + 1] == '"') {
+				++i;
+			} else {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+bool AllSimpleColumnRefs(const FragmentSqlState &st) {
+	for (const auto &e : st.col_exprs) {
+		if (!IsSimpleQuotedColumnRef(e)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool CanInlineExpressions(const FragmentSqlState &st) {
+	if (st.is_grouped_or_agg || st.has_distinct || !st.order_by_items.empty() || st.has_limit || st.has_offset) {
+		return false;
+	}
+	for (const auto &e : st.col_exprs) {
+		if (e.size() > 256) {
+			return false;
+		}
+	}
+	return true;
+}
+
+bool IsBareBaseTableState(const FragmentSqlState &st) {
+	if (!st.from_is_base_table || !st.where_clauses.empty() || st.is_grouped_or_agg || st.has_distinct ||
+	    !st.order_by_items.empty() || st.has_limit || st.has_offset) {
+		return false;
+	}
+	if (st.col_names.size() != st.col_exprs.size()) {
+		return false;
+	}
+	for (size_t i = 0; i < st.col_names.size(); ++i) {
+		if (st.col_exprs[i] != QuoteMeshSqlIdentifier(st.col_names[i])) {
+			return false;
+		}
+	}
+	return true;
+}
+
+string RenderFragmentSql(const FragmentSqlState &st) {
+	string sql = st.has_distinct ? "SELECT DISTINCT " : "SELECT ";
+	for (size_t i = 0; i < st.col_names.size() && i < st.col_exprs.size(); ++i) {
+		if (i > 0) {
+			sql += ", ";
+		}
+		const string qname = QuoteMeshSqlIdentifier(st.col_names[i]);
+		if (st.col_exprs[i] == qname) {
+			sql += qname;
+		} else {
+			sql += st.col_exprs[i] + " AS " + qname;
+		}
+	}
+	sql += " FROM " + st.from_sql;
+	if (!st.from_alias.empty()) {
+		sql += " AS " + st.from_alias;
+	}
+	if (!st.where_clauses.empty()) {
+		sql += " WHERE ";
+		for (size_t i = 0; i < st.where_clauses.size(); ++i) {
+			if (i > 0) {
+				sql += " AND ";
+			}
+			sql += st.where_clauses[i];
+		}
+	}
+	if (!st.group_by_exprs.empty()) {
+		sql += " GROUP BY ";
+		for (size_t i = 0; i < st.group_by_exprs.size(); ++i) {
+			if (i > 0) {
+				sql += ", ";
+			}
+			sql += st.group_by_exprs[i];
+		}
+	}
+	if (!st.order_by_items.empty()) {
+		sql += " ORDER BY ";
+		for (size_t i = 0; i < st.order_by_items.size(); ++i) {
+			if (i > 0) {
+				sql += ", ";
+			}
+			sql += st.order_by_items[i];
+		}
+	}
+	if (st.has_limit) {
+		sql += " LIMIT " + std::to_string(st.limit_val);
+	}
+	if (st.has_offset) {
+		sql += " OFFSET " + std::to_string(st.offset_val);
+	}
+	return sql;
+}
+
+FragmentSqlState WrapFragmentState(const FragmentSqlState &inner, const string &alias) {
+	FragmentSqlState wrapped;
+	wrapped.from_sql = "(" + RenderFragmentSql(inner) + ") AS " + alias;
+	wrapped.from_is_base_table = false;
+	wrapped.col_names = inner.col_names;
+	wrapped.col_exprs.reserve(inner.col_names.size());
+	for (const auto &cn : inner.col_names) {
+		wrapped.col_exprs.push_back(QuoteMeshSqlIdentifier(cn));
+	}
+	return wrapped;
+}
+
+FragmentSqlState GetOrFallbackFragmentState(const FragmentSqlMap &sql_map, const MeshFragmentScanBindData &bind,
+                                            const string &fallback_alias) {
+	auto it = sql_map.find(&bind);
+	if (it != sql_map.end()) {
+		return it->second;
+	}
+	FragmentSqlState st;
+	st.from_sql = "(" + bind.sql + ") AS " + fallback_alias;
+	st.from_is_base_table = false;
+	st.col_names = bind.column_names;
+	st.col_exprs.reserve(bind.column_names.size());
+	for (const auto &cn : bind.column_names) {
+		st.col_exprs.push_back(QuoteMeshSqlIdentifier(cn));
+	}
+	return st;
+}
+
+void ApplyDistinctToFragmentState(MeshFragmentScanBindData &bind, FragmentSqlMap &sql_map) {
+	auto st = GetOrFallbackFragmentState(sql_map, bind, "__dist");
+	if (st.has_distinct) {
+		return;
+	}
+	if (st.is_grouped_or_agg || !st.order_by_items.empty() || st.has_limit || st.has_offset) {
+		st = WrapFragmentState(st, "__dist");
+	}
+	st.has_distinct = true;
+	bind.sql = RenderFragmentSql(st);
+	sql_map[&bind] = std::move(st);
+}
+
+void ApplyLimitToFragmentState(MeshFragmentScanBindData &bind, FragmentSqlMap &sql_map, uint64_t limit_val,
+                               bool with_offset, uint64_t offset_val) {
+	auto st = GetOrFallbackFragmentState(sql_map, bind, "__lim");
+	if (st.has_limit || st.has_offset) {
+		st = WrapFragmentState(st, "__lim");
+	}
+	st.has_limit = true;
+	st.limit_val = limit_val;
+	if (with_offset && offset_val > 0) {
+		st.has_offset = true;
+		st.offset_val = offset_val;
+	}
+	bind.sql = RenderFragmentSql(st);
+	bind.est_rows = std::min<uint64_t>(bind.est_rows, limit_val);
+	sql_map[&bind] = std::move(st);
 }
 
 // ---------------------------------------------------------------------------
@@ -188,11 +377,14 @@ void MeshSemiJoinCollectFun(DataChunk &args, ExpressionState &state, Vector &res
 	ConstantVector::GetData<bool>(result)[0] = true;
 }
 
-BindingMap BuildBindingMapForFragment(LogicalGet &get, const MeshFragmentScanBindData &bind) {
+BindingMap BuildBindingMapForFragment(LogicalGet &get, const MeshFragmentScanBindData &bind,
+                                      const FragmentSqlState *flat_state = nullptr) {
 	BindingMap bm;
 	const auto bindings = get.GetColumnBindings();
+	const bool use_flat = flat_state && flat_state->col_exprs.size() >= bind.column_names.size();
 	for (size_t i = 0; i < bindings.size() && i < bind.column_names.size(); ++i) {
-		bm[bindings[i]] = {QuoteMeshSqlIdentifier(bind.column_names[i]), bind.column_types[i]};
+		bm[bindings[i]] = {use_flat ? flat_state->col_exprs[i] : QuoteMeshSqlIdentifier(bind.column_names[i]),
+		                   bind.column_types[i]};
 	}
 	return bm;
 }
@@ -216,13 +408,47 @@ void ApplyProjectionChain(BindingMap &bm, const vector<LogicalProjection *> &pro
 
 BindingMap BuildUnionBranchBindingMap(const vector<ColumnBinding> &union_bindings,
                                       const vector<LogicalProjection *> &projs_top_down,
-                                      const MeshFragmentScanBindData &bbind) {
+                                      const MeshFragmentScanBindData &bbind,
+                                      const FragmentSqlState *flat_state = nullptr) {
 	BindingMap bm;
+	const bool use_flat = flat_state && flat_state->col_exprs.size() >= bbind.column_names.size();
 	for (size_t i = 0; i < union_bindings.size() && i < bbind.column_names.size(); ++i) {
-		bm[union_bindings[i]] = {QuoteMeshSqlIdentifier(bbind.column_names[i]), bbind.column_types[i]};
+		bm[union_bindings[i]] = {use_flat ? flat_state->col_exprs[i] : QuoteMeshSqlIdentifier(bbind.column_names[i]),
+		                         bbind.column_types[i]};
 	}
 	ApplyProjectionChain(bm, projs_top_down);
 	return bm;
+}
+
+unique_ptr<Expression> RemapColumnBindingsExpr(ClientContext &context, const Expression &expr,
+                                               const vector<ColumnBinding> &src_bindings,
+                                               const vector<ColumnBinding> &dst_bindings,
+                                               const vector<LogicalType> &dst_types) {
+	auto copy = expr.Copy();
+	auto remap = [&](auto &self, unique_ptr<Expression> &cur) -> void {
+		if (!cur) {
+			return;
+		}
+		if (cur->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+			const auto b = cur->Cast<BoundColumnRefExpression>().Binding();
+			const auto want_type = cur->GetReturnType();
+			for (size_t i = 0; i < src_bindings.size() && i < dst_bindings.size() && i < dst_types.size(); ++i) {
+				if (src_bindings[i] == b) {
+					auto ref = make_uniq<BoundColumnRefExpression>(dst_types[i], dst_bindings[i]);
+					if (dst_types[i] != want_type) {
+						cur = BoundCastExpression::AddCastToType(context, std::move(ref), want_type);
+					} else {
+						cur = std::move(ref);
+					}
+					return;
+				}
+			}
+			return;
+		}
+		ExpressionIterator::EnumerateChildren(*cur, [&](unique_ptr<Expression> &child) { self(self, child); });
+	};
+	remap(remap, copy);
+	return copy;
 }
 
 unique_ptr<Expression> SubstituteProjectionExpr(const Expression &expr,
@@ -484,9 +710,9 @@ unique_ptr<LogicalGet> MakeFragmentGet(Optimizer &optimizer, unique_ptr<MeshFrag
 }
 
 void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                                  LogicalOperator &root_op) {
+                                  LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	for (auto &child : op->children) {
-		CollapseSingleOwnerRecursive(context, optimizer, child, root_op);
+		CollapseSingleOwnerRecursive(context, optimizer, child, root_op, sql_map);
 	}
 
 	// 1. Leaf raw mesh_scan -> MeshFragmentScan
@@ -514,30 +740,45 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			}
 		}
 
-		string select_list;
+		FragmentSqlState st;
+		st.from_sql =
+		    QuoteMeshSqlIdentifier(old_bind.schema_name) + "." + QuoteMeshSqlIdentifier(old_bind.table_name);
+		st.from_is_base_table = true;
+
 		if (projected.empty()) {
-			select_list = "TRUE AS \"__empty\"";
 			bind->column_names.push_back("__empty");
 			bind->column_types.push_back(LogicalType::BOOLEAN);
+			st.col_names.push_back("__empty");
+			st.col_exprs.push_back("TRUE");
 		} else {
+			std::unordered_set<string> used_names;
 			for (size_t i = 0; i < projected.size(); ++i) {
-				if (i > 0) {
-					select_list += ", ";
-				}
 				const auto cid = projected[i];
 				if (cid == COLUMN_IDENTIFIER_EMPTY) {
-					select_list += "TRUE AS \"__empty_" + std::to_string(i) + "\"";
-					bind->column_names.push_back("__empty_" + std::to_string(i));
+					string out_name = "__empty_" + std::to_string(i);
+					used_names.insert(out_name);
+					bind->column_names.push_back(out_name);
 					bind->column_types.push_back(LogicalType::BOOLEAN);
+					st.col_names.push_back(std::move(out_name));
+					st.col_exprs.push_back("TRUE");
 				} else if (cid == COLUMN_IDENTIFIER_ROW_ID) {
-					select_list += "rowid::BIGINT AS \"rowid\"";
-					bind->column_names.push_back("rowid");
+					string out_name = used_names.insert("rowid").second ? "rowid" : ("__rowid_" + std::to_string(i));
+					used_names.insert(out_name);
+					bind->column_names.push_back(out_name);
 					bind->column_types.push_back(LogicalType::ROW_TYPE);
+					st.col_names.push_back(std::move(out_name));
+					st.col_exprs.push_back("rowid::BIGINT");
 				} else if (cid < old_bind.column_names.size()) {
 					const string &cname = old_bind.column_names[cid];
-					select_list += QuoteMeshSqlIdentifier(cname);
-					bind->column_names.push_back(cname);
+					string out_name = cname;
+					if (!used_names.insert(out_name).second) {
+						out_name = "__c" + std::to_string(i);
+						used_names.insert(out_name);
+					}
+					bind->column_names.push_back(out_name);
 					bind->column_types.push_back(old_bind.column_types[cid]);
+					st.col_names.push_back(std::move(out_name));
+					st.col_exprs.push_back(QuoteMeshSqlIdentifier(cname));
 				}
 			}
 		}
@@ -572,28 +813,20 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			}
 		}
 
-		string sql = "SELECT " + select_list + " FROM " + QuoteMeshSqlIdentifier(old_bind.schema_name) + "." +
-		             QuoteMeshSqlIdentifier(old_bind.table_name);
-		if (!where_clauses.empty()) {
-			sql += " WHERE ";
-			for (size_t i = 0; i < where_clauses.size(); ++i) {
-				if (i > 0) {
-					sql += " AND ";
-				}
-				sql += where_clauses[i];
-			}
-		}
-		bind->sql = std::move(sql);
+		st.where_clauses = std::move(where_clauses);
+		bind->sql = RenderFragmentSql(st);
 
 		quack_mesh::TableStats ts;
 		QueryRemoteTableStats(context, old_bind.remote_node_id, old_bind.schema_name, old_bind.table_name, ts);
 		bind->est_rows = ts.stats_known ? ts.row_count : 1000;
 		bind->est_bytes = ts.stats_known ? ts.bytes : 32000;
-		if (!where_clauses.empty() && bind->est_rows > 10) {
+		if (!st.where_clauses.empty() && bind->est_rows > 10) {
 			bind->est_rows = std::max<uint64_t>(bind->est_rows / 5, 1);
 			bind->est_bytes = std::max<uint64_t>(bind->est_bytes / 5, 32);
 		}
 
+		const auto *bind_ptr = bind.get();
+		sql_map[bind_ptr] = std::move(st);
 		const auto old_bindings = get.GetColumnBindings();
 		op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
 		return;
@@ -605,7 +838,13 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &filter = op->Cast<LogicalFilter>();
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind);
+
+		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__f");
+		const bool fuse_flat = CanInlineExpressions(st) && (st.where_clauses.empty() || AllSimpleColumnRefs(st));
+		if (!fuse_flat) {
+			st = WrapFragmentState(st, "__f");
+		}
+		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, &st);
 
 		vector<string> clauses;
 		vector<unique_ptr<Expression>> remaining;
@@ -621,29 +860,23 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			filter.expressions = std::move(remaining);
 			return;
 		}
-		string where_sql;
-		for (size_t i = 0; i < clauses.size(); ++i) {
-			if (i > 0) {
-				where_sql += " AND ";
-			}
-			where_sql += clauses[i];
+		for (auto &cl : clauses) {
+			st.where_clauses.push_back(std::move(cl));
 		}
 
 		if (remaining.empty() && filter.HasProjectionMap()) {
 			// Collapse projection_map directly into MeshFragmentScan so upper PROJECTION/AGG/TOP_N can collapse!
 			vector<string> out_names;
+			vector<string> out_exprs;
 			vector<LogicalType> out_types;
 			std::unordered_set<string> used_names;
-			string select_list;
 			bool map_ok = true;
 			for (size_t i = 0; i < filter.projection_map.size(); ++i) {
 				const idx_t col_idx = filter.projection_map[i];
-				if (col_idx >= child_bind.column_names.size() || col_idx >= child_bind.column_types.size()) {
+				if (col_idx >= child_bind.column_names.size() || col_idx >= child_bind.column_types.size() ||
+				    col_idx >= st.col_exprs.size()) {
 					map_ok = false;
 					break;
-				}
-				if (i > 0) {
-					select_list += ", ";
 				}
 				const string &src_name = child_bind.column_names[col_idx];
 				string out_col = src_name;
@@ -651,20 +884,23 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 					out_col = "__fp" + std::to_string(i);
 					used_names.insert(out_col);
 				}
-				select_list += QuoteMeshSqlIdentifier(src_name) + " AS " + QuoteMeshSqlIdentifier(out_col);
 				out_names.push_back(std::move(out_col));
+				out_exprs.push_back(st.col_exprs[col_idx]);
 				out_types.push_back(child_bind.column_types[col_idx]);
 			}
 			if (map_ok && !out_names.empty()) {
+				st.col_names = out_names;
+				st.col_exprs = std::move(out_exprs);
 				auto new_bind = make_uniq<MeshFragmentScanBindData>(child_bind);
 				new_bind->column_names = std::move(out_names);
 				new_bind->column_types = std::move(out_types);
-				new_bind->sql = "SELECT " + select_list + " FROM (" + child_bind.sql + ") AS __f" +
-				                (where_sql.empty() ? "" : (" WHERE " + where_sql));
+				new_bind->sql = RenderFragmentSql(st);
 				if (!clauses.empty() && new_bind->est_rows > 10) {
 					new_bind->est_rows = std::max<uint64_t>(new_bind->est_rows / 5, 1);
 					new_bind->est_bytes = std::max<uint64_t>(new_bind->est_bytes / 5, 32);
 				}
+				const auto *new_ptr = new_bind.get();
+				sql_map[new_ptr] = std::move(st);
 				const auto old_bindings = filter.GetColumnBindings();
 				op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
 				return;
@@ -672,7 +908,8 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		}
 
 		if (!clauses.empty()) {
-			child_bind.sql = "SELECT * FROM (" + child_bind.sql + ") AS __f WHERE " + where_sql;
+			child_bind.sql = RenderFragmentSql(st);
+			sql_map[&child_bind] = std::move(st);
 			if (child_bind.est_rows > 10) {
 				child_bind.est_rows = std::max<uint64_t>(child_bind.est_rows / 5, 1);
 				child_bind.est_bytes = std::max<uint64_t>(child_bind.est_bytes / 5, 32);
@@ -694,33 +931,60 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &proj = op->Cast<LogicalProjection>();
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		const auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind);
 
-		vector<string> proj_sqls;
+		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__proj");
+		const bool can_fuse_agg_proj = st.is_grouped_or_agg && !st.has_distinct && st.order_by_items.empty() &&
+		                               !st.has_limit && !st.has_offset &&
+		                               std::all_of(st.col_exprs.begin(), st.col_exprs.end(),
+		                                           [](const string &e) { return e.size() <= 256; });
+		if (!CanInlineExpressions(st) && !can_fuse_agg_proj) {
+			st = WrapFragmentState(st, "__proj");
+		}
+		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, &st);
+		const auto child_bindings = child_get.GetColumnBindings();
+
+		vector<string> out_exprs;
 		vector<string> out_names;
 		vector<LogicalType> out_types;
+		std::unordered_set<string> used_names;
 		for (size_t i = 0; i < proj.expressions.size(); ++i) {
 			string expr_sql;
 			if (!proj.expressions[i] || IsVolatileExpression(*proj.expressions[i]) ||
 			    !TryDeparseBoundExpr(*proj.expressions[i], bm, expr_sql)) {
 				return;
 			}
-			const string out_col = "__p" + std::to_string(i);
-			proj_sqls.push_back(expr_sql + " AS " + QuoteMeshSqlIdentifier(out_col));
-			out_names.push_back(out_col);
+			string out_col;
+			if (proj.expressions[i]->GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
+				const auto b = proj.expressions[i]->Cast<BoundColumnRefExpression>().Binding();
+				for (size_t ci = 0; ci < child_bindings.size() && ci < child_bind.column_names.size(); ++ci) {
+					if (child_bindings[ci] == b) {
+						const string &orig_name = child_bind.column_names[ci];
+						if (!orig_name.empty() && used_names.find(orig_name) == used_names.end()) {
+							out_col = orig_name;
+						}
+						break;
+					}
+				}
+			}
+			if (out_col.empty()) {
+				out_col = "__p" + std::to_string(i);
+				while (used_names.find(out_col) != used_names.end()) {
+					out_col += "_";
+				}
+			}
+			used_names.insert(out_col);
+			out_exprs.push_back(std::move(expr_sql));
+			out_names.push_back(std::move(out_col));
 			out_types.push_back(proj.expressions[i]->GetReturnType());
 		}
+		st.col_names = out_names;
+		st.col_exprs = std::move(out_exprs);
 		auto new_bind = make_uniq<MeshFragmentScanBindData>(child_bind);
 		new_bind->column_names = std::move(out_names);
 		new_bind->column_types = std::move(out_types);
-		string sel;
-		for (size_t i = 0; i < proj_sqls.size(); ++i) {
-			if (i > 0) {
-				sel += ", ";
-			}
-			sel += proj_sqls[i];
-		}
-		new_bind->sql = "SELECT " + sel + " FROM (" + child_bind.sql + ") AS __proj";
+		new_bind->sql = RenderFragmentSql(st);
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(st);
 		const auto old_bindings = proj.GetColumnBindings();
 		op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
 		return;
@@ -735,10 +999,15 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		}
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		const auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind);
+
+		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__agg");
+		if (!CanInlineExpressions(st)) {
+			st = WrapFragmentState(st, "__agg");
+		}
+		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, &st);
 
 		vector<string> group_sqls;
-		vector<string> select_items;
+		vector<string> out_exprs;
 		vector<string> out_names;
 		vector<LogicalType> out_types;
 
@@ -750,7 +1019,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			}
 			const string col = "__g" + std::to_string(i);
 			group_sqls.push_back(SafeGroupBySql(gsql));
-			select_items.push_back(gsql + " AS " + QuoteMeshSqlIdentifier(col));
+			out_exprs.push_back(std::move(gsql));
 			out_names.push_back(col);
 			out_types.push_back(agg.groups[i]->GetReturnType());
 		}
@@ -761,39 +1030,43 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				return;
 			}
 			const string col = "__a" + std::to_string(i);
-			select_items.push_back(asql + " AS " + QuoteMeshSqlIdentifier(col));
+			out_exprs.push_back(std::move(asql));
 			out_names.push_back(col);
 			out_types.push_back(agg.expressions[i]->GetReturnType());
 		}
-		if (select_items.empty()) {
+		if (out_exprs.empty()) {
 			return;
 		}
+
+		st.is_grouped_or_agg = true;
+		st.col_names = out_names;
+		st.col_exprs = std::move(out_exprs);
+		st.group_by_exprs = std::move(group_sqls);
 
 		auto new_bind = make_uniq<MeshFragmentScanBindData>(child_bind);
 		new_bind->column_names = std::move(out_names);
 		new_bind->column_types = std::move(out_types);
-		string sql = "SELECT ";
-		for (size_t i = 0; i < select_items.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += select_items[i];
-		}
-		sql += " FROM (" + child_bind.sql + ") AS __agg";
-		if (!group_sqls.empty()) {
-			sql += " GROUP BY ";
-			for (size_t i = 0; i < group_sqls.size(); ++i) {
-				if (i > 0) {
-					sql += ", ";
-				}
-				sql += group_sqls[i];
-			}
-		}
-		new_bind->sql = std::move(sql);
-		new_bind->est_rows = group_sqls.empty() ? 1 : std::min<uint64_t>(child_bind.est_rows, 1000);
+		new_bind->sql = RenderFragmentSql(st);
+		new_bind->est_rows = st.group_by_exprs.empty() ? 1 : std::min<uint64_t>(child_bind.est_rows, 1000);
 		new_bind->est_bytes = new_bind->est_rows * 32;
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(st);
 		const auto old_bindings = agg.GetColumnBindings();
 		op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
+		return;
+	}
+
+	// 4b. LOGICAL_DISTINCT above MeshFragmentScan (W4.3 single-owner)
+	if (op->type == LogicalOperatorType::LOGICAL_DISTINCT && op->children.size() == 1 &&
+	    IsMeshFragmentGet(*op->children[0])) {
+		auto &dist = op->Cast<LogicalDistinct>();
+		if (dist.distinct_type != DistinctType::DISTINCT || dist.order_by) {
+			return;
+		}
+		auto &child_get = op->children[0]->Cast<LogicalGet>();
+		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
+		ApplyDistinctToFragmentState(child_bind, sql_map);
+		op = std::move(op->children[0]);
 		return;
 	}
 
@@ -816,7 +1089,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		BindingMap both_bm;
 		const auto lbindings = lget.GetColumnBindings();
 		const auto rbindings = rget.GetColumnBindings();
-		vector<string> select_items;
+		vector<string> out_exprs;
 		vector<string> out_names;
 		vector<LogicalType> out_types;
 
@@ -824,7 +1097,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			const string qname = "__jl." + QuoteMeshSqlIdentifier(lbind.column_names[i]);
 			both_bm[lbindings[i]] = {qname, lbind.column_types[i]};
 			const string out_col = "__j" + std::to_string(out_names.size());
-			select_items.push_back(qname + " AS " + QuoteMeshSqlIdentifier(out_col));
+			out_exprs.push_back(qname);
 			out_names.push_back(out_col);
 			out_types.push_back(lbind.column_types[i]);
 		}
@@ -833,7 +1106,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			both_bm[rbindings[i]] = {qname, rbind.column_types[i]};
 			if (join.join_type != JoinType::SEMI) {
 				const string out_col = "__j" + std::to_string(out_names.size());
-				select_items.push_back(qname + " AS " + QuoteMeshSqlIdentifier(out_col));
+				out_exprs.push_back(qname);
 				out_names.push_back(out_col);
 				out_types.push_back(rbind.column_types[i]);
 			}
@@ -888,20 +1161,25 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		const string jkw = (join.join_type == JoinType::LEFT)   ? " LEFT JOIN "
 		                   : (join.join_type == JoinType::SEMI) ? " SEMI JOIN "
 		                                                        : " INNER JOIN ";
-		string sel;
-		for (size_t i = 0; i < select_items.size(); ++i) {
-			if (i > 0) {
-				sel += ", ";
-			}
-			sel += select_items[i];
-		}
+		const auto lstate = GetOrFallbackFragmentState(sql_map, lbind, "__jl");
+		const auto rstate = GetOrFallbackFragmentState(sql_map, rbind, "__jr");
+		const string lfrom =
+		    IsBareBaseTableState(lstate) ? (lstate.from_sql + " AS __jl") : ("(" + lbind.sql + ") AS __jl");
+		const string rfrom =
+		    IsBareBaseTableState(rstate) ? (rstate.from_sql + " AS __jr") : ("(" + rbind.sql + ") AS __jr");
+
+		FragmentSqlState jst;
+		jst.from_sql = lfrom + jkw + rfrom + " ON " + on_sql;
+		jst.from_is_base_table = false;
+		jst.col_names = out_names;
+		jst.col_exprs = std::move(out_exprs);
+
 		auto new_bind = make_uniq<MeshFragmentScanBindData>();
 		new_bind->remote_node_id = lbind.remote_node_id;
 		new_bind->strategy = quack_mesh::FragmentExecStrategy::REMOTE_PUSHDOWN;
 		new_bind->column_names = std::move(out_names);
 		new_bind->column_types = std::move(out_types);
-		new_bind->sql = "SELECT " + sel + " FROM (" + lbind.sql + ") AS __jl" + jkw + "(" + rbind.sql +
-		                ") AS __jr ON " + on_sql;
+		new_bind->sql = RenderFragmentSql(jst);
 
 		Json lsh = Json::parse(lbind.schema_hash_spec, nullptr, false);
 		Json rsh = Json::parse(rbind.schema_hash_spec, nullptr, false);
@@ -920,6 +1198,8 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		new_bind->est_rows = std::max<uint64_t>(std::min(lbind.est_rows, rbind.est_rows), 1);
 		new_bind->est_bytes = new_bind->est_rows * 32;
 
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(jst);
 		const auto old_bindings = join.GetColumnBindings();
 		op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
 		return;
@@ -931,7 +1211,14 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &ord = op->Cast<LogicalOrder>();
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind);
+
+		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__ord");
+		const bool can_fuse_ord = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
+		if (!can_fuse_ord) {
+			st = WrapFragmentState(st, "__ord");
+		}
+		const bool inline_exprs = CanInlineExpressions(st);
+		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
 
 		vector<string> ord_items;
 		for (const auto &o : ord.orders) {
@@ -940,7 +1227,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
 				return;
 			}
-			string item = expr_sql + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
 			if (o.null_order == OrderByNullType::NULLS_FIRST) {
 				item += " NULLS FIRST";
 			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
@@ -949,14 +1236,9 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			ord_items.push_back(std::move(item));
 		}
 		if (!ord_items.empty()) {
-			string ord_sql;
-			for (size_t i = 0; i < ord_items.size(); ++i) {
-				if (i > 0) {
-					ord_sql += ", ";
-				}
-				ord_sql += ord_items[i];
-			}
-			child_bind.sql = "SELECT * FROM (" + child_bind.sql + ") AS __ord ORDER BY " + ord_sql;
+			st.order_by_items = std::move(ord_items);
+			child_bind.sql = RenderFragmentSql(st);
+			sql_map[&child_bind] = std::move(st);
 			op = std::move(op->children[0]);
 		}
 		return;
@@ -975,12 +1257,9 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		}
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		string lim_sql = " LIMIT " + std::to_string(lim.limit_val.GetConstantValue());
-		if (lim.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) {
-			lim_sql += " OFFSET " + std::to_string(lim.offset_val.GetConstantValue());
-		}
-		child_bind.sql = "SELECT * FROM (" + child_bind.sql + ") AS __lim" + lim_sql;
-		child_bind.est_rows = std::min<uint64_t>(child_bind.est_rows, lim.limit_val.GetConstantValue());
+		const bool has_off = (lim.offset_val.Type() == LimitNodeType::CONSTANT_VALUE);
+		const uint64_t off_val = has_off ? lim.offset_val.GetConstantValue() : 0;
+		ApplyLimitToFragmentState(child_bind, sql_map, lim.limit_val.GetConstantValue(), has_off, off_val);
 		op = std::move(op->children[0]);
 		return;
 	}
@@ -994,7 +1273,14 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		}
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind);
+
+		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__topn");
+		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
+		if (!can_fuse_topn) {
+			st = WrapFragmentState(st, "__topn");
+		}
+		const bool inline_exprs = CanInlineExpressions(st);
+		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
 
 		vector<string> ord_items;
 		ord_items.reserve(topn.orders.size());
@@ -1004,7 +1290,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
 				return;
 			}
-			string item = expr_sql + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
 			if (o.null_order == OrderByNullType::NULLS_FIRST) {
 				item += " NULLS FIRST";
 			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
@@ -1013,21 +1299,17 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			ord_items.push_back(std::move(item));
 		}
 
-		string ord_sql;
-		for (size_t i = 0; i < ord_items.size(); ++i) {
-			if (i > 0) {
-				ord_sql += ", ";
-			}
-			ord_sql += ord_items[i];
-		}
-		string sql = "SELECT * FROM (" + child_bind.sql + ") AS __topn ORDER BY " + ord_sql + " LIMIT " +
-		             std::to_string(topn.limit);
+		st.order_by_items = std::move(ord_items);
+		st.has_limit = true;
+		st.limit_val = topn.limit;
 		if (topn.offset > 0) {
-			sql += " OFFSET " + std::to_string(topn.offset);
+			st.has_offset = true;
+			st.offset_val = topn.offset;
 		}
-		child_bind.sql = std::move(sql);
+		child_bind.sql = RenderFragmentSql(st);
 		child_bind.est_rows = std::min<uint64_t>(child_bind.est_rows, topn.limit);
 		child_bind.est_bytes = std::min<uint64_t>(child_bind.est_bytes, child_bind.est_rows * 64);
+		sql_map[&child_bind] = std::move(st);
 		op = std::move(op->children[0]);
 		return;
 	}
@@ -1037,12 +1319,13 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 // Step 2: Push Remaining LOGICAL_FILTER Below LOGICAL_UNION (OPT-7)
 // ---------------------------------------------------------------------------
 
-void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOperator> &op, LogicalOperator &root_op) {
+void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOperator> &op, LogicalOperator &root_op,
+                                      FragmentSqlMap &sql_map) {
 	if (!op) {
 		return;
 	}
 	for (auto &child : op->children) {
-		PushFilterBelowUnionAllRecursive(optimizer, child, root_op);
+		PushFilterBelowUnionAllRecursive(optimizer, child, root_op, sql_map);
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->children.size() != 1 ||
 	    op->children[0]->type != LogicalOperatorType::LOGICAL_UNION) {
@@ -1060,14 +1343,23 @@ void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOp
 	}
 
 	const auto union_bindings = setop.GetColumnBindings();
+	const size_t num_branches = setop.children.size();
+	vector<FragmentSqlState> branch_states;
 	vector<BindingMap> branch_bms;
-	branch_bms.reserve(setop.children.size());
+	branch_states.reserve(num_branches);
+	branch_bms.reserve(num_branches);
 	for (const auto &ch : setop.children) {
 		const auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		branch_bms.push_back(BuildUnionBranchBindingMap(union_bindings, {}, bbind));
+		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__f");
+		const bool fuse_flat = CanInlineExpressions(st) && (st.where_clauses.empty() || AllSimpleColumnRefs(st));
+		if (!fuse_flat) {
+			st = WrapFragmentState(st, "__f");
+		}
+		branch_bms.push_back(BuildUnionBranchBindingMap(union_bindings, {}, bbind, &st));
+		branch_states.push_back(std::move(st));
 	}
 
-	vector<vector<string>> branch_clauses(setop.children.size());
+	vector<vector<string>> branch_clauses(num_branches);
 	vector<unique_ptr<Expression>> remaining;
 	bool pushed_any = false;
 
@@ -1076,9 +1368,9 @@ void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOp
 			remaining.push_back(std::move(expr));
 			continue;
 		}
-		vector<string> per_branch(setop.children.size());
+		vector<string> per_branch(num_branches);
 		bool all_ok = true;
-		for (size_t b = 0; b < setop.children.size(); ++b) {
+		for (size_t b = 0; b < num_branches; ++b) {
 			if (!TryDeparseBoundExpr(*expr, branch_bms[b], per_branch[b])) {
 				all_ok = false;
 				break;
@@ -1086,7 +1378,7 @@ void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOp
 		}
 		if (all_ok) {
 			pushed_any = true;
-			for (size_t b = 0; b < setop.children.size(); ++b) {
+			for (size_t b = 0; b < num_branches; ++b) {
 				branch_clauses[b].push_back(std::move(per_branch[b]));
 			}
 		} else {
@@ -1099,16 +1391,13 @@ void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOp
 		return;
 	}
 	if (pushed_any) {
-		for (size_t b = 0; b < setop.children.size(); ++b) {
+		for (size_t b = 0; b < num_branches; ++b) {
 			auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-			string where_sql;
-			for (size_t i = 0; i < branch_clauses[b].size(); ++i) {
-				if (i > 0) {
-					where_sql += " AND ";
-				}
-				where_sql += branch_clauses[b][i];
+			for (auto &cl : branch_clauses[b]) {
+				branch_states[b].where_clauses.push_back(std::move(cl));
 			}
-			bbind.sql = "SELECT * FROM (" + bbind.sql + ") AS __f WHERE " + where_sql;
+			bbind.sql = RenderFragmentSql(branch_states[b]);
+			sql_map[&bbind] = std::move(branch_states[b]);
 			if (bbind.est_rows > 10) {
 				bbind.est_rows = std::max<uint64_t>(bbind.est_rows / 5, 1);
 				bbind.est_bytes = std::max<uint64_t>(bbind.est_bytes / 5, 32);
@@ -1173,20 +1462,165 @@ struct PartialAggSpec {
 
 unique_ptr<BoundAggregateExpression> BindAggregateByName(ClientContext &context, FunctionBinder &fn_binder,
                                                          const string &name, unique_ptr<Expression> arg,
-                                                         AggregateType aggr_type = AggregateType::NON_DISTINCT) {
+                                                         AggregateType aggr_type = AggregateType::NON_DISTINCT,
+                                                         unique_ptr<Expression> filter = nullptr) {
 	auto &entry = Catalog::GetEntry<AggregateFunctionCatalogEntry>(
 	    context, QualifiedName(SYSTEM_CATALOG, DEFAULT_SCHEMA, Identifier(name)), QueryErrorContext());
 	vector<unique_ptr<Expression>> args;
-	args.push_back(std::move(arg));
-	const LogicalType arg_type = args[0]->GetReturnType();
-	auto afn = entry.functions.GetFunctionByArguments(context, {arg_type});
-	return fn_binder.BindAggregateFunction(afn, std::move(args), nullptr, aggr_type);
+	vector<LogicalType> arg_types;
+	if (arg) {
+		arg_types.push_back(arg->GetReturnType());
+		args.push_back(std::move(arg));
+	}
+	auto afn = entry.functions.GetFunctionByArguments(context, arg_types);
+	return fn_binder.BindAggregateFunction(afn, std::move(args), std::move(filter), aggr_type);
 }
 
 LogicalType ResolveDuckDBSumReturnType(ClientContext &context, FunctionBinder &fn_binder, const LogicalType &arg_type) {
 	auto dummy = make_uniq<BoundConstantExpression>(Value(arg_type));
 	auto bound_sum = BindAggregateByName(context, fn_binder, "sum", std::move(dummy));
 	return bound_sum->GetReturnType();
+}
+
+void WrapLocalBranchPartialAgg(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &child,
+                               const vector<ColumnBinding> &src_bindings,
+                               const vector<unique_ptr<Expression>> &base_group_exprs,
+                               const vector<PartialAggSpec> &agg_specs,
+                               const vector<unique_ptr<Expression>> &agg_arg_exprs,
+                               const vector<unique_ptr<Expression>> &agg_filter_exprs,
+                               const vector<LogicalType> &partial_types) {
+	if (child->types.empty()) {
+		child->ResolveOperatorTypes();
+	}
+	const auto ch_bindings = child->GetColumnBindings();
+	const auto ch_types = child->types;
+
+	FunctionBinder fn_binder(context);
+	vector<unique_ptr<Expression>> local_groups;
+	vector<unique_ptr<Expression>> local_aggs;
+	vector<std::pair<bool, size_t>> out_map;
+	out_map.reserve(partial_types.size());
+
+	for (const auto &ge : base_group_exprs) {
+		const size_t g_idx = local_groups.size();
+		local_groups.push_back(RemapColumnBindingsExpr(context, *ge, src_bindings, ch_bindings, ch_types));
+		out_map.emplace_back(true, g_idx);
+	}
+
+	for (size_t i = 0; i < agg_specs.size(); ++i) {
+		const auto &sp = agg_specs[i];
+		unique_ptr<Expression> fexpr =
+		    agg_filter_exprs[i] ? RemapColumnBindingsExpr(context, *agg_filter_exprs[i], src_bindings, ch_bindings,
+		                                                  ch_types)
+		                        : nullptr;
+		switch (sp.kind) {
+		case PartialAggSpec::COUNT_STAR: {
+			const size_t a_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "count_star", nullptr,
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, a_idx);
+			break;
+		}
+		case PartialAggSpec::COUNT_COL: {
+			auto aexpr = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			const size_t a_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "count", std::move(aexpr),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, a_idx);
+			break;
+		}
+		case PartialAggSpec::COUNT_DISTINCT: {
+			auto aexpr = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			if (fexpr) {
+				aexpr = make_uniq<BoundCaseExpression>(
+				    std::move(fexpr), std::move(aexpr), make_uniq<BoundConstantExpression>(Value(sp.arg_type)));
+			}
+			const size_t g_idx = local_groups.size();
+			local_groups.push_back(std::move(aexpr));
+			out_map.emplace_back(true, g_idx);
+			break;
+		}
+		case PartialAggSpec::SUM_COL: {
+			auto aexpr = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			const size_t a_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "sum", std::move(aexpr),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, a_idx);
+			break;
+		}
+		case PartialAggSpec::MIN_COL: {
+			auto aexpr = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			const size_t a_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "min", std::move(aexpr),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, a_idx);
+			break;
+		}
+		case PartialAggSpec::MAX_COL: {
+			auto aexpr = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			const size_t a_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "max", std::move(aexpr),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, a_idx);
+			break;
+		}
+		case PartialAggSpec::AVG_COL: {
+			auto aexpr_sum = RemapColumnBindingsExpr(context, *agg_arg_exprs[i], src_bindings, ch_bindings, ch_types);
+			auto aexpr_cnt = aexpr_sum->Copy();
+			auto fexpr_cnt = fexpr ? fexpr->Copy() : nullptr;
+			const size_t sum_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "sum", std::move(aexpr_sum),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr)));
+			out_map.emplace_back(false, sum_idx);
+			const size_t cnt_idx = local_aggs.size();
+			local_aggs.push_back(BindAggregateByName(context, fn_binder, "count", std::move(aexpr_cnt),
+			                                         AggregateType::NON_DISTINCT, std::move(fexpr_cnt)));
+			out_map.emplace_back(false, cnt_idx);
+			break;
+		}
+		}
+	}
+
+	const size_t num_local_groups = local_groups.size();
+	auto g_tab = optimizer.binder.GenerateTableIndex();
+	auto a_tab = optimizer.binder.GenerateTableIndex();
+	auto local_agg = make_uniq<LogicalAggregate>(g_tab, a_tab, std::move(local_aggs));
+	local_agg->groups = std::move(local_groups);
+	local_agg->children.push_back(std::move(child));
+	local_agg->ResolveOperatorTypes();
+
+	bool identity_and_typed = (local_agg->types.size() == partial_types.size() && out_map.size() == partial_types.size());
+	for (size_t p = 0; identity_and_typed && p < out_map.size(); ++p) {
+		const size_t actual_pos = out_map[p].first ? out_map[p].second : (num_local_groups + out_map[p].second);
+		if (actual_pos != p || local_agg->types[p] != partial_types[p]) {
+			identity_and_typed = false;
+		}
+	}
+	if (identity_and_typed) {
+		child = std::move(local_agg);
+		return;
+	}
+
+	vector<unique_ptr<Expression>> align_exprs;
+	align_exprs.reserve(out_map.size());
+	for (size_t p = 0; p < out_map.size(); ++p) {
+		const bool is_grp = out_map[p].first;
+		const size_t idx = out_map[p].second;
+		const size_t actual_pos = is_grp ? idx : (num_local_groups + idx);
+		const ColumnBinding bnd = is_grp ? ColumnBinding(g_tab, ProjectionIndex(idx))
+		                                 : ColumnBinding(a_tab, ProjectionIndex(idx));
+		auto ref = make_uniq<BoundColumnRefExpression>(local_agg->types[actual_pos], bnd);
+		if (local_agg->types[actual_pos] != partial_types[p]) {
+			align_exprs.push_back(BoundCastExpression::AddCastToType(context, std::move(ref), partial_types[p]));
+		} else {
+			align_exprs.push_back(std::move(ref));
+		}
+	}
+	auto proj_tab = optimizer.binder.GenerateTableIndex();
+	auto align_proj = make_uniq<LogicalProjection>(proj_tab, std::move(align_exprs));
+	align_proj->children.push_back(std::move(local_agg));
+	align_proj->ResolveOperatorTypes();
+	child = std::move(align_proj);
 }
 
 void BuildCoordinatorPartialCombiners(ClientContext &context, Optimizer &optimizer, LogicalAggregate &agg,
@@ -1376,6 +1810,9 @@ bool ShouldSkipDistinctPushdownByNdv(ClientContext &context, LogicalSetOperation
 	}
 
 	for (const auto &ch : setop.children) {
+		if (!IsMeshFragmentGet(*ch)) {
+			continue;
+		}
 		const auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
 		if (union_col_idx >= bbind.column_names.size()) {
 			continue;
@@ -1404,7 +1841,7 @@ bool ShouldSkipDistinctPushdownByNdv(ClientContext &context, LogicalSetOperation
 }
 
 bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                                      LogicalOperator &root_op) {
+                                      LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	if (op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op->children.size() != 1) {
 		return false;
 	}
@@ -1427,34 +1864,60 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 	if (!setop.setop_all || setop.children.size() < 2) {
 		return false;
 	}
-	for (const auto &ch : setop.children) {
-		if (!IsMeshFragmentGet(*ch)) {
-			return false;
+
+	// W4.1: Allow all-remote OR mixed local + remote UNION ALL (require >= 1 remote MeshFragmentScan branch)
+	const size_t num_branches = setop.children.size();
+	vector<bool> branch_is_remote(num_branches, false);
+	size_t remote_count = 0;
+	for (size_t b = 0; b < num_branches; ++b) {
+		if (IsMeshFragmentGet(*setop.children[b])) {
+			branch_is_remote[b] = true;
+			remote_count++;
 		}
+	}
+	if (remote_count == 0) {
+		return false;
 	}
 
 	const auto union_bindings = setop.GetColumnBindings();
-	vector<BindingMap> branch_bms;
-	branch_bms.reserve(setop.children.size());
-	for (const auto &ch : setop.children) {
-		const auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		branch_bms.push_back(BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind));
+	vector<FragmentSqlState> branch_states(num_branches);
+	vector<BindingMap> branch_bms(num_branches);
+	for (size_t b = 0; b < num_branches; ++b) {
+		if (!branch_is_remote[b]) {
+			continue;
+		}
+		const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__pagg");
+		if (!CanInlineExpressions(st)) {
+			st = WrapFragmentState(st, "__pagg");
+		}
+		branch_bms[b] = BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind, &st);
+		branch_states[b] = std::move(st);
 	}
 
-	// Validate & deparse all group expressions across every branch
-	const size_t num_branches = setop.children.size();
+	// Validate & deparse all group expressions across every remote branch (and substitute for local branches)
 	vector<vector<string>> branch_group_sqls(num_branches);
+	vector<unique_ptr<Expression>> subst_groups;
+	subst_groups.reserve(agg.groups.size());
 	for (const auto &g : agg.groups) {
 		if (!g || IsVolatileExpression(*g)) {
 			return false;
 		}
+		auto sg = SubstituteProjectionExpr(*g, mid_projs);
+		if (!sg || IsVolatileExpression(*sg)) {
+			return false;
+		}
 		for (size_t b = 0; b < num_branches; ++b) {
+			if (!branch_is_remote[b]) {
+				continue;
+			}
 			string gsql;
 			if (!TryDeparseBoundExpr(*g, branch_bms[b], gsql)) {
 				return false;
 			}
 			branch_group_sqls[b].push_back(std::move(gsql));
 		}
+		subst_groups.push_back(std::move(sg));
 	}
 
 	// Validate & classify all aggregates
@@ -1463,6 +1926,8 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 	agg_specs.reserve(agg.expressions.size());
 	vector<vector<string>> branch_arg_sqls(num_branches, vector<string>(agg.expressions.size()));
 	vector<vector<string>> branch_filter_sqls(num_branches, vector<string>(agg.expressions.size()));
+	vector<unique_ptr<Expression>> subst_arg_exprs(agg.expressions.size());
+	vector<unique_ptr<Expression>> subst_filter_exprs(agg.expressions.size());
 	size_t distinct_count = 0;
 
 	for (size_t i = 0; i < agg.expressions.size(); ++i) {
@@ -1485,11 +1950,19 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 			if (IsVolatileExpression(*ba.GetFilter())) {
 				return false;
 			}
+			auto sf = SubstituteProjectionExpr(*ba.GetFilter(), mid_projs);
+			if (!sf || IsVolatileExpression(*sf)) {
+				return false;
+			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*ba.GetFilter(), branch_bms[b], branch_filter_sqls[b][i])) {
 					return false;
 				}
 			}
+			subst_filter_exprs[i] = std::move(sf);
 		}
 
 		if (ba.IsDistinct()) {
@@ -1499,25 +1972,38 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 			if (!ba_children[0] || IsVolatileExpression(*ba_children[0])) {
 				return false;
 			}
+			auto sa = SubstituteProjectionExpr(*ba_children[0], mid_projs);
+			if (!sa || IsVolatileExpression(*sa)) {
+				return false;
+			}
 			if (ShouldSkipDistinctPushdownByNdv(context, setop, mid_projs, *ba_children[0])) {
 				return false;
 			}
 			spec.kind = PartialAggSpec::COUNT_DISTINCT;
 			spec.arg_type = ba_children[0]->GetReturnType();
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*ba_children[0], branch_bms[b], branch_arg_sqls[b][i])) {
 					return false;
 				}
 			}
+			subst_arg_exprs[i] = std::move(sa);
 			distinct_count++;
 		} else if (fname == "count_star" && ba_children.empty()) {
 			spec.kind = PartialAggSpec::COUNT_STAR;
 		} else if (ba_children.size() == 1 && ba_children[0] && !IsVolatileExpression(*ba_children[0])) {
+			auto sa = SubstituteProjectionExpr(*ba_children[0], mid_projs);
+			if (!sa || IsVolatileExpression(*sa)) {
+				return false;
+			}
 			spec.arg_type = ba_children[0]->GetReturnType();
 			if (fname == "count") {
 				spec.kind = PartialAggSpec::COUNT_COL;
 			} else if (fname == "sum" || fname == "sum_no_overflow") {
 				spec.kind = PartialAggSpec::SUM_COL;
+				spec.partial_sum_type = ResolveDuckDBSumReturnType(context, fn_binder, spec.arg_type);
 			} else if (fname == "min") {
 				spec.kind = PartialAggSpec::MIN_COL;
 			} else if (fname == "max") {
@@ -1529,10 +2015,14 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*ba_children[0], branch_bms[b], branch_arg_sqls[b][i])) {
 					return false;
 				}
 			}
+			subst_arg_exprs[i] = std::move(sa);
 		} else {
 			return false;
 		}
@@ -1559,6 +2049,9 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 		} else if (sp.kind == PartialAggSpec::COUNT_DISTINCT) {
 			partial_names.push_back("__ud" + std::to_string(distinct_alias_idx++));
 			partial_types.push_back(sp.arg_type);
+		} else if (sp.kind == PartialAggSpec::SUM_COL) {
+			partial_names.push_back("__ua" + std::to_string(i));
+			partial_types.push_back(sp.partial_sum_type);
 		} else if (sp.kind == PartialAggSpec::AVG_COL) {
 			partial_names.push_back("__ua" + std::to_string(i) + "_sum");
 			partial_types.push_back(sp.partial_sum_type);
@@ -1570,32 +2063,34 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 		}
 	}
 
-	// Rewrite every MeshFragmentScan branch of the UNION ALL
+	// Rewrite every branch of the UNION ALL (remote -> flat MeshFragmentScan SQL, local -> local LogicalAggregate)
 	for (size_t b = 0; b < num_branches; ++b) {
 		auto &ch = setop.children[b];
+		if (!branch_is_remote[b]) {
+			WrapLocalBranchPartialAgg(context, optimizer, ch, union_bindings, subst_groups, agg_specs, subst_arg_exprs,
+			                          subst_filter_exprs, partial_types);
+			continue;
+		}
 		auto &bget = ch->Cast<LogicalGet>();
 		auto &bbind = bget.bind_data->Cast<MeshFragmentScanBindData>();
 
-		vector<string> sel_parts;
+		vector<string> out_exprs;
 		vector<string> grp_parts;
 		for (size_t i = 0; i < agg.groups.size(); ++i) {
 			const string &gsql = branch_group_sqls[b][i];
 			grp_parts.push_back(SafeGroupBySql(gsql));
-			sel_parts.push_back(gsql + " AS " + QuoteMeshSqlIdentifier(partial_names[i]));
+			out_exprs.push_back(gsql);
 		}
-		size_t pname_idx = agg.groups.size();
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
 			const auto &sp = agg_specs[i];
 			const string filter_clause =
 			    sp.has_filter ? (" FILTER (WHERE " + branch_filter_sqls[b][i] + ")") : "";
 			switch (sp.kind) {
 			case PartialAggSpec::COUNT_STAR:
-				sel_parts.push_back("COUNT(*)" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("COUNT(*)" + filter_clause);
 				break;
 			case PartialAggSpec::COUNT_COL:
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::COUNT_DISTINCT: {
 				string dist_expr_sql = branch_arg_sqls[b][i];
@@ -1604,54 +2099,40 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 					                ") ELSE CAST(NULL AS " + sp.arg_type.ToString() + ") END)";
 				}
 				grp_parts.push_back(SafeGroupBySql(dist_expr_sql));
-				sel_parts.push_back(dist_expr_sql + " AS " + QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back(std::move(dist_expr_sql));
 				break;
 			}
 			case PartialAggSpec::SUM_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MIN_COL:
-				sel_parts.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MAX_COL:
-				sel_parts.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::AVG_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			}
 		}
+
+		auto &st = branch_states[b];
+		st.is_grouped_or_agg = true;
+		st.col_names = partial_names;
+		st.col_exprs = std::move(out_exprs);
+		st.group_by_exprs = std::move(grp_parts);
 
 		auto new_bind = make_uniq<MeshFragmentScanBindData>(bbind);
 		new_bind->strategy = quack_mesh::FragmentExecStrategy::PARTIAL_AGG_PUSHDOWN;
 		new_bind->column_names = partial_names;
 		new_bind->column_types = partial_types;
-		string sql = "SELECT ";
-		for (size_t i = 0; i < sel_parts.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += sel_parts[i];
-		}
-		sql += " FROM (" + bbind.sql + ") AS __pagg";
-		if (!grp_parts.empty()) {
-			sql += " GROUP BY ";
-			for (size_t i = 0; i < grp_parts.size(); ++i) {
-				if (i > 0) {
-					sql += ", ";
-				}
-				sql += grp_parts[i];
-			}
-		}
-		new_bind->sql = std::move(sql);
-		new_bind->est_rows = grp_parts.empty() ? 1 : std::min<uint64_t>(bbind.est_rows, 1000);
+		new_bind->sql = RenderFragmentSql(st);
+		new_bind->est_rows = st.group_by_exprs.empty() ? 1 : std::min<uint64_t>(bbind.est_rows, 1000);
 		new_bind->est_bytes = new_bind->est_rows * 32;
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(st);
 
 		ch = MakeFragmentGetNoRemap(optimizer, std::move(new_bind));
 	}
@@ -1682,24 +2163,35 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 }
 
 // ---------------------------------------------------------------------------
-// Step 3b: Push Partial Aggregates into DuckDB 2.0.1 __aggregate_cte_ (Q7!)
+// Step 3b: Push Partial Aggregates into DuckDB 2.0.1 __aggregate_cte_ (W2 Q7!)
 // ---------------------------------------------------------------------------
 // DuckDB 2.0.1's mandatory MultiStageAggregateRewriter lowers queries mixing
 // COUNT(DISTINCT d) with regular/filtered aggregates into a LogicalMaterializedCTE
 // whose body is (optional Projection) -> LogicalUnion and whose consumer scans the
 // CTE twice: once for distinct dedup (GROUP BY G..., d) and once for regular aggs
-// (GROUP BY G..., aggs). Pushing GROUP BY G..., d + partial regular aggs into the
-// CTE's UNION ALL shard branches cuts wire traffic by ~1,700x with 100% exactness
-// (including NULLs in d and empty shards).
+// (GROUP BY G..., aggs).
+//
+// W2 Root-Cause Fix:
+//   When LogicalUnion feeds PhysicalCTE directly, PhysicalCTE::preserve_order=true
+//   and parallel=false force PhysicalUnion::BuildPipelines(order_matters=true),
+//   executing all N shard RPCs SERIALLY 1-by-1 (~141ms on 12 shards).
+//   Inserting a coordinator pre-combiner LogicalAggregate(GROUP BY G..., d;
+//   partial combiners) directly ABOVE LogicalUnion inside cte.children[0]:
+//     1. Replaces PhysicalUnion's sink with PhysicalHashAggregate (SinkOrderDependent=false,
+//        ParallelSink=true) -> ALL shards execute IN PARALLEL even with default
+//        preserve_insertion_order=true!
+//     2. Deduplicates cross-shard (G..., d) keys ONCE before materializing the CTE,
+//        and sets PhysicalCTE::preserve_order=false, parallel=true.
+//     3. Preserves 100% exactness (NULLs, empty shards, multiple filtered aggs).
 
 bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                                      LogicalOperator &root_op) {
+                                      LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	if (!op || op->type != LogicalOperatorType::LOGICAL_MATERIALIZED_CTE || op->children.size() != 2) {
 		return false;
 	}
 	auto &cte = op->Cast<LogicalMaterializedCTE>();
 
-	// Match CTE body: (optional chain of LogicalProjections) -> LogicalUnion of MeshFragmentScans
+	// Match CTE body: (optional chain of LogicalProjections) -> LogicalUnion (>= 1 remote MeshFragmentScan)
 	LogicalOperator *union_cand = cte.children[0].get();
 	vector<LogicalProjection *> cte_projs;
 	while (union_cand->type == LogicalOperatorType::LOGICAL_PROJECTION && union_cand->children.size() == 1) {
@@ -1713,10 +2205,17 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	if (!setop.setop_all || setop.children.size() < 2) {
 		return false;
 	}
-	for (const auto &ch : setop.children) {
-		if (!IsMeshFragmentGet(*ch)) {
-			return false;
+	const size_t num_branches = setop.children.size();
+	vector<bool> branch_is_remote(num_branches, false);
+	size_t remote_count = 0;
+	for (size_t b = 0; b < num_branches; ++b) {
+		if (IsMeshFragmentGet(*setop.children[b])) {
+			branch_is_remote[b] = true;
+			remote_count++;
 		}
+	}
+	if (remote_count == 0) {
+		return false;
 	}
 
 	// Find all LogicalCTERefs in cte.children[1] referencing cte.table_index
@@ -1795,28 +2294,43 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	auto &agg_dist = (*dist_cons->agg_slot)->Cast<LogicalAggregate>();
 	auto &agg_reg = (*reg_cons->agg_slot)->Cast<LogicalAggregate>();
 
-	// Build per-branch SQL strings for each CTE output column
+	// Build per-branch flat SQL states & per-branch SQL strings for each CTE output column
 	const auto union_bindings = setop.GetColumnBindings();
 	const auto cte_body_bindings = cte.children[0]->GetColumnBindings();
-	const size_t num_branches = setop.children.size();
 	const size_t num_cte_cols = cte_body_bindings.size();
+	if (cte.children[0]->types.empty()) {
+		cte.children[0]->ResolveOperatorTypes();
+	}
+	const auto cte_body_types = cte.children[0]->types;
 
+	vector<FragmentSqlState> branch_states(num_branches);
 	vector<vector<BindingSqlInfo>> branch_cte_cols(num_branches, vector<BindingSqlInfo>(num_cte_cols));
 	for (size_t b = 0; b < num_branches; ++b) {
+		if (!branch_is_remote[b]) {
+			continue;
+		}
 		const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap base_bm = BuildUnionBranchBindingMap(union_bindings, cte_projs, bbind);
+		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__pagg");
+		if (!CanInlineExpressions(st)) {
+			st = WrapFragmentState(st, "__pagg");
+		}
+		const BindingMap base_bm = BuildUnionBranchBindingMap(union_bindings, cte_projs, bbind, &st);
 		for (size_t c = 0; c < num_cte_cols; ++c) {
 			auto it = base_bm.find(cte_body_bindings[c]);
 			if (it != base_bm.end()) {
 				branch_cte_cols[b][c] = it->second;
 			}
 		}
+		branch_states[b] = std::move(st);
 	}
 
 	auto build_consumer_bms = [&](const CteAggConsumer &cons) -> vector<BindingMap> {
 		vector<BindingMap> bms(num_branches);
 		const auto ref_bindings = cons.cte_ref->GetColumnBindings();
 		for (size_t b = 0; b < num_branches; ++b) {
+			if (!branch_is_remote[b]) {
+				continue;
+			}
 			BindingMap bm;
 			for (size_t c = 0; c < ref_bindings.size() && c < num_cte_cols; ++c) {
 				if (!branch_cte_cols[b][c].sql_name.empty()) {
@@ -1829,21 +2343,42 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		return bms;
 	};
 
+	auto resolve_consumer_expr_to_union = [&](const Expression &expr,
+	                                          const CteAggConsumer &cons) -> unique_ptr<Expression> {
+		auto s1 = SubstituteProjectionExpr(expr, cons.mid_projs);
+		if (!s1) {
+			return nullptr;
+		}
+		const auto ref_bindings = cons.cte_ref->GetColumnBindings();
+		auto s2 = RemapColumnBindingsExpr(context, *s1, ref_bindings, cte_body_bindings, cte_body_types);
+		return SubstituteProjectionExpr(*s2, cte_projs);
+	};
+
 	const auto dist_bms = build_consumer_bms(*dist_cons);
 	const auto reg_bms = build_consumer_bms(*reg_cons);
 
-	// Deparse distinct-dedup groups across every branch
+	// Deparse distinct-dedup groups across every remote branch & resolve to union_bindings for local branches
 	const size_t num_dist_groups = agg_dist.groups.size();
 	vector<vector<string>> branch_dist_group_sqls(num_branches, vector<string>(num_dist_groups));
+	vector<unique_ptr<Expression>> union_dist_groups;
+	union_dist_groups.reserve(num_dist_groups);
 	for (size_t k = 0; k < num_dist_groups; ++k) {
 		if (!agg_dist.groups[k] || IsVolatileExpression(*agg_dist.groups[k])) {
 			return false;
 		}
+		auto ug = resolve_consumer_expr_to_union(*agg_dist.groups[k], *dist_cons);
+		if (!ug || IsVolatileExpression(*ug)) {
+			return false;
+		}
 		for (size_t b = 0; b < num_branches; ++b) {
+			if (!branch_is_remote[b]) {
+				continue;
+			}
 			if (!TryDeparseBoundExpr(*agg_dist.groups[k], dist_bms[b], branch_dist_group_sqls[b][k])) {
 				return false;
 			}
 		}
+		union_dist_groups.push_back(std::move(ug));
 	}
 
 	// Deparse regular groups & map each regular group to a matching distinct-dedup group column
@@ -1855,6 +2390,9 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		}
 		vector<string> reg_gsql(num_branches);
 		for (size_t b = 0; b < num_branches; ++b) {
+			if (!branch_is_remote[b]) {
+				continue;
+			}
 			if (!TryDeparseBoundExpr(*agg_reg.groups[g], reg_bms[b], reg_gsql[b])) {
 				return false;
 			}
@@ -1866,6 +2404,9 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 			}
 			bool all_eq = true;
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (branch_dist_group_sqls[b][k] != reg_gsql[b]) {
 					all_eq = false;
 					break;
@@ -1911,6 +2452,8 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	agg_specs.reserve(agg_reg.expressions.size());
 	vector<vector<string>> branch_arg_sqls(num_branches, vector<string>(agg_reg.expressions.size()));
 	vector<vector<string>> branch_filter_sqls(num_branches, vector<string>(agg_reg.expressions.size()));
+	vector<unique_ptr<Expression>> union_arg_exprs(agg_reg.expressions.size());
+	vector<unique_ptr<Expression>> union_filter_exprs(agg_reg.expressions.size());
 
 	for (size_t i = 0; i < agg_reg.expressions.size(); ++i) {
 		const auto &a = agg_reg.expressions[i];
@@ -1932,21 +2475,34 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 			if (IsVolatileExpression(*ba.GetFilter())) {
 				return false;
 			}
+			auto uf = resolve_consumer_expr_to_union(*ba.GetFilter(), *reg_cons);
+			if (!uf || IsVolatileExpression(*uf)) {
+				return false;
+			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*ba.GetFilter(), reg_bms[b], branch_filter_sqls[b][i])) {
 					return false;
 				}
 			}
+			union_filter_exprs[i] = std::move(uf);
 		}
 
 		if (fname == "count_star" && ba_children.empty()) {
 			spec.kind = PartialAggSpec::COUNT_STAR;
 		} else if (ba_children.size() == 1 && ba_children[0] && !IsVolatileExpression(*ba_children[0])) {
+			auto ua = resolve_consumer_expr_to_union(*ba_children[0], *reg_cons);
+			if (!ua || IsVolatileExpression(*ua)) {
+				return false;
+			}
 			spec.arg_type = ba_children[0]->GetReturnType();
 			if (fname == "count") {
 				spec.kind = PartialAggSpec::COUNT_COL;
 			} else if (fname == "sum" || fname == "sum_no_overflow") {
 				spec.kind = PartialAggSpec::SUM_COL;
+				spec.partial_sum_type = ResolveDuckDBSumReturnType(context, fn_binder, spec.arg_type);
 			} else if (fname == "min") {
 				spec.kind = PartialAggSpec::MIN_COL;
 			} else if (fname == "max") {
@@ -1958,17 +2514,21 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*ba_children[0], reg_bms[b], branch_arg_sqls[b][i])) {
 					return false;
 				}
 			}
+			union_arg_exprs[i] = std::move(ua);
 		} else {
 			return false;
 		}
 		agg_specs.push_back(std::move(spec));
 	}
 
-	// Build new CTE partial schema: [__ug0..D-1, __ua0..]
+	// Build branch partial schema: [__ug0..D-1, __ua0..]
 	vector<string> partial_names;
 	vector<LogicalType> partial_types;
 	for (size_t k = 0; k < num_dist_groups; ++k) {
@@ -1981,6 +2541,9 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		if (sp.kind == PartialAggSpec::COUNT_STAR || sp.kind == PartialAggSpec::COUNT_COL) {
 			partial_names.push_back("__ua" + std::to_string(i));
 			partial_types.push_back(LogicalType::BIGINT);
+		} else if (sp.kind == PartialAggSpec::SUM_COL) {
+			partial_names.push_back("__ua" + std::to_string(i));
+			partial_types.push_back(sp.partial_sum_type);
 		} else if (sp.kind == PartialAggSpec::AVG_COL) {
 			partial_names.push_back("__ua" + std::to_string(i) + "_sum");
 			partial_types.push_back(sp.partial_sum_type);
@@ -1992,87 +2555,123 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		}
 	}
 
-	// Rewrite every MeshFragmentScan branch in setop
+	// Rewrite every branch in setop (remote -> flat MeshFragmentScan, local -> local LogicalAggregate)
 	for (size_t b = 0; b < num_branches; ++b) {
 		auto &ch = setop.children[b];
+		if (!branch_is_remote[b]) {
+			WrapLocalBranchPartialAgg(context, optimizer, ch, union_bindings, union_dist_groups, agg_specs,
+			                          union_arg_exprs, union_filter_exprs, partial_types);
+			continue;
+		}
 		const auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
 
-		vector<string> sel_parts;
+		vector<string> out_exprs;
 		vector<string> grp_parts;
 		for (size_t k = 0; k < num_dist_groups; ++k) {
 			const string &gsql = branch_dist_group_sqls[b][k];
 			grp_parts.push_back(SafeGroupBySql(gsql));
-			sel_parts.push_back(gsql + " AS " + QuoteMeshSqlIdentifier(partial_names[k]));
+			out_exprs.push_back(gsql);
 		}
-		size_t pname_idx = num_dist_groups;
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
 			const auto &sp = agg_specs[i];
 			const string filter_clause =
 			    sp.has_filter ? (" FILTER (WHERE " + branch_filter_sqls[b][i] + ")") : "";
 			switch (sp.kind) {
 			case PartialAggSpec::COUNT_STAR:
-				sel_parts.push_back("COUNT(*)" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("COUNT(*)" + filter_clause);
 				break;
 			case PartialAggSpec::COUNT_COL:
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::SUM_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MIN_COL:
-				sel_parts.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MAX_COL:
-				sel_parts.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::AVG_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[pname_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			default:
 				break;
 			}
 		}
 
+		auto &st = branch_states[b];
+		st.is_grouped_or_agg = true;
+		st.col_names = partial_names;
+		st.col_exprs = std::move(out_exprs);
+		st.group_by_exprs = std::move(grp_parts);
+
 		auto new_bind = make_uniq<MeshFragmentScanBindData>(bbind);
 		new_bind->strategy = quack_mesh::FragmentExecStrategy::PARTIAL_AGG_PUSHDOWN;
 		new_bind->column_names = partial_names;
 		new_bind->column_types = partial_types;
-		string sql = "SELECT ";
-		for (size_t i = 0; i < sel_parts.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += sel_parts[i];
-		}
-		sql += " FROM (" + bbind.sql + ") AS __pagg GROUP BY ";
-		for (size_t i = 0; i < grp_parts.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += grp_parts[i];
-		}
-		new_bind->sql = std::move(sql);
+		new_bind->sql = RenderFragmentSql(st);
 		new_bind->est_rows = std::min<uint64_t>(bbind.est_rows, 1000);
 		new_bind->est_bytes = new_bind->est_rows * 32;
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(st);
 		ch = MakeFragmentGetNoRemap(optimizer, std::move(new_bind));
 	}
 
-	// Update setop & CTE body schema
+	// Update setop schema
 	setop.column_count = partial_types.size();
 	setop.types = partial_types;
 	setop.ResolveOperatorTypes();
-	if (!cte_projs.empty()) {
-		cte.children[0] = std::move(cte_projs.back()->children[0]);
+	const auto new_union_bindings = setop.GetColumnBindings();
+
+	unique_ptr<LogicalOperator> cte_union_owner =
+	    cte_projs.empty() ? std::move(cte.children[0]) : std::move(cte_projs.back()->children[0]);
+
+	// W2 FIX: Insert coordinator pre-combiner LogicalAggregate(GROUP BY G..., d; partial combiners)
+	// directly above LogicalUnion inside cte.children[0] so PhysicalUnion's sink is PhysicalHashAggregate
+	// (SinkOrderDependent() == false, ParallelSink() == true) -> ALL shards run in parallel!
+	vector<unique_ptr<Expression>> pre_groups;
+	pre_groups.reserve(num_dist_groups);
+	for (size_t k = 0; k < num_dist_groups; ++k) {
+		pre_groups.push_back(make_uniq<BoundColumnRefExpression>(partial_types[k], new_union_bindings[k]));
 	}
-	cte.column_count = partial_types.size();
+	vector<unique_ptr<Expression>> pre_agg_exprs;
+	size_t p_idx = num_dist_groups;
+	for (const auto &sp : agg_specs) {
+		if (sp.kind == PartialAggSpec::COUNT_STAR || sp.kind == PartialAggSpec::COUNT_COL ||
+		    sp.kind == PartialAggSpec::SUM_COL) {
+			auto ref = make_uniq<BoundColumnRefExpression>(partial_types[p_idx], new_union_bindings[p_idx]);
+			p_idx++;
+			pre_agg_exprs.push_back(BindAggregateByName(context, fn_binder, "sum", std::move(ref)));
+		} else if (sp.kind == PartialAggSpec::MIN_COL) {
+			auto ref = make_uniq<BoundColumnRefExpression>(partial_types[p_idx], new_union_bindings[p_idx]);
+			p_idx++;
+			pre_agg_exprs.push_back(BindAggregateByName(context, fn_binder, "min", std::move(ref)));
+		} else if (sp.kind == PartialAggSpec::MAX_COL) {
+			auto ref = make_uniq<BoundColumnRefExpression>(partial_types[p_idx], new_union_bindings[p_idx]);
+			p_idx++;
+			pre_agg_exprs.push_back(BindAggregateByName(context, fn_binder, "max", std::move(ref)));
+		} else if (sp.kind == PartialAggSpec::AVG_COL) {
+			auto sref = make_uniq<BoundColumnRefExpression>(partial_types[p_idx], new_union_bindings[p_idx]);
+			p_idx++;
+			auto cref = make_uniq<BoundColumnRefExpression>(partial_types[p_idx], new_union_bindings[p_idx]);
+			p_idx++;
+			pre_agg_exprs.push_back(BindAggregateByName(context, fn_binder, "sum", std::move(sref)));
+			pre_agg_exprs.push_back(BindAggregateByName(context, fn_binder, "sum", std::move(cref)));
+		}
+	}
+
+	auto pre_g_idx = optimizer.binder.GenerateTableIndex();
+	auto pre_a_idx = optimizer.binder.GenerateTableIndex();
+	auto cte_pre_agg = make_uniq<LogicalAggregate>(pre_g_idx, pre_a_idx, std::move(pre_agg_exprs));
+	cte_pre_agg->groups = std::move(pre_groups);
+	cte_pre_agg->children.push_back(std::move(cte_union_owner));
+	cte_pre_agg->ResolveOperatorTypes();
+	const auto cte_types = cte_pre_agg->types;
+
+	cte.children[0] = std::move(cte_pre_agg);
+	cte.column_count = cte_types.size();
 	cte.filter_dependency.reset();
 
 	vector<Identifier> partial_idents;
@@ -2082,7 +2681,7 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	}
 
 	// Update distinct-dedup consumer
-	dist_cons->cte_ref->chunk_types = partial_types;
+	dist_cons->cte_ref->chunk_types = cte_types;
 	dist_cons->cte_ref->bound_columns = partial_idents;
 	dist_cons->cte_ref->ResolveOperatorTypes();
 	const auto new_dist_ref_bindings = dist_cons->cte_ref->GetColumnBindings();
@@ -2091,13 +2690,13 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	}
 	agg_dist.groups.clear();
 	for (size_t k = 0; k < num_dist_groups; ++k) {
-		agg_dist.groups.push_back(make_uniq<BoundColumnRefExpression>(partial_types[k], new_dist_ref_bindings[k]));
+		agg_dist.groups.push_back(make_uniq<BoundColumnRefExpression>(cte_types[k], new_dist_ref_bindings[k]));
 	}
 	agg_dist.ResolveOperatorTypes();
 
 	// Update regular aggregate consumer
 	const auto old_reg_agg_bindings = agg_reg.GetColumnBindings();
-	reg_cons->cte_ref->chunk_types = partial_types;
+	reg_cons->cte_ref->chunk_types = cte_types;
 	reg_cons->cte_ref->bound_columns = partial_idents;
 	reg_cons->cte_ref->ResolveOperatorTypes();
 	const auto new_reg_ref_bindings = reg_cons->cte_ref->GetColumnBindings();
@@ -2108,30 +2707,139 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 	for (size_t g = 0; g < reg_group_to_cte_col.size(); ++g) {
 		const size_t cte_col = reg_group_to_cte_col[g];
 		agg_reg.groups.push_back(
-		    make_uniq<BoundColumnRefExpression>(partial_types[cte_col], new_reg_ref_bindings[cte_col]));
+		    make_uniq<BoundColumnRefExpression>(cte_types[cte_col], new_reg_ref_bindings[cte_col]));
 	}
 	BuildCoordinatorPartialCombiners(context, optimizer, agg_reg, *reg_cons->agg_slot, root_op, agg_specs,
-	                                 new_reg_ref_bindings, partial_types, num_dist_groups, old_reg_agg_bindings);
+	                                 new_reg_ref_bindings, cte_types, num_dist_groups, old_reg_agg_bindings);
 
 	cte.ResolveOperatorTypes();
 	return true;
 }
 
 void PushUnionAllRecursive(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                           LogicalOperator &root_op) {
+                           LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	for (auto &child : op->children) {
-		PushUnionAllRecursive(context, optimizer, child, root_op);
+		PushUnionAllRecursive(context, optimizer, child, root_op, sql_map);
 	}
-	if (!TryPushUnionAllPartialAggregates(context, optimizer, op, root_op)) {
-		TryPushMaterializedCtePartialAgg(context, optimizer, op, root_op);
+	if (!TryPushUnionAllPartialAggregates(context, optimizer, op, root_op, sql_map)) {
+		TryPushMaterializedCtePartialAgg(context, optimizer, op, root_op, sql_map);
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Step 4: Push Top-N Below UNION ALL (OPT-4 / Q4, Q8)
+// Step 3c: Push SELECT DISTINCT & Deduplicating UNION Pushdown (W4.3)
 // ---------------------------------------------------------------------------
 
-bool TryPushUnionAllTopN(unique_ptr<LogicalOperator> &op) {
+void PushDistinctRecursive(unique_ptr<LogicalOperator> &op, FragmentSqlMap &sql_map) {
+	if (!op) {
+		return;
+	}
+	for (auto &child : op->children) {
+		PushDistinctRecursive(child, sql_map);
+	}
+
+	// Case A: LOGICAL_DISTINCT (DistinctType::DISTINCT, no DISTINCT ON / order_by)
+	// above optional non-volatile LOGICAL_PROJECTION chain (e.g., CompressedMaterialization!)
+	// above either LOGICAL_UNION(setop_all == true) or single MeshFragmentScan.
+	if (op->type == LogicalOperatorType::LOGICAL_DISTINCT && op->children.size() == 1) {
+		auto &dist = op->Cast<LogicalDistinct>();
+		if (dist.distinct_type != DistinctType::DISTINCT || dist.order_by) {
+			return;
+		}
+		LogicalOperator *cand = op->children[0].get();
+		bool all_non_volatile = true;
+		while (cand->type == LogicalOperatorType::LOGICAL_PROJECTION && cand->children.size() == 1) {
+			const auto &proj = cand->Cast<LogicalProjection>();
+			for (const auto &e : proj.expressions) {
+				if (!e || IsVolatileExpression(*e)) {
+					all_non_volatile = false;
+					break;
+				}
+			}
+			if (!all_non_volatile) {
+				break;
+			}
+			cand = cand->children[0].get();
+		}
+		if (!all_non_volatile) {
+			return;
+		}
+
+		if (IsMeshFragmentGet(*cand)) {
+			auto &bbind = cand->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+			ApplyDistinctToFragmentState(bbind, sql_map);
+			return;
+		}
+		if (cand->type == LogicalOperatorType::LOGICAL_UNION) {
+			auto &setop = cand->Cast<LogicalSetOperation>();
+			if (!setop.setop_all || setop.children.size() < 2) {
+				return;
+			}
+			size_t remote_count = 0;
+			for (const auto &ch : setop.children) {
+				if (IsMeshFragmentGet(*ch)) {
+					remote_count++;
+				}
+			}
+			if (remote_count == 0) {
+				return;
+			}
+			for (auto &ch : setop.children) {
+				if (IsMeshFragmentGet(*ch)) {
+					auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+					ApplyDistinctToFragmentState(bbind, sql_map);
+				} else if (ch->type != LogicalOperatorType::LOGICAL_DISTINCT) {
+					if (ch->types.empty()) {
+						ch->ResolveOperatorTypes();
+					}
+					const auto ch_bindings = ch->GetColumnBindings();
+					vector<unique_ptr<Expression>> targets;
+					targets.reserve(ch_bindings.size());
+					for (size_t c = 0; c < ch_bindings.size() && c < ch->types.size(); ++c) {
+						targets.push_back(make_uniq<BoundColumnRefExpression>(ch->types[c], ch_bindings[c]));
+					}
+					if (!targets.empty()) {
+						auto local_dist = make_uniq<LogicalDistinct>(std::move(targets), DistinctType::DISTINCT);
+						local_dist->children.push_back(std::move(ch));
+						local_dist->ResolveOperatorTypes();
+						ch = std::move(local_dist);
+					}
+				}
+			}
+			return;
+		}
+		return;
+	}
+
+	// Case B: Deduplicating LOGICAL_UNION (setop_all == false) if not already lowered to LogicalDistinct
+	if (op->type == LogicalOperatorType::LOGICAL_UNION) {
+		auto &setop = op->Cast<LogicalSetOperation>();
+		if (setop.setop_all || setop.children.size() < 2) {
+			return;
+		}
+		size_t remote_count = 0;
+		for (const auto &ch : setop.children) {
+			if (IsMeshFragmentGet(*ch)) {
+				remote_count++;
+			}
+		}
+		if (remote_count == 0) {
+			return;
+		}
+		for (auto &ch : setop.children) {
+			if (IsMeshFragmentGet(*ch)) {
+				auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+				ApplyDistinctToFragmentState(bbind, sql_map);
+			}
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: Push Top-N Below UNION ALL (OPT-4 / Q4, Q8 + W4.1 Mixed Local+Remote)
+// ---------------------------------------------------------------------------
+
+bool TryPushUnionAllTopN(ClientContext &context, unique_ptr<LogicalOperator> &op, FragmentSqlMap &sql_map) {
 	if (!op || op->type != LogicalOperatorType::LOGICAL_TOP_N || op->children.size() != 1) {
 		return false;
 	}
@@ -2154,63 +2862,187 @@ bool TryPushUnionAllTopN(unique_ptr<LogicalOperator> &op) {
 	if (!setop.setop_all || setop.children.size() < 2) {
 		return false;
 	}
-	for (const auto &ch : setop.children) {
-		if (!IsMeshFragmentGet(*ch)) {
+	const size_t num_branches = setop.children.size();
+	vector<bool> branch_is_remote(num_branches, false);
+	size_t remote_count = 0;
+	for (size_t b = 0; b < num_branches; ++b) {
+		if (IsMeshFragmentGet(*setop.children[b])) {
+			branch_is_remote[b] = true;
+			remote_count++;
+		}
+	}
+	if (remote_count == 0) {
+		return false;
+	}
+
+	// Substitute mid_projs into order expressions once (needed for local branch wrapping and volatility check)
+	vector<unique_ptr<Expression>> subst_order_exprs;
+	subst_order_exprs.reserve(topn.orders.size());
+	for (const auto &o : topn.orders) {
+		if (!o.expression || IsVolatileExpression(*o.expression)) {
 			return false;
 		}
+		auto so = SubstituteProjectionExpr(*o.expression, mid_projs);
+		if (!so || IsVolatileExpression(*so)) {
+			return false;
+		}
+		subst_order_exprs.push_back(std::move(so));
 	}
 
 	const auto union_bindings = setop.GetColumnBindings();
-	const size_t num_branches = setop.children.size();
-	vector<string> branch_ord_sqls(num_branches);
+	vector<FragmentSqlState> branch_states(num_branches);
+	vector<vector<string>> branch_ord_items(num_branches);
 
 	for (size_t b = 0; b < num_branches; ++b) {
+		if (!branch_is_remote[b]) {
+			continue;
+		}
 		const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		const BindingMap bm = BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind);
-		string ord_sql;
-		for (size_t i = 0; i < topn.orders.size(); ++i) {
-			const auto &o = topn.orders[i];
+		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__topn");
+		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
+		if (!can_fuse_topn) {
+			st = WrapFragmentState(st, "__topn");
+		}
+		const bool inline_exprs = CanInlineExpressions(st);
+		const BindingMap bm =
+		    BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind, inline_exprs ? &st : nullptr);
+
+		vector<string> ord_items;
+		ord_items.reserve(topn.orders.size());
+		for (const auto &o : topn.orders) {
 			string expr_sql;
-			if (!o.expression || IsVolatileExpression(*o.expression) ||
-			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
+			if (!TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
 				return false;
 			}
-			if (i > 0) {
-				ord_sql += ", ";
-			}
-			ord_sql += expr_sql + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
 			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				ord_sql += " NULLS FIRST";
+				item += " NULLS FIRST";
 			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				ord_sql += " NULLS LAST";
+				item += " NULLS LAST";
 			}
+			ord_items.push_back(std::move(item));
 		}
-		branch_ord_sqls[b] = std::move(ord_sql);
+		branch_states[b] = std::move(st);
+		branch_ord_items[b] = std::move(ord_items);
 	}
 
-	// Push ORDER BY ... LIMIT (limit + offset) (NO OFFSET!) into every shard branch; keep coordinator TopN
+	// Push ORDER BY ... LIMIT (limit + offset) (NO OFFSET!) into every remote branch; wrap local branches in LogicalTopN
 	for (size_t b = 0; b < num_branches; ++b) {
-		auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		bbind.sql = "SELECT * FROM (" + bbind.sql + ") AS __topn ORDER BY " + branch_ord_sqls[b] + " LIMIT " +
-		            std::to_string(branch_limit);
-		bbind.est_rows = std::min<uint64_t>(bbind.est_rows, branch_limit);
-		bbind.est_bytes = std::min<uint64_t>(bbind.est_bytes, bbind.est_rows * 64);
+		if (branch_is_remote[b]) {
+			auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+			auto &st = branch_states[b];
+			st.order_by_items = std::move(branch_ord_items[b]);
+			st.has_limit = true;
+			st.limit_val = branch_limit;
+			bbind.sql = RenderFragmentSql(st);
+			bbind.est_rows = std::min<uint64_t>(bbind.est_rows, branch_limit);
+			bbind.est_bytes = std::min<uint64_t>(bbind.est_bytes, bbind.est_rows * 64);
+			sql_map[&bbind] = std::move(st);
+		} else {
+			auto &ch = setop.children[b];
+			if (ch->types.empty()) {
+				ch->ResolveOperatorTypes();
+			}
+			const auto ch_bindings = ch->GetColumnBindings();
+			const auto ch_types = ch->types;
+			vector<BoundOrderByNode> local_orders;
+			local_orders.reserve(topn.orders.size());
+			for (size_t i = 0; i < topn.orders.size(); ++i) {
+				auto remapped = RemapColumnBindingsExpr(context, *subst_order_exprs[i], union_bindings, ch_bindings,
+				                                        ch_types);
+				local_orders.emplace_back(topn.orders[i].type, topn.orders[i].null_order, std::move(remapped));
+			}
+			auto local_topn = make_uniq<LogicalTopN>(std::move(local_orders), branch_limit, 0);
+			local_topn->children.push_back(std::move(ch));
+			local_topn->ResolveOperatorTypes();
+			ch = std::move(local_topn);
+		}
 	}
 	return true;
 }
 
-void PushUnionAllTopNRecursive(unique_ptr<LogicalOperator> &op) {
+void PushUnionAllTopNRecursive(ClientContext &context, unique_ptr<LogicalOperator> &op, FragmentSqlMap &sql_map) {
 	if (!op) {
 		return;
 	}
 	for (auto &child : op->children) {
-		PushUnionAllTopNRecursive(child);
+		PushUnionAllTopNRecursive(context, child, sql_map);
 	}
-	TryPushUnionAllTopN(op);
+	TryPushUnionAllTopN(context, op, sql_map);
 }
 
 // ---------------------------------------------------------------------------
-// Step 5: Eager Partial-Agg Pushdown Below INNER/LEFT Join (OPT-6 / Q5, Q6)
+// Step 4b: Push Unordered LIMIT K Below UNION ALL (W4.2)
+// ---------------------------------------------------------------------------
+
+bool TryPushUnionAllLimit(unique_ptr<LogicalOperator> &op, FragmentSqlMap &sql_map) {
+	if (!op || op->type != LogicalOperatorType::LOGICAL_LIMIT || op->children.size() != 1) {
+		return false;
+	}
+	auto &lim = op->Cast<LogicalLimit>();
+	if (lim.limit_val.Type() != LimitNodeType::CONSTANT_VALUE) {
+		return false;
+	}
+	if (lim.offset_val.Type() != LimitNodeType::UNSET && lim.offset_val.Type() != LimitNodeType::CONSTANT_VALUE) {
+		return false;
+	}
+	const uint64_t limit_val = lim.limit_val.GetConstantValue();
+	const uint64_t offset_val =
+	    (lim.offset_val.Type() == LimitNodeType::CONSTANT_VALUE) ? lim.offset_val.GetConstantValue() : 0;
+	if (limit_val > kMaxTopNPushdownLimit || offset_val > kMaxTopNPushdownOffset) {
+		return false;
+	}
+	const uint64_t branch_limit = limit_val + offset_val;
+
+	LogicalOperator *union_cand = op->children[0].get();
+	while (union_cand->type == LogicalOperatorType::LOGICAL_PROJECTION && union_cand->children.size() == 1) {
+		union_cand = union_cand->children[0].get();
+	}
+	if (union_cand->type != LogicalOperatorType::LOGICAL_UNION) {
+		return false;
+	}
+	auto &setop = union_cand->Cast<LogicalSetOperation>();
+	if (!setop.setop_all || setop.children.size() < 2) {
+		return false;
+	}
+	size_t remote_count = 0;
+	for (const auto &ch : setop.children) {
+		if (IsMeshFragmentGet(*ch)) {
+			remote_count++;
+		}
+	}
+	if (remote_count == 0) {
+		return false;
+	}
+
+	for (auto &ch : setop.children) {
+		if (IsMeshFragmentGet(*ch)) {
+			auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+			ApplyLimitToFragmentState(bbind, sql_map, branch_limit, false, 0);
+			bbind.est_bytes = std::min<uint64_t>(bbind.est_bytes, bbind.est_rows * 64);
+		} else {
+			auto local_lim = make_uniq<LogicalLimit>(
+			    BoundLimitNode::ConstantValue(static_cast<int64_t>(branch_limit)), BoundLimitNode());
+			local_lim->children.push_back(std::move(ch));
+			local_lim->ResolveOperatorTypes();
+			ch = std::move(local_lim);
+		}
+	}
+	return true;
+}
+
+void PushUnionAllLimitRecursive(unique_ptr<LogicalOperator> &op, FragmentSqlMap &sql_map) {
+	if (!op) {
+		return;
+	}
+	for (auto &child : op->children) {
+		PushUnionAllLimitRecursive(child, sql_map);
+	}
+	TryPushUnionAllLimit(op, sql_map);
+}
+
+// ---------------------------------------------------------------------------
+// Step 5: Eager Partial-Agg Pushdown Below INNER/LEFT Join (OPT-6 / Q5, Q6 + W4.1)
 // ---------------------------------------------------------------------------
 
 bool IsFactJoinSideCandidate(const LogicalOperator &op, bool &is_union_out) {
@@ -2223,10 +3055,14 @@ bool IsFactJoinSideCandidate(const LogicalOperator &op, bool &is_union_out) {
 		if (!setop.setop_all || setop.children.size() < 2) {
 			return false;
 		}
+		size_t remote_count = 0;
 		for (const auto &ch : setop.children) {
-			if (!IsMeshFragmentGet(*ch)) {
-				return false;
+			if (IsMeshFragmentGet(*ch)) {
+				remote_count++;
 			}
+		}
+		if (remote_count == 0) {
+			return false;
 		}
 		is_union_out = true;
 		return true;
@@ -2235,7 +3071,7 @@ bool IsFactJoinSideCandidate(const LogicalOperator &op, bool &is_union_out) {
 }
 
 bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                                LogicalOperator &root_op) {
+                                LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	if (!op || op->type != LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY || op->children.size() != 1) {
 		return false;
 	}
@@ -2341,32 +3177,51 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 		fact_join_keys.push_back(&fk);
 	}
 
-	// Build per-branch BindingMaps for the fact side
-	vector<LogicalGet *> fact_branches;
-	vector<BindingMap> branch_bms;
+	// Build per-branch BindingMaps and flat FragmentSqlStates for remote fact branches
 	const auto fact_raw_bindings = join.children[fact_idx]->GetColumnBindings();
+	size_t num_branches = 1;
+	vector<bool> branch_is_remote;
+	vector<FragmentSqlState> branch_states;
+	vector<BindingMap> branch_bms;
+
 	if (fact_is_union) {
 		auto &setop = join.children[fact_idx]->Cast<LogicalSetOperation>();
-		fact_branches.reserve(setop.children.size());
-		branch_bms.reserve(setop.children.size());
-		for (auto &ch : setop.children) {
-			auto &bget = ch->Cast<LogicalGet>();
-			const auto &bbind = bget.bind_data->Cast<MeshFragmentScanBindData>();
-			fact_branches.push_back(&bget);
-			branch_bms.push_back(BuildUnionBranchBindingMap(fact_raw_bindings, {}, bbind));
+		num_branches = setop.children.size();
+		branch_is_remote.assign(num_branches, false);
+		branch_states.resize(num_branches);
+		branch_bms.resize(num_branches);
+		for (size_t b = 0; b < num_branches; ++b) {
+			if (!IsMeshFragmentGet(*setop.children[b])) {
+				continue;
+			}
+			branch_is_remote[b] = true;
+			const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+			auto st = GetOrFallbackFragmentState(sql_map, bbind, "__jagg");
+			if (!CanInlineExpressions(st) || !st.where_clauses.empty()) {
+				st = WrapFragmentState(st, "__jagg");
+			}
+			branch_bms[b] = BuildUnionBranchBindingMap(fact_raw_bindings, {}, bbind, &st);
+			branch_states[b] = std::move(st);
 		}
 	} else {
 		auto &fget = join.children[fact_idx]->Cast<LogicalGet>();
 		const auto &fbind = fget.bind_data->Cast<MeshFragmentScanBindData>();
-		fact_branches.push_back(&fget);
-		branch_bms.push_back(BuildBindingMapForFragment(fget, fbind));
+		branch_is_remote = {true};
+		auto st = GetOrFallbackFragmentState(sql_map, fbind, "__jagg");
+		if (!CanInlineExpressions(st) || !st.where_clauses.empty()) {
+			st = WrapFragmentState(st, "__jagg");
+		}
+		branch_bms.push_back(BuildBindingMapForFragment(fget, fbind, &st));
+		branch_states.push_back(std::move(st));
 	}
-	const size_t num_branches = fact_branches.size();
 
-	// Deparse fact join keys on every branch
+	// Deparse fact join keys on every remote branch
 	vector<vector<string>> branch_jk_sqls(num_branches, vector<string>(fact_join_keys.size()));
 	for (size_t k = 0; k < fact_join_keys.size(); ++k) {
 		for (size_t b = 0; b < num_branches; ++b) {
+			if (!branch_is_remote[b]) {
+				continue;
+			}
 			if (!TryDeparseBoundExpr(*fact_join_keys[k], branch_bms[b], branch_jk_sqls[b][k])) {
 				return false;
 			}
@@ -2395,6 +3250,9 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				string gsql;
 				if (!TryDeparseBoundExpr(*sg, branch_bms[b], gsql)) {
 					return false;
@@ -2415,6 +3273,8 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 	agg_specs.reserve(agg.expressions.size());
 	vector<vector<string>> branch_arg_sqls(num_branches, vector<string>(agg.expressions.size()));
 	vector<vector<string>> branch_filter_sqls(num_branches, vector<string>(agg.expressions.size()));
+	vector<unique_ptr<Expression>> fact_arg_exprs(agg.expressions.size());
+	vector<unique_ptr<Expression>> fact_filter_exprs(agg.expressions.size());
 
 	for (size_t i = 0; i < agg.expressions.size(); ++i) {
 		const auto &a = agg.expressions[i];
@@ -2438,10 +3298,14 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*sf, branch_bms[b], branch_filter_sqls[b][i])) {
 					return false;
 				}
 			}
+			fact_filter_exprs[i] = std::move(sf);
 		}
 
 		if (fname == "count_star" && ba_children.empty()) {
@@ -2456,6 +3320,7 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 				spec.kind = PartialAggSpec::COUNT_COL;
 			} else if (fname == "sum" || fname == "sum_no_overflow") {
 				spec.kind = PartialAggSpec::SUM_COL;
+				spec.partial_sum_type = ResolveDuckDBSumReturnType(context, fn_binder, spec.arg_type);
 			} else if (fname == "min") {
 				spec.kind = PartialAggSpec::MIN_COL;
 			} else if (fname == "max") {
@@ -2467,10 +3332,14 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
+				if (!branch_is_remote[b]) {
+					continue;
+				}
 				if (!TryDeparseBoundExpr(*sa, branch_bms[b], branch_arg_sqls[b][i])) {
 					return false;
 				}
 			}
+			fact_arg_exprs[i] = std::move(sa);
 		} else {
 			return false;
 		}
@@ -2494,6 +3363,9 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 		if (sp.kind == PartialAggSpec::COUNT_STAR || sp.kind == PartialAggSpec::COUNT_COL) {
 			partial_names.push_back("__ja" + std::to_string(i));
 			partial_types.push_back(LogicalType::BIGINT);
+		} else if (sp.kind == PartialAggSpec::SUM_COL) {
+			partial_names.push_back("__ja" + std::to_string(i));
+			partial_types.push_back(sp.partial_sum_type);
 		} else if (sp.kind == PartialAggSpec::AVG_COL) {
 			partial_names.push_back("__ja" + std::to_string(i) + "_sum");
 			partial_types.push_back(sp.partial_sum_type);
@@ -2505,20 +3377,19 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 		}
 	}
 
-	// Rewrite each fact MeshFragmentScan branch
+	// Rewrite each remote fact MeshFragmentScan branch with flat SQL (keeping base table alias __jagg)
 	auto make_rewritten_branch = [&](size_t b, const MeshFragmentScanBindData &bbind) {
-		vector<string> sel_parts;
+		vector<string> out_exprs;
 		vector<string> grp_parts;
-		size_t col_idx = 0;
 		for (size_t k = 0; k < fact_join_keys.size(); ++k) {
 			const string &ksql = branch_jk_sqls[b][k];
 			grp_parts.push_back(SafeGroupBySql(ksql));
-			sel_parts.push_back(ksql + " AS " + QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+			out_exprs.push_back(ksql);
 		}
 		for (size_t fg = 0; fg < fact_group_indices.size(); ++fg) {
 			const string &gsql = branch_fg_sqls[b][fg];
 			grp_parts.push_back(SafeGroupBySql(gsql));
-			sel_parts.push_back(gsql + " AS " + QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
 			const auto &sp = agg_specs[i];
@@ -2526,65 +3397,68 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			    sp.has_filter ? (" FILTER (WHERE " + branch_filter_sqls[b][i] + ")") : "";
 			switch (sp.kind) {
 			case PartialAggSpec::COUNT_STAR:
-				sel_parts.push_back("COUNT(*)" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("COUNT(*)" + filter_clause);
 				break;
 			case PartialAggSpec::COUNT_COL:
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::SUM_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MIN_COL:
-				sel_parts.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("MIN(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::MAX_COL:
-				sel_parts.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("MAX(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			case PartialAggSpec::AVG_COL:
-				sel_parts.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
-				sel_parts.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause + " AS " +
-				                    QuoteMeshSqlIdentifier(partial_names[col_idx++]));
+				out_exprs.push_back("SUM(" + branch_arg_sqls[b][i] + ")" + filter_clause);
+				out_exprs.push_back("COUNT(" + branch_arg_sqls[b][i] + ")" + filter_clause);
 				break;
 			default:
 				break;
 			}
 		}
 
+		auto &st = branch_states[b];
+		if (st.from_is_base_table && st.from_alias.empty()) {
+			st.from_alias = "__jagg";
+		}
+		st.is_grouped_or_agg = true;
+		st.col_names = partial_names;
+		st.col_exprs = std::move(out_exprs);
+		st.group_by_exprs = std::move(grp_parts);
+
 		auto new_bind = make_uniq<MeshFragmentScanBindData>(bbind);
 		new_bind->strategy = quack_mesh::FragmentExecStrategy::PARTIAL_AGG_PUSHDOWN;
 		new_bind->column_names = partial_names;
 		new_bind->column_types = partial_types;
-		string sql = "SELECT ";
-		for (size_t i = 0; i < sel_parts.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += sel_parts[i];
-		}
-		sql += " FROM (" + bbind.sql + ") AS __jagg GROUP BY ";
-		for (size_t i = 0; i < grp_parts.size(); ++i) {
-			if (i > 0) {
-				sql += ", ";
-			}
-			sql += grp_parts[i];
-		}
-		new_bind->sql = std::move(sql);
+		new_bind->sql = RenderFragmentSql(st);
 		new_bind->est_rows = std::min<uint64_t>(bbind.est_rows, 1000);
 		new_bind->est_bytes = new_bind->est_rows * 32;
+		const auto *new_ptr = new_bind.get();
+		sql_map[new_ptr] = std::move(st);
 		return MakeFragmentGetNoRemap(optimizer, std::move(new_bind));
 	};
 
 	if (fact_is_union) {
+		vector<unique_ptr<Expression>> local_base_groups;
+		local_base_groups.reserve(fact_join_keys.size() + fact_group_indices.size());
+		for (const auto *fk : fact_join_keys) {
+			local_base_groups.push_back(fk->Copy());
+		}
+		for (size_t fg : fact_group_indices) {
+			local_base_groups.push_back(subst_groups[fg]->Copy());
+		}
 		auto &setop = join.children[fact_idx]->Cast<LogicalSetOperation>();
 		for (size_t b = 0; b < num_branches; ++b) {
-			const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-			setop.children[b] = make_rewritten_branch(b, bbind);
+			if (branch_is_remote[b]) {
+				const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+				setop.children[b] = make_rewritten_branch(b, bbind);
+			} else {
+				WrapLocalBranchPartialAgg(context, optimizer, setop.children[b], fact_raw_bindings, local_base_groups,
+				                          agg_specs, fact_arg_exprs, fact_filter_exprs, partial_types);
+			}
 		}
 		setop.column_count = partial_types.size();
 		setop.types = partial_types;
@@ -2642,14 +3516,14 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 }
 
 void PushPartialAggBelowJoinRecursive(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
-                                      LogicalOperator &root_op) {
+                                      LogicalOperator &root_op, FragmentSqlMap &sql_map) {
 	if (!op) {
 		return;
 	}
 	for (auto &child : op->children) {
-		PushPartialAggBelowJoinRecursive(context, optimizer, child, root_op);
+		PushPartialAggBelowJoinRecursive(context, optimizer, child, root_op, sql_map);
 	}
-	TryPushPartialAggBelowJoin(context, optimizer, op, root_op);
+	TryPushPartialAggBelowJoin(context, optimizer, op, root_op, sql_map);
 }
 
 // ---------------------------------------------------------------------------
@@ -2708,9 +3582,8 @@ bool CollectMeshFragmentsUnder(LogicalOperator &op, ColumnBinding binding, vecto
 		const size_t before = out.size();
 		for (auto &ch : setop.children) {
 			const auto ch_bindings = ch->GetColumnBindings();
-			if (col_idx >= ch_bindings.size() || !CollectMeshFragmentsUnder(*ch, ch_bindings[col_idx], out)) {
-				out.resize(before);
-				return false;
+			if (col_idx < ch_bindings.size()) {
+				CollectMeshFragmentsUnder(*ch, ch_bindings[col_idx], out);
 			}
 		}
 		return out.size() > before;
@@ -2906,12 +3779,15 @@ void MeshOptimizerFun(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	if (!plan) {
 		return;
 	}
+	FragmentSqlMap sql_map;
 	PruneEmptyUnionBranches(plan, *plan);
-	CollapseSingleOwnerRecursive(input.context, input.optimizer, plan, *plan);
-	PushFilterBelowUnionAllRecursive(input.optimizer, plan, *plan);
-	PushUnionAllRecursive(input.context, input.optimizer, plan, *plan);
-	PushUnionAllTopNRecursive(plan);
-	PushPartialAggBelowJoinRecursive(input.context, input.optimizer, plan, *plan);
+	CollapseSingleOwnerRecursive(input.context, input.optimizer, plan, *plan, sql_map);
+	PushFilterBelowUnionAllRecursive(input.optimizer, plan, *plan, sql_map);
+	PushUnionAllRecursive(input.context, input.optimizer, plan, *plan, sql_map);
+	PushDistinctRecursive(plan, sql_map);
+	PushUnionAllTopNRecursive(input.context, plan, sql_map);
+	PushUnionAllLimitRecursive(plan, sql_map);
+	PushPartialAggBelowJoinRecursive(input.context, input.optimizer, plan, *plan, sql_map);
 	PlanCrossNodeJoinsRecursive(input.context, plan);
 }
 
