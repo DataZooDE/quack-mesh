@@ -318,31 +318,51 @@ Queens	10	869.0
 NULL	2	77.0
 
 # ===========================================================================
-# W4.2: Unordered LIMIT K Below UNION ALL
+# W1 + W4.2: Parallel Union Scan & Unordered LIMIT K Below UNION ALL
 # ===========================================================================
 
-# Unordered LIMIT 3 pushes LIMIT 3 into every remote MeshFragmentScan branch
+# W1: Raw streaming SELECT ... FROM remote_trips WHERE ... rewrites to MeshParallelUnionScan by default
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+WHERE trip_distance > 8.0;
+----
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*2 branches.*trip_distance.*
+
+query IR
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+WHERE trip_distance > 8.0
+ORDER BY DOLocationID;
+----
+200	52.0
+201	75.0
+204	100.0
+206	62.0
+
+# Unordered LIMIT 3 rewrites to MeshParallelUnionScan with limit: 3 AND pushes LIMIT 3 into every shard branch
 query TT
 EXPLAIN
 SELECT DOLocationID, total_amount
 FROM main.remote_trips
 LIMIT 3;
 ----
-physical_plan	<REGEX>:(?s).*Limit.*MeshFragmentScan.*MeshFragmentScan.*LIMIT 3.*LIMIT 3.*
+physical_plan	<REGEX>:(?s).*MeshParallelUnionScan.*2 branches.*limit.*3.*LIMIT 3.*LIMIT 3.*
 
 query I
 SELECT COUNT(*)::BIGINT FROM (SELECT DOLocationID, total_amount FROM main.remote_trips LIMIT 3) t;
 ----
 3
 
-# Unordered LIMIT 3 OFFSET 2 pushes LIMIT 5 (NO OFFSET!) into every shard branch
+# Unordered LIMIT 3 OFFSET 2 keeps coordinator Limit + rewrites union to MeshParallelUnionScan with LIMIT 5 per branch (NO OFFSET!)
 query TT
 EXPLAIN
 SELECT DOLocationID, total_amount
 FROM main.remote_trips
 LIMIT 3 OFFSET 2;
 ----
-physical_plan	<REGEX>:(?s).*Limit.*MeshFragmentScan.*MeshFragmentScan.*LIMIT 5.*LIMIT 5.*
+physical_plan	<REGEX>:(?s).*Limit.*MeshParallelUnionScan.*2 branches.*LIMIT 5.*LIMIT 5.*
 
 query TT
 EXPLAIN
@@ -356,6 +376,21 @@ query I
 SELECT COUNT(*)::BIGINT FROM (SELECT DOLocationID, total_amount FROM main.remote_trips LIMIT 3 OFFSET 2) t;
 ----
 3
+
+# Disabling mesh_parallel_union falls back cleanly to Limit -> Union -> MeshFragmentScans
+statement ok
+SET mesh_parallel_union = false;
+
+query TT
+EXPLAIN
+SELECT DOLocationID, total_amount
+FROM main.remote_trips
+LIMIT 3;
+----
+physical_plan	<REGEX>:(?s).*Limit.*MeshFragmentScan.*MeshFragmentScan.*LIMIT 3.*LIMIT 3.*
+
+statement ok
+SET mesh_parallel_union = true;
 
 # Unordered LIMIT on mixed local+remote UNION ALL
 query TT

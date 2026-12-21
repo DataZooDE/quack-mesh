@@ -2301,6 +2301,8 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 		std::lock_guard<std::mutex> lock(cache_mu);
 		cached_catalog_digest = root.value("catalog_digest", string());
 		last_seen_lsdb_catalog_digest = lsdb_digest;
+		// Catalog changed (e.g. new/altered table discovered); invalidate cached stats so zone maps refresh immediately.
+		has_stats = false;
 		const auto &schemas_json = root["schemas"];
 
 		// Track present tables per schema so unchanged tables stay in place without retiring.
@@ -2559,6 +2561,7 @@ void RegisterMeshStorage(ExtensionLoader &loader) {
 		                 MeshParallelUnionScanSqlBind, MeshParallelUnionScanInitGlobal, MeshParallelUnionScanInitLocal);
 		fn.projection_pushdown = false;
 		fn.filter_pushdown = false;
+		fn.order_preservation_type = OrderPreservationType::NO_ORDER;
 		fn.to_string = MeshParallelUnionScanToString;
 		loader.RegisterFunction(fn);
 	}
@@ -2630,6 +2633,7 @@ TableFunction MakeMeshParallelUnionScanFunction() {
 	                 MeshParallelUnionScanInitGlobal, MeshParallelUnionScanInitLocal);
 	fn.projection_pushdown = false;
 	fn.filter_pushdown = false;
+	fn.order_preservation_type = OrderPreservationType::NO_ORDER;
 	fn.to_string = MeshParallelUnionScanToString;
 	fn.cardinality = [](ClientContext &, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
 		if (!bind_data_p) {

@@ -3775,6 +3775,160 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 	join.children[1] = std::move(collect_filter);
 }
 
+// ---------------------------------------------------------------------------
+// Step 7: W1 Parallel Union Scan Rewrite (+ W5 Opt-In mesh_partial_results)
+// ---------------------------------------------------------------------------
+
+bool CanRewriteUnionToParallelScan(const LogicalOperator &op) {
+	if (op.type != LogicalOperatorType::LOGICAL_UNION) {
+		return false;
+	}
+	const auto &setop = op.Cast<LogicalSetOperation>();
+	if (!setop.setop_all || setop.children.size() < 2) {
+		return false;
+	}
+	for (const auto &ch : setop.children) {
+		if (!ch || !IsMeshFragmentGet(*ch)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+unique_ptr<LogicalGet> BuildParallelUnionScanFromSetop(Optimizer &optimizer, LogicalSetOperation &setop,
+                                                       optional_idx row_limit,
+                                                       const vector<ColumnBinding> &old_bindings,
+                                                       LogicalOperator &root_op, bool is_root) {
+	if (setop.types.empty()) {
+		setop.ResolveOperatorTypes();
+	}
+	auto bind = make_uniq<MeshParallelUnionScanBindData>();
+	bind->limit = row_limit;
+	bind->column_types = setop.types;
+
+	const auto &first_bind = setop.children[0]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+	bind->column_names = first_bind.column_names;
+	if (bind->column_names.size() != bind->column_types.size()) {
+		bind->column_names.clear();
+		for (size_t i = 0; i < bind->column_types.size(); ++i) {
+			bind->column_names.push_back("__pu" + std::to_string(i));
+		}
+	}
+
+	bind->branches.reserve(setop.children.size());
+	for (auto &ch : setop.children) {
+		const auto &bbind = ch->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+		bind->branches.push_back(bbind);
+	}
+
+	auto new_idx = optimizer.binder.GenerateTableIndex();
+	vector<LogicalType> ret_types = bind->column_types;
+	vector<Identifier> ret_names;
+	ret_names.reserve(bind->column_names.size());
+	for (const auto &cn : bind->column_names) {
+		ret_names.emplace_back(cn);
+	}
+	auto new_get = make_uniq<LogicalGet>(new_idx, BoundTableFunction(MakeMeshParallelUnionScanFunction()),
+	                                     std::move(bind), std::move(ret_types), std::move(ret_names));
+	for (idx_t i = 0; i < new_get->returned_types.size(); ++i) {
+		new_get->AddColumnId(i);
+	}
+	new_get->ResolveOperatorTypes();
+
+	if (!is_root) {
+		const auto new_bindings = new_get->GetColumnBindings();
+		ScopedBindingReplacer replacer;
+		replacer.stop_at = new_get.get();
+		for (size_t i = 0; i < old_bindings.size() && i < new_bindings.size(); ++i) {
+			replacer.replacement_bindings.emplace_back(old_bindings[i], new_bindings[i]);
+		}
+		replacer.VisitOperator(root_op);
+	}
+	return new_get;
+}
+
+void RewriteToParallelUnionScanRecursive(Optimizer &optimizer, unique_ptr<LogicalOperator> &op,
+                                         LogicalOperator &root_op, bool inside_parallel_sink, bool partial_results) {
+	if (!op) {
+		return;
+	}
+
+	// Unordered LOGICAL_LIMIT (constant limit, offset == 0) above optional 1-to-1 LOGICAL_PROJECTION chain
+	// above LOGICAL_UNION of MeshFragmentScans -> forward limit into MeshParallelUnionScan for early short-circuit!
+	if (op->type == LogicalOperatorType::LOGICAL_LIMIT && op->children.size() == 1) {
+		auto &lim = op->Cast<LogicalLimit>();
+		const bool const_limit = (lim.limit_val.Type() == LimitNodeType::CONSTANT_VALUE);
+		const bool zero_offset = (lim.offset_val.Type() == LimitNodeType::UNSET) ||
+		                         (lim.offset_val.Type() == LimitNodeType::CONSTANT_VALUE &&
+		                          lim.offset_val.GetConstantValue() == 0);
+		if (const_limit && zero_offset) {
+			unique_ptr<LogicalOperator> *union_slot = &op->children[0];
+			while ((*union_slot)->type == LogicalOperatorType::LOGICAL_PROJECTION &&
+			       (*union_slot)->children.size() == 1) {
+				union_slot = &(*union_slot)->children[0];
+			}
+			if (CanRewriteUnionToParallelScan(**union_slot)) {
+				auto &setop = (*union_slot)->Cast<LogicalSetOperation>();
+				const auto old_bindings = setop.GetColumnBindings();
+				const bool union_is_direct_root = (op.get() == &root_op && union_slot == &op->children[0]);
+				auto new_get = BuildParallelUnionScanFromSetop(
+				    optimizer, setop, optional_idx(lim.limit_val.GetConstantValue()), old_bindings, root_op,
+				    union_is_direct_root);
+				*union_slot = std::move(new_get);
+				// Drop redundant single-threaded LogicalLimit since MeshParallelUnionScan enforces atomic limit
+				op = std::move(op->children[0]);
+				return;
+			}
+		}
+	}
+
+	// Direct LOGICAL_UNION of all-remote MeshFragmentScans:
+	// Rewrite when mesh_partial_results=true (any position) OR when feeding an order-dependent sink
+	// (raw streaming result collector like Q9, unordered LIMIT+OFFSET, CTAS, or MaterializedCTE).
+	if ((partial_results || !inside_parallel_sink) && CanRewriteUnionToParallelScan(*op)) {
+		auto &setop = op->Cast<LogicalSetOperation>();
+		const auto old_bindings = setop.GetColumnBindings();
+		const bool is_root = (op.get() == &root_op);
+		op = BuildParallelUnionScanFromSetop(optimizer, setop, optional_idx(), old_bindings, root_op, is_root);
+		return;
+	}
+
+	// Determine whether children feed an order-independent parallel sink
+	const bool op_is_parallel_sink = (op->type == LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY ||
+	                                  op->type == LogicalOperatorType::LOGICAL_TOP_N ||
+	                                  op->type == LogicalOperatorType::LOGICAL_DISTINCT ||
+	                                  op->type == LogicalOperatorType::LOGICAL_COMPARISON_JOIN ||
+	                                  op->type == LogicalOperatorType::LOGICAL_ORDER_BY);
+	const bool op_is_order_barrier = (op->type == LogicalOperatorType::LOGICAL_LIMIT ||
+	                                  op->type == LogicalOperatorType::LOGICAL_CREATE_TABLE ||
+	                                  op->type == LogicalOperatorType::LOGICAL_COPY_TO_FILE);
+
+	for (size_t i = 0; i < op->children.size(); ++i) {
+		bool child_parallel_sink = inside_parallel_sink;
+		if (op->type == LogicalOperatorType::LOGICAL_MATERIALIZED_CTE) {
+			// CTE materialization body (child 0) is order-dependent unless wrapped in a parallel sink
+			child_parallel_sink = (i == 0) ? false : inside_parallel_sink;
+		} else if (op_is_parallel_sink) {
+			child_parallel_sink = true;
+		} else if (op_is_order_barrier) {
+			child_parallel_sink = false;
+		}
+		RewriteToParallelUnionScanRecursive(optimizer, op->children[i], root_op, child_parallel_sink, partial_results);
+	}
+}
+
+void TryRewriteToParallelUnionScan(ClientContext &context, Optimizer &optimizer, unique_ptr<LogicalOperator> &plan) {
+	if (!plan) {
+		return;
+	}
+	const bool parallel_union = GetMeshConfigBool(context, "mesh_parallel_union", true);
+	const bool partial_results = GetMeshConfigBool(context, "mesh_partial_results", false);
+	if (!parallel_union && !partial_results) {
+		return;
+	}
+	RewriteToParallelUnionScanRecursive(optimizer, plan, *plan, false, partial_results);
+}
+
 void MeshOptimizerFun(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!plan) {
 		return;
@@ -3789,6 +3943,7 @@ void MeshOptimizerFun(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	PushUnionAllLimitRecursive(plan, sql_map);
 	PushPartialAggBelowJoinRecursive(input.context, input.optimizer, plan, *plan, sql_map);
 	PlanCrossNodeJoinsRecursive(input.context, plan);
+	TryRewriteToParallelUnionScan(input.context, input.optimizer, plan);
 }
 
 } // namespace

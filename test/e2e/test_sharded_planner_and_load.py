@@ -450,3 +450,133 @@ def test_08_sigkill_recovery_and_zone_map_insert_invalidation(sharded_cluster: L
     )
     after_cnt = int(sharded_cluster.query_peer.sql(june_sql)["rows"][0][0])
     assert after_cnt == 1, f"Zone map was stale after remote INSERT: expected 1, got {after_cnt}"
+
+
+def test_09_wave2_w1_parallel_union_scan_and_limit_short_circuit(sharded_cluster: LocalShardedTestCluster) -> None:
+    """W1: Raw streaming UNION ALL and unordered LIMIT K rewrite to MeshParallelUnionScan under default settings."""
+    # Raw streaming SELECT (Q9 shape) with default preserve_insertion_order=true
+    q9 = "SELECT tpep_pickup_datetime, PULocationID, total_amount FROM all_trips WHERE trip_distance > 12.0"
+    exp9 = sharded_cluster.explain(q9)
+    assert "MeshParallelUnionScan" in exp9 and "4 branches" in exp9, (
+        f"Expected MeshParallelUnionScan(4 branches) for Q9:\n{exp9}"
+    )
+    res9 = sharded_cluster.query_peer.sql(q9)
+    # Compare count against oracle (+1 if June row from test_08 had distance > 12? No, 8.5 <= 12)
+    exp_rows9 = sharded_cluster.oracle_rows(q9)
+    assert len(res9["rows"]) == len(exp_rows9), f"Q9 row count mismatch: {len(res9['rows'])} vs {len(exp_rows9)}"
+
+    # Unordered LIMIT K forwards limit into MeshParallelUnionScan
+    lim_sql = "SELECT DOLocationID, total_amount FROM all_trips LIMIT 5"
+    exp_lim = sharded_cluster.explain(lim_sql)
+    assert "MeshParallelUnionScan" in exp_lim and "limit" in exp_lim.lower(), (
+        f"Expected MeshParallelUnionScan with limit in EXPLAIN:\n{exp_lim}"
+    )
+    res_lim = sharded_cluster.query_peer.sql(lim_sql)
+    assert len(res_lim["rows"]) == 5
+
+
+def test_10_wave2_w2_q7_parallel_preagg_and_w4_string_pruning_mixed_distinct_having(
+    sharded_cluster: LocalShardedTestCluster,
+) -> None:
+    """W2 + W4: Q7 parallel CTE pre-agg, VARCHAR StringStats zone-map pruning, mixed local+remote, DISTINCT, HAVING."""
+    # W2: Q7 EXPLAIN has CTE -> Group By -> Union (no serial PhysicalCTE union)
+    q7 = (
+        "SELECT payment_type, COUNT(DISTINCT PULocationID), COUNT(*) FILTER (WHERE tip_amount > 10) "
+        "FROM all_trips GROUP BY payment_type"
+    )
+    exp7 = sharded_cluster.explain(q7)
+    assert re.search(r"(?s)CTE.*Group By.*Union.*PARTIAL_AGG_PUSHDOWN", exp7), (
+        f"Expected W2 parallel pre-agg CTE plan for Q7:\n{exp7}"
+    )
+
+    # W4: VARCHAR StringStats zone-map pruning across disjoint string-partitioned shards
+    region_map = {
+        "shard_01": ("APAC", 100),
+        "shard_02": ("EMEA", 200),
+        "shard_03": ("LATAM", 300),
+        "shard_04": ("US", 400),
+    }
+    for name, (region, base_id) in region_map.items():
+        sharded_cluster.shards[name].sql(
+            f"CREATE OR REPLACE TABLE main.regional_orders AS "
+            f"SELECT ({base_id} + i)::INTEGER AS id, '{region}'::VARCHAR AS region, (10.0 + i)::DOUBLE AS amt "
+            f"FROM range(50) t(i)",
+            mode="exec_only",
+        )
+    sharded_cluster.query_peer.sql(
+        "CREATE OR REPLACE VIEW main.all_regional_orders AS "
+        + " UNION ALL ".join(f"SELECT * FROM {n}.main.regional_orders" for n in region_map)
+    )
+
+    emea_sql = "SELECT COUNT(*)::BIGINT, SUM(amt) FROM main.all_regional_orders WHERE region = 'EMEA'"
+    exp_emea = sharded_cluster.explain(emea_sql)
+    scans = re.findall(r"MeshFragmentScan:\s*(\S+)", exp_emea)
+    assert scans == ["shard_02"], f"Expected VARCHAR StringStats to prune 3/4 shards -> only shard_02, got {scans}:\n{exp_emea}"
+
+    wm = sharded_cluster.trace_watermark()
+    res_emea = sharded_cluster.query_peer.sql(emea_sql)
+    tr_emea = sharded_cluster.trace_since(wm)
+    assert int(res_emea["rows"][0][0]) == 50
+    assert tr_emea["shards"] == ["shard_02"], f"Expected 0 RPCs to non-EMEA shards, got {tr_emea}"
+
+    # W4: Mixed local + remote UNION ALL partial-agg pushdown + HAVING
+    sharded_cluster.query_peer.sql(
+        "CREATE OR REPLACE TABLE main.local_orders AS "
+        "SELECT (900 + i)::INTEGER AS id, 'LOCAL'::VARCHAR AS region, (50.0 + i)::DOUBLE AS amt FROM range(20) t(i)"
+    )
+    sharded_cluster.query_peer.sql(
+        "CREATE OR REPLACE VIEW main.mixed_orders AS "
+        "SELECT * FROM main.local_orders UNION ALL "
+        "SELECT * FROM shard_01.main.regional_orders UNION ALL "
+        "SELECT * FROM shard_02.main.regional_orders"
+    )
+    mixed_sql = (
+        "SELECT region, COUNT(*)::BIGINT, SUM(amt) FROM main.mixed_orders "
+        "GROUP BY region HAVING COUNT(*) >= 20 ORDER BY region"
+    )
+    exp_mixed = sharded_cluster.explain(mixed_sql)
+    assert "PARTIAL_AGG_PUSHDOWN" in exp_mixed and "Filter" in exp_mixed, (
+        f"Expected PARTIAL_AGG_PUSHDOWN + HAVING Filter on mixed local+remote UNION ALL:\n{exp_mixed}"
+    )
+    res_mixed = sharded_cluster.query_peer.sql(mixed_sql)
+    assert [(r[0], int(r[1])) for r in res_mixed["rows"]] == [("APAC", 50), ("EMEA", 50), ("LOCAL", 20)]
+
+    # W4: SELECT DISTINCT pushdown below UNION ALL
+    dist_sql = "SELECT DISTINCT region FROM main.all_regional_orders ORDER BY region"
+    exp_dist = sharded_cluster.explain(dist_sql)
+    assert exp_dist.count("SELECT DISTINCT") >= 4, f"Expected SELECT DISTINCT pushed into all 4 shards:\n{exp_dist}"
+    wm = sharded_cluster.trace_watermark()
+    res_dist = sharded_cluster.query_peer.sql(dist_sql)
+    tr_dist = sharded_cluster.trace_since(wm)
+    assert [r[0] for r in res_dist["rows"]] == ["APAC", "EMEA", "LATAM", "US"]
+    assert tr_dist["wire_rows"] == 4, f"Expected only 4 unique wire rows (1 per shard), got {tr_dist}"
+
+
+def test_11_wave2_w5_mesh_partial_results_degraded_mode(sharded_cluster: LocalShardedTestCluster) -> None:
+    """W5: SET mesh_partial_results = true skips a killed shard gracefully; default false fails with MESH_OWNER_UNREACHABLE."""
+    sharded_cluster.shards["shard_02"].kill(signal.SIGKILL)
+    try:
+        # Default mesh_partial_results = false MUST fail crisply
+        sharded_cluster.query_peer.sql("SET mesh_partial_results = false", use_root_conn=True)
+        fail_res = sharded_cluster.query_peer.sql(
+            "SELECT COUNT(*)::BIGINT FROM main.all_regional_orders", timeout_s=15.0, check=False
+        )
+        assert not fail_res.get("ok")
+        assert "MESH_OWNER_UNREACHABLE" in str(fail_res.get("error", "")).upper()
+
+        # Opt-in mesh_partial_results = true skips killed shard_02, returns healthy 3 shards (150 rows), logs trace error
+        sharded_cluster.query_peer.sql("SET mesh_partial_results = true", use_root_conn=True)
+        wm = sharded_cluster.trace_watermark()
+        ok_res = sharded_cluster.query_peer.sql(
+            "SELECT COUNT(*)::BIGINT FROM main.all_regional_orders", timeout_s=15.0
+        )
+        tr = sharded_cluster.trace_since(wm)
+        assert int(ok_res["rows"][0][0]) == 150, f"Expected 150 rows from 3 healthy shards, got {ok_res['rows']}"
+        assert any(tr["errors"]), f"Expected skipped shard error logged in trace_local, got {tr}"
+    finally:
+        sharded_cluster.query_peer.sql("SET mesh_partial_results = false", use_root_conn=True)
+        sharded_cluster.shards["shard_02"].start()
+        sharded_cluster.shards["shard_02"].sql("SET mesh_allow_writes = true", use_root_conn=True)
+        sharded_cluster.shards["shard_02"].sql("CALL mesh_up()")
+        sharded_cluster.wait_reachable(["shard_02"], timeout_s=20.0)
+        assert int(sharded_cluster.query_peer.sql("SELECT COUNT(*)::BIGINT FROM main.all_regional_orders")["rows"][0][0]) == 200
