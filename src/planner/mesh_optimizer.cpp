@@ -598,7 +598,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		return;
 	}
 
-	// 2. LOGICAL_FILTER above MeshFragmentScan
+	// 2. LOGICAL_FILTER above MeshFragmentScan (including projection_map collapse!)
 	if (op->type == LogicalOperatorType::LOGICAL_FILTER && op->children.size() == 1 &&
 	    IsMeshFragmentGet(*op->children[0])) {
 		auto &filter = op->Cast<LogicalFilter>();
@@ -616,18 +616,61 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				remaining.push_back(std::move(expr));
 			}
 		}
-		if (clauses.empty()) {
+		if (clauses.empty() && !remaining.empty()) {
 			filter.expressions = std::move(remaining);
 			return;
 		}
-		{
-			string where_sql;
-			for (size_t i = 0; i < clauses.size(); ++i) {
-				if (i > 0) {
-					where_sql += " AND ";
-				}
-				where_sql += clauses[i];
+		string where_sql;
+		for (size_t i = 0; i < clauses.size(); ++i) {
+			if (i > 0) {
+				where_sql += " AND ";
 			}
+			where_sql += clauses[i];
+		}
+
+		if (remaining.empty() && filter.HasProjectionMap()) {
+			// Collapse projection_map directly into MeshFragmentScan so upper PROJECTION/AGG/TOP_N can collapse!
+			vector<string> out_names;
+			vector<LogicalType> out_types;
+			std::unordered_set<string> used_names;
+			string select_list;
+			bool map_ok = true;
+			for (size_t i = 0; i < filter.projection_map.size(); ++i) {
+				const idx_t col_idx = filter.projection_map[i];
+				if (col_idx >= child_bind.column_names.size() || col_idx >= child_bind.column_types.size()) {
+					map_ok = false;
+					break;
+				}
+				if (i > 0) {
+					select_list += ", ";
+				}
+				const string &src_name = child_bind.column_names[col_idx];
+				string out_col = src_name;
+				if (!used_names.insert(out_col).second) {
+					out_col = "__fp" + std::to_string(i);
+					used_names.insert(out_col);
+				}
+				select_list += QuoteMeshSqlIdentifier(src_name) + " AS " + QuoteMeshSqlIdentifier(out_col);
+				out_names.push_back(std::move(out_col));
+				out_types.push_back(child_bind.column_types[col_idx]);
+			}
+			if (map_ok && !out_names.empty()) {
+				auto new_bind = make_uniq<MeshFragmentScanBindData>(child_bind);
+				new_bind->column_names = std::move(out_names);
+				new_bind->column_types = std::move(out_types);
+				new_bind->sql = "SELECT " + select_list + " FROM (" + child_bind.sql + ") AS __f" +
+				                (where_sql.empty() ? "" : (" WHERE " + where_sql));
+				if (!clauses.empty() && new_bind->est_rows > 10) {
+					new_bind->est_rows = std::max<uint64_t>(new_bind->est_rows / 5, 1);
+					new_bind->est_bytes = std::max<uint64_t>(new_bind->est_bytes / 5, 32);
+				}
+				const auto old_bindings = filter.GetColumnBindings();
+				op = MakeFragmentGet(optimizer, std::move(new_bind), old_bindings, root_op);
+				return;
+			}
+		}
+
+		if (!clauses.empty()) {
 			child_bind.sql = "SELECT * FROM (" + child_bind.sql + ") AS __f WHERE " + where_sql;
 			if (child_bind.est_rows > 10) {
 				child_bind.est_rows = std::max<uint64_t>(child_bind.est_rows / 5, 1);
@@ -638,6 +681,8 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			} else {
 				filter.expressions = std::move(remaining);
 			}
+		} else {
+			filter.expressions = std::move(remaining);
 		}
 		return;
 	}
@@ -991,12 +1036,12 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 // Step 2: Push Remaining LOGICAL_FILTER Below LOGICAL_UNION (OPT-7)
 // ---------------------------------------------------------------------------
 
-void PushFilterBelowUnionAllRecursive(unique_ptr<LogicalOperator> &op) {
+void PushFilterBelowUnionAllRecursive(Optimizer &optimizer, unique_ptr<LogicalOperator> &op, LogicalOperator &root_op) {
 	if (!op) {
 		return;
 	}
 	for (auto &child : op->children) {
-		PushFilterBelowUnionAllRecursive(child);
+		PushFilterBelowUnionAllRecursive(optimizer, child, root_op);
 	}
 	if (op->type != LogicalOperatorType::LOGICAL_FILTER || op->children.size() != 1 ||
 	    op->children[0]->type != LogicalOperatorType::LOGICAL_UNION) {
@@ -1048,28 +1093,65 @@ void PushFilterBelowUnionAllRecursive(unique_ptr<LogicalOperator> &op) {
 		}
 	}
 
-	if (!pushed_any) {
+	if (!pushed_any && !remaining.empty()) {
 		filter.expressions = std::move(remaining);
 		return;
 	}
-	for (size_t b = 0; b < setop.children.size(); ++b) {
-		auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		string where_sql;
-		for (size_t i = 0; i < branch_clauses[b].size(); ++i) {
-			if (i > 0) {
-				where_sql += " AND ";
+	if (pushed_any) {
+		for (size_t b = 0; b < setop.children.size(); ++b) {
+			auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
+			string where_sql;
+			for (size_t i = 0; i < branch_clauses[b].size(); ++i) {
+				if (i > 0) {
+					where_sql += " AND ";
+				}
+				where_sql += branch_clauses[b][i];
 			}
-			where_sql += branch_clauses[b][i];
-		}
-		bbind.sql = "SELECT * FROM (" + bbind.sql + ") AS __f WHERE " + where_sql;
-		if (bbind.est_rows > 10) {
-			bbind.est_rows = std::max<uint64_t>(bbind.est_rows / 5, 1);
-			bbind.est_bytes = std::max<uint64_t>(bbind.est_bytes / 5, 32);
+			bbind.sql = "SELECT * FROM (" + bbind.sql + ") AS __f WHERE " + where_sql;
+			if (bbind.est_rows > 10) {
+				bbind.est_rows = std::max<uint64_t>(bbind.est_rows / 5, 1);
+				bbind.est_bytes = std::max<uint64_t>(bbind.est_bytes / 5, 32);
+			}
 		}
 	}
 
 	if (remaining.empty() && !filter.HasProjectionMap()) {
 		op = std::move(op->children[0]);
+	} else if (remaining.empty() && filter.HasProjectionMap()) {
+		// Convert 0-predicate projection-map LogicalFilter into LogicalProjection so upper UNION pushes unwrap it cleanly
+		if (setop.types.empty()) {
+			setop.ResolveOperatorTypes();
+		}
+		const auto old_bindings = filter.GetColumnBindings();
+		vector<unique_ptr<Expression>> proj_exprs;
+		proj_exprs.reserve(filter.projection_map.size());
+		bool map_ok = true;
+		for (auto idx : filter.projection_map) {
+			if (idx >= union_bindings.size() || idx >= setop.types.size()) {
+				map_ok = false;
+				break;
+			}
+			proj_exprs.push_back(make_uniq<BoundColumnRefExpression>(setop.types[idx], union_bindings[idx]));
+		}
+		if (map_ok && !proj_exprs.empty()) {
+			const bool is_root = (op.get() == &root_op);
+			auto proj_idx = optimizer.binder.GenerateTableIndex();
+			auto new_proj = make_uniq<LogicalProjection>(proj_idx, std::move(proj_exprs));
+			new_proj->children.push_back(std::move(op->children[0]));
+			new_proj->ResolveOperatorTypes();
+			const auto new_bindings = new_proj->GetColumnBindings();
+			op = std::move(new_proj);
+			if (!is_root) {
+				ScopedBindingReplacer replacer;
+				replacer.stop_at = op.get();
+				for (size_t i = 0; i < old_bindings.size() && i < new_bindings.size(); ++i) {
+					replacer.replacement_bindings.emplace_back(old_bindings[i], new_bindings[i]);
+				}
+				replacer.VisitOperator(root_op);
+			}
+		} else {
+			filter.expressions = std::move(remaining);
+		}
 	} else {
 		filter.expressions = std::move(remaining);
 	}
@@ -2813,7 +2895,7 @@ void MeshOptimizerFun(OptimizerExtensionInput &input, unique_ptr<LogicalOperator
 	}
 	PruneEmptyUnionBranches(plan, *plan);
 	CollapseSingleOwnerRecursive(input.context, input.optimizer, plan, *plan);
-	PushFilterBelowUnionAllRecursive(plan);
+	PushFilterBelowUnionAllRecursive(input.optimizer, plan, *plan);
 	PushUnionAllRecursive(input.context, input.optimizer, plan, *plan);
 	PushUnionAllTopNRecursive(plan);
 	PushPartialAggBelowJoinRecursive(input.context, input.optimizer, plan, *plan);
