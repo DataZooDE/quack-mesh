@@ -325,3 +325,54 @@ TEST_CASE("Envelope optional origin_pubkey preserves backward compatibility and 
 	    R"({"v":1,"qid":"q1","kind":"QUERY","origin":"hub","origin_pubkey":123,"route":["hub"],"hop":0,"deadline_ms":100,"principal":"","sql":"SELECT 1","schema_hash":"","batch":0,"sig":""})",
 	    bad, err));
 }
+
+TEST_CASE("Envelope optional tz preserves backward compatibility and is covered by signature",
+          "[envelope][tz][crypto]") {
+	Ed25519KeyPair kp;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(kp, err));
+
+	// Empty tz is omitted from JSON and canonical bytes (backward-compatible)
+	Envelope legacy = MakeSampleEnvelope();
+	REQUIRE(legacy.tz.empty());
+	REQUIRE(SignEnvelope(legacy, kp.private_key, err));
+	const std::string legacy_json = EncodeEnvelopeJson(legacy);
+	REQUIRE(legacy_json.find("\"tz\"") == std::string::npos);
+	REQUIRE(EnvelopeCanonicalBytes(legacy).find("\"tz\"") == std::string::npos);
+
+	Envelope legacy_decoded;
+	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
+	REQUIRE(legacy_decoded.tz.empty());
+	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+
+	// Non-empty tz roundtrips via JSON and wire and is covered by canonical signature
+	Envelope tz_env = MakeSampleEnvelope();
+	tz_env.tz = "America/New_York";
+	REQUIRE(SignEnvelope(tz_env, kp.private_key, err));
+	const std::string tz_json = EncodeEnvelopeJson(tz_env);
+	REQUIRE(tz_json.find("\"tz\":\"America/New_York\"") != std::string::npos);
+
+	Envelope tz_decoded;
+	REQUIRE(DecodeEnvelopeWire(EncodeEnvelopeWire(tz_env), tz_decoded, err));
+	REQUIRE(tz_decoded.tz == "America/New_York");
+	REQUIRE(VerifyEnvelopeSignature(tz_decoded, kp.public_key));
+
+	// Tampering, stripping, or injecting tz invalidates signature
+	Envelope tampered = tz_decoded;
+	tampered.tz = "Asia/Tokyo";
+	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+
+	Envelope stripped = tz_decoded;
+	stripped.tz.clear();
+	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+
+	Envelope injected = legacy_decoded;
+	injected.tz = "UTC";
+	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+
+	// Non-string tz rejected on decode
+	Envelope bad;
+	REQUIRE_FALSE(DecodeEnvelopeJson(
+	    R"({"v":1,"qid":"q1","kind":"QUERY","origin":"hub","tz":42,"route":["hub"],"hop":0,"deadline_ms":100,"principal":"","sql":"SELECT 1","schema_hash":"","batch":0,"sig":""})",
+	    bad, err));
+}

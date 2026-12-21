@@ -66,6 +66,9 @@ Json CanonicalJsonObject(const Envelope &env) {
 	if (!env.origin_pubkey.empty()) {
 		j["origin_pubkey"] = env.origin_pubkey;
 	}
+	if (!env.tz.empty()) {
+		j["tz"] = env.tz;
+	}
 	return j;
 }
 
@@ -223,6 +226,15 @@ bool DecodeEnvelopeJson(const std::string &json_str, Envelope &out, std::string 
 			return false;
 		}
 		env.origin_pubkey = opk_it->get<std::string>();
+	}
+
+	auto tz_it = j.find("tz");
+	if (tz_it != j.end()) {
+		if (!tz_it->is_string()) {
+			err = "non-string field: tz";
+			return false;
+		}
+		env.tz = tz_it->get<std::string>();
 	}
 
 	if (!RequireStringField(j, "sig", true, env.sig, err)) {

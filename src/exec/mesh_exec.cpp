@@ -22,6 +22,7 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
+#include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -99,7 +100,8 @@ void CheckTableRefSafe(TableRef &ref, const string &allowed_mesh_tmp_table = "")
 		const string lschema = StringUtil::Lower(qname.Schema().GetIdentifierName());
 		const string ltable = StringUtil::Lower(qname.Name().GetIdentifierName());
 		const bool is_allowed_stage =
-		    !allowed_mesh_tmp_table.empty() && lschema == "mesh_tmp" && ltable == allowed_mesh_tmp_table;
+		    !allowed_mesh_tmp_table.empty() && lschema == "mesh_tmp" &&
+		    (ltable == allowed_mesh_tmp_table || StringUtil::StartsWith(ltable, allowed_mesh_tmp_table + "_"));
 		if (!is_allowed_stage &&
 		    (lschema == "_quack_mesh" || lschema == "mesh_tmp" || ltable.rfind("_quack_mesh", 0) == 0 ||
 		     ltable == "duckdb_secrets" || ltable == "duckdb_settings" || ltable.rfind("pragma_", 0) == 0)) {
@@ -327,8 +329,116 @@ bool PullLsdbDeltaFromPeer(DatabaseInstance &db, MeshInstanceState &state, const
 }
 
 // ---------------------------------------------------------------------------
+// Structured Error Preservation for Multi-Hop Relays (BUG-12 F8)
+// ---------------------------------------------------------------------------
+
+bool IsStructuredMeshError(const string &msg) {
+	return msg.find("MESH_WRITE_DENIED") != string::npos || msg.find("MESH_WRITE_ERROR") != string::npos ||
+	       msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_AUTHN_FAILED") != string::npos ||
+	       msg.find("MESH_REVOKED") != string::npos || msg.find("MESH_SCHEMA_CHANGED") != string::npos ||
+	       msg.find("MESH_QUERY_ERROR") != string::npos || msg.find("MESH_DEADLINE") != string::npos ||
+	       msg.find("MESH_STREAM_ABORTED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
+	       msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_MISROUTED") != string::npos ||
+	       msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
+	       msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_NOT_READY") != string::npos;
+}
+
+string ExtractCleanMeshError(const string &raw) {
+	string out = SanitizeMeshError(raw);
+	const auto line_pos = out.find("\n\nLINE ");
+	if (line_pos != string::npos) {
+		const string tail = out.substr(line_pos);
+		if (tail.find("mesh_exec(") != string::npos || tail.find("quack_query(") != string::npos) {
+			out.resize(line_pos);
+		}
+	}
+	static constexpr const char *kInvalidPrefix = "Invalid Input Error: ";
+	const size_t prefix_len = std::strlen(kInvalidPrefix);
+	while (out.size() > prefix_len && out.compare(0, prefix_len, kInvalidPrefix) == 0) {
+		out.erase(0, prefix_len);
+	}
+	return out;
+}
+
+[[noreturn]] void ThrowRelayDownstreamError(const MeshInstanceState &state, const string &next_hop_id, size_t hop,
+                                            int64_t total_rows, const string &err_msg) {
+	if (IsStructuredMeshError(err_msg)) {
+		throw InvalidInputException("%s", ExtractCleanMeshError(err_msg));
+	}
+	if (total_rows > 0 || err_msg.find("Transferred a partial file") != string::npos) {
+		throw InvalidInputException("MESH_STREAM_ABORTED(%s, hop=%llu): %s", next_hop_id,
+		                            static_cast<unsigned long long>(hop), ExtractCleanMeshError(err_msg));
+	}
+	throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, next_hop_id,
+	                            ExtractCleanMeshError(err_msg));
+}
+
+bool TryPopulateStaticEnvelopeSchema(quack_mesh::EnvelopeKind kind, vector<LogicalType> &return_types,
+                                     vector<Identifier> &names) {
+	switch (kind) {
+	case quack_mesh::EnvelopeKind::PAIR_HELLO:
+	case quack_mesh::EnvelopeKind::PAIR_STATUS:
+		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
+		names = {"status", "inviter_id", "inviter_pubkey", "peer_link_token", "initial_lsdb", "message"};
+		return true;
+	case quack_mesh::EnvelopeKind::PING:
+		return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT};
+		names = {"responder", "hop", "ts_ms"};
+		return true;
+	case quack_mesh::EnvelopeKind::LSDB_DELTA:
+		return_types = {LogicalType::VARCHAR};
+		names = {"lsdb_sync_json"};
+		return true;
+	case quack_mesh::EnvelopeKind::TRACE:
+		return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
+		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
+		                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
+		                LogicalType::VARCHAR};
+		names = {"qid", "attempt", "hop",   "node", "role",  "peer_in", "peer_out",
+		         "t0",  "t_first", "t_end", "rows", "bytes", "error"};
+		return true;
+	case quack_mesh::EnvelopeKind::CATALOG:
+		return_types = {LogicalType::VARCHAR};
+		names = {"catalog_json"};
+		return true;
+	case quack_mesh::EnvelopeKind::STATS:
+		return_types = {LogicalType::VARCHAR};
+		names = {"stats_json"};
+		return true;
+	case quack_mesh::EnvelopeKind::WRITE:
+	case quack_mesh::EnvelopeKind::WRITE_STAGE:
+	case quack_mesh::EnvelopeKind::WRITE_COMMIT:
+		return_types = {LogicalType::BIGINT};
+		names = {"rows"};
+		return true;
+	case quack_mesh::EnvelopeKind::QUERY:
+		return false;
+	}
+	return false;
+}
+
+// ---------------------------------------------------------------------------
 // mesh_exec TableFunction (Streaming Relay + Owner Execution)
 // ---------------------------------------------------------------------------
+
+struct PendingRelayStream {
+	std::mutex mu;
+	unique_ptr<Connection> conn;
+	unique_ptr<QueryResult> res;
+	int64_t t0_ms = 0;
+
+	~PendingRelayStream() {
+		if (conn) {
+			try {
+				conn->Interrupt();
+			} catch (...) {
+			}
+		}
+		res.reset();
+		conn.reset();
+	}
+};
 
 struct MeshExecBindData : public TableFunctionData {
 	quack_mesh::Envelope env;
@@ -337,6 +447,7 @@ struct MeshExecBindData : public TableFunctionData {
 	string downstream_sql;
 	MeshAuthResult auth_result;
 	bool has_auth_result = false;
+	std::shared_ptr<PendingRelayStream> pending_relay;
 };
 
 struct MeshExecGlobalState : public GlobalTableFunctionState {
@@ -688,18 +799,49 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		                                                EffectiveLinkDisableSsl(state, next_link),
 		                                                next_link.outbound_token);
 
-		Connection prep_conn(*context.db);
-		InvokeMeshHostConnectionMarker(state, prep_conn);
-		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
-		if (prep->HasError()) {
-			throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, bind_data->next_hop_id,
-			                            prep->GetError());
+		// BUG-8: Fixed-schema envelope kinds never need a downstream probe RPC during relay bind.
+		if (TryPopulateStaticEnvelopeSchema(env.kind, return_types, names)) {
+			return std::move(bind_data);
 		}
-		return_types = prep->GetTypes();
-		names.clear();
-		for (const auto &col_name : prep->GetNames()) {
-			names.emplace_back(col_name);
+
+		// BUG-8: For relayed QUERY envelopes, submit the downstream stream ONCE during Bind and
+		// hand off the live (Connection, QueryResult) to MeshExecInitGlobal, eliminating 2^(hops-1)
+		// execution amplification across multi-hop relay chains.
+		const int64_t relay_t0_ms = NowEpochMs();
+		if (env.deadline_ms > 0 && relay_t0_ms >= env.deadline_ms) {
+			RecordTraceLocal(*context.db, state, env.qid, "relay", env.hop > 0 ? env.route[env.hop - 1] : "",
+			                 bind_data->next_hop_id, relay_t0_ms, 0, relay_t0_ms, 0, 0, "MESH_DEADLINE", 1,
+			                 static_cast<int32_t>(env.hop));
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 		}
+		const int64_t remaining_ms =
+		    env.deadline_ms > 0 ? std::max<int64_t>(50, env.deadline_ms - relay_t0_ms) : 60000;
+		auto relay_conn = make_uniq<Connection>(*context.db);
+		InvokeMeshHostConnectionMarker(state, *relay_conn);
+		ApplyPerConnectionHttpSettings(*relay_conn, remaining_ms);
+		ScopedDeadlineWatchdog bind_wd(state, relay_conn.get(), env.deadline_ms);
+		auto relay_res = relay_conn->Submit(bind_data->downstream_sql);
+		const bool hit_deadline =
+		    bind_wd.Triggered() || (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms);
+		bind_wd.Reset();
+		if (relay_res->HasError() || hit_deadline) {
+			const string err_msg =
+			    hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : relay_res->GetError();
+			RecordTraceLocal(*context.db, state, env.qid, "relay", env.hop > 0 ? env.route[env.hop - 1] : "",
+			                 bind_data->next_hop_id, relay_t0_ms, 0, NowEpochMs(), 0, 0, ExtractCleanMeshError(err_msg),
+			                 1, static_cast<int32_t>(env.hop));
+			if (hit_deadline) {
+				throw InvalidInputException("%s", err_msg);
+			}
+			ThrowRelayDownstreamError(state, bind_data->next_hop_id, env.hop, 0, err_msg);
+		}
+		return_types = relay_res->GetTypes();
+		names = relay_res->GetNames();
+		auto pending = std::make_shared<PendingRelayStream>();
+		pending->conn = std::move(relay_conn);
+		pending->res = std::move(relay_res);
+		pending->t0_ms = relay_t0_ms;
+		bind_data->pending_relay = std::move(pending);
 		return std::move(bind_data);
 	}
 
@@ -922,6 +1064,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (use_bind_cache) {
 			cache_key = std::to_string(catalog_key.size()) + ":" + catalog_key + ":" +
 			            std::to_string(env.schema_hash.size()) + ":" + env.schema_hash + ":" +
+			            std::to_string(env.tz.size()) + ":" + env.tz + ":" +
 			            std::to_string(env.sql.size()) + ":" + env.sql;
 			std::lock_guard<std::mutex> guard(state.bind_schema_mu);
 			if (state.bind_schema_catalog_key != catalog_key) {
@@ -946,6 +1089,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 
 		Connection prep_conn(*context.db);
+		ApplyPerConnectionTimeZone(prep_conn, env.tz);
 		InvokeMeshExecutionBinder(state, prep_conn, env, bind_data->auth_result);
 		auto prep = prep_conn.Prepare(bind_data->downstream_sql);
 		if (prep->HasError()) {
@@ -1271,6 +1415,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				const int32_t batch_i32 = static_cast<int32_t>(bind.env.batch);
 				Connection check_conn(*context.db);
 				InvokeMeshHostConnectionMarker(state, check_conn);
+				ApplyPerConnectionTimeZone(check_conn, bind.env.tz);
 				auto dup_res = check_conn.Query(StringUtil::Format(
 				    "SELECT rows FROM %s WHERE qid = %s AND batch = %d LIMIT 1", wl_tbl, SqlQuote(bind.env.qid),
 				    batch_i32));
@@ -1290,6 +1435,28 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						}
 					}
 
+					auto drop_stage_tables = [&]() {
+						const string stage_base = "q_" + SanitizeIdentifierSuffix(bind.env.qid);
+						const string stage_base_lower = StringUtil::Lower(stage_base);
+						check_conn.Query("DROP TABLE IF EXISTS " + QualifiedMeshTmpTable(state, stage_base));
+						auto list_res = check_conn.Query(StringUtil::Format(
+						    "SELECT table_name FROM information_schema.tables "
+						    "WHERE table_catalog = %s AND table_schema = 'mesh_tmp' "
+						    "  AND starts_with(lower(table_name), %s)",
+						    SqlQuote(state.state_catalog), SqlQuote(stage_base_lower + "_")));
+						if (list_res && !list_res->HasError()) {
+							vector<string> extra_tables;
+							while (auto lchunk = list_res->Fetch()) {
+								for (idx_t r = 0; r < lchunk->size(); ++r) {
+									extra_tables.push_back(lchunk->GetValue(0, r).ToString());
+								}
+							}
+							for (const auto &tname : extra_tables) {
+								check_conn.Query("DROP TABLE IF EXISTS " + QualifiedMeshTmpTable(state, tname));
+							}
+						}
+					};
+
 					auto beg = check_conn.Query("BEGIN TRANSACTION");
 					if (beg->HasError()) {
 						throw InvalidInputException("MESH_WRITE_ERROR: BEGIN failed: %s", beg->GetError());
@@ -1297,6 +1464,9 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					auto exec_res = check_conn.Query(bind.env.sql);
 					if (exec_res->HasError()) {
 						check_conn.Query("ROLLBACK");
+						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+							drop_stage_tables();
+						}
 						write_err = exec_res->GetError();
 					} else {
 						if (auto res_chunk = exec_res->Fetch();
@@ -1314,9 +1484,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 							                            log_res->GetError());
 						}
 						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
-							const string stage_tbl =
-							    QualifiedMeshTmpTable(state, "q_" + SanitizeIdentifierSuffix(bind.env.qid));
-							check_conn.Query("DROP TABLE IF EXISTS " + stage_tbl);
+							drop_stage_tables();
 						}
 						auto com = check_conn.Query("COMMIT");
 						if (com->HasError()) {
@@ -1352,6 +1520,29 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	}
 
 	// Streaming path (relay OR owner QUERY)
+	if (bind.is_relay && bind.pending_relay) {
+		unique_ptr<Connection> handed_conn;
+		unique_ptr<QueryResult> handed_res;
+		int64_t handed_t0 = 0;
+		{
+			std::lock_guard<std::mutex> guard(bind.pending_relay->mu);
+			if (bind.pending_relay->conn && bind.pending_relay->res) {
+				handed_conn = std::move(bind.pending_relay->conn);
+				handed_res = std::move(bind.pending_relay->res);
+				handed_t0 = bind.pending_relay->t0_ms;
+			}
+		}
+		if (handed_conn && handed_res) {
+			if (handed_t0 > 0) {
+				gs->t0_ms = handed_t0;
+			}
+			gs->stream_conn = std::move(handed_conn);
+			gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
+			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(handed_res));
+			return std::move(gs);
+		}
+	}
+
 	if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
 		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs->t0_ms, 0,
@@ -1362,9 +1553,10 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	if (bind.is_relay) {
 		InvokeMeshHostConnectionMarker(state, *gs->stream_conn);
 		const int64_t remaining_ms =
-		    bind.env.deadline_ms > 0 ? std::max<int64_t>(1000, bind.env.deadline_ms - NowEpochMs()) : 60000;
+		    bind.env.deadline_ms > 0 ? std::max<int64_t>(50, bind.env.deadline_ms - NowEpochMs()) : 60000;
 		ApplyPerConnectionHttpSettings(*gs->stream_conn, remaining_ms);
 	} else {
+		ApplyPerConnectionTimeZone(*gs->stream_conn, bind.env.tz);
 		InvokeMeshExecutionBinder(state, *gs->stream_conn, bind.env, bind.auth_result);
 	}
 	gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
@@ -1376,12 +1568,12 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		const string err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : res->GetError();
 		RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 		                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs->t0_ms, 0,
-		                 NowEpochMs(), 0, 0, err_msg, 1, static_cast<int32_t>(bind.env.hop));
+		                 NowEpochMs(), 0, 0, ExtractCleanMeshError(err_msg), 1, static_cast<int32_t>(bind.env.hop));
 		if (hit_deadline) {
 			throw InvalidInputException("%s", err_msg);
 		}
 		if (bind.is_relay) {
-			throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, bind.next_hop_id, err_msg);
+			ThrowRelayDownstreamError(state, bind.next_hop_id, bind.env.hop, 0, err_msg);
 		}
 		throw InvalidInputException("MESH_QUERY_ERROR: %s", err_msg);
 	}
@@ -1437,6 +1629,9 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 
 	try {
 		gs.current_chunk = gs.stream->Fetch();
+		if (gs.stream->HasError()) {
+			gs.stream->GetErrorObject().Throw();
+		}
 	} catch (std::exception &ex) {
 		if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
 			abort_on_deadline();
@@ -1447,17 +1642,16 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs.t0_ms,
-			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, msg, 1,
+			                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, ExtractCleanMeshError(msg), 1,
 			                 static_cast<int32_t>(bind.env.hop));
 		}
 		if (bind.is_relay) {
-			if (gs.total_rows > 0) {
-				throw InvalidInputException("MESH_STREAM_ABORTED(%s, hop=%llu): %s", bind.next_hop_id,
-				                            static_cast<unsigned long long>(bind.env.hop), msg);
-			}
-			throw InvalidInputException("MESH_LINK_DOWN(%s->%s): %s", state.node_id, bind.next_hop_id, msg);
+			ThrowRelayDownstreamError(state, bind.next_hop_id, bind.env.hop, gs.total_rows, msg);
 		}
-		throw;
+		if (IsStructuredMeshError(msg)) {
+			throw InvalidInputException("%s", ExtractCleanMeshError(msg));
+		}
+		throw InvalidInputException("MESH_QUERY_ERROR: %s", msg);
 	}
 
 	if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
@@ -1503,16 +1697,23 @@ unique_ptr<FunctionData> MeshPingBind(ClientContext &context, TableFunctionBindI
                                       vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto &state = GetMeshState(context);
 	if (!state.initialized) {
-		throw InvalidInputException("mesh_ping: node is not initialized");
+		throw InvalidInputException("MESH_NOT_READY: mesh_ping: node is not initialized");
+	}
+	if (input.inputs.empty() || input.inputs[0].IsNull()) {
+		throw InvalidInputException("mesh_ping: destination node_id cannot be NULL");
 	}
 	auto bd = make_uniq<MeshPingBindData>();
 	bd->dest_node = input.inputs[0].ToString();
-	auto cnt_it = input.named_parameters.find(Identifier("count"));
-	if (cnt_it != input.named_parameters.end() && !cnt_it->second.IsNull()) {
-		bd->count = cnt_it->second.GetValue<int32_t>();
-		if (bd->count <= 0 || bd->count > 100) {
-			throw InvalidInputException("mesh_ping: count must be between 1 and 100");
+	if (input.inputs.size() >= 2 && !input.inputs[1].IsNull()) {
+		bd->count = input.inputs[1].GetValue<int32_t>();
+	} else {
+		auto cnt_it = input.named_parameters.find(Identifier("count"));
+		if (cnt_it != input.named_parameters.end() && !cnt_it->second.IsNull()) {
+			bd->count = cnt_it->second.GetValue<int32_t>();
 		}
+	}
+	if (bd->count <= 0 || bd->count > 100) {
+		throw InvalidInputException("mesh_ping: count must be between 1 and 100");
 	}
 
 	return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::DOUBLE, LogicalType::BIGINT};
@@ -1671,7 +1872,9 @@ string FormatMeshSqlLiteral(const Value &val, const LogicalType &type) {
 	case LogicalTypeId::FLOAT:
 	case LogicalTypeId::DOUBLE: {
 		const string s = val.ToString();
-		if (s == "nan" || s == "NaN" || s == "inf" || s == "Infinity" || s == "-inf" || s == "-Infinity") {
+		const string ls = StringUtil::Lower(s);
+		if (ls == "nan" || ls == "-nan" || ls == "+nan" || ls == "inf" || ls == "+inf" || ls == "-inf" ||
+		    ls == "infinity" || ls == "+infinity" || ls == "-infinity") {
 			return "CAST(" + SqlQuote(s) + " AS " + type.ToString() + ")";
 		}
 		return s;
@@ -1730,6 +1933,7 @@ void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t tt
 namespace {
 
 thread_local string g_tls_principal_token;
+thread_local string g_tls_session_tz;
 
 string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<string> &route,
                                     quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
@@ -1753,11 +1957,17 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	env.origin_pubkey = std::move(origin_pubkey_for_dns);
 	env.route = route;
 	env.hop = 0;
-	env.deadline_ms = NowEpochMs() + timeout_ms;
+	const int64_t clamped_timeout = std::clamp<int64_t>(timeout_ms, 50, 86400000);
+	env.deadline_ms = NowEpochMs() + clamped_timeout;
 	env.sql = sql;
 	env.schema_hash = schema_hash;
 	env.batch = batch;
 	env.principal = g_tls_principal_token;
+	if (!g_tls_session_tz.empty() &&
+	    (kind == quack_mesh::EnvelopeKind::QUERY || kind == quack_mesh::EnvelopeKind::WRITE ||
+	     kind == quack_mesh::EnvelopeKind::WRITE_STAGE || kind == quack_mesh::EnvelopeKind::WRITE_COMMIT)) {
+		env.tz = g_tls_session_tz;
+	}
 
 	string err;
 	auto keys = SnapshotIdentityKeys(state);
@@ -1949,11 +2159,26 @@ void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms) {
 	set_local("http_keep_alive", Value::BOOLEAN(true));
 }
 
+void ApplyPerConnectionTimeZone(Connection &conn, const string &tz) {
+	if (tz.empty() || !conn.context) {
+		return;
+	}
+	auto &db_config = DBConfig::GetConfig(*conn.context);
+	ExtensionOption ext_opt;
+	if (db_config.TryGetExtensionOption(Identifier("TimeZone"), ext_opt) && ext_opt.setting_index.IsValid()) {
+		Value v(tz);
+		if (ext_opt.set_function) {
+			ext_opt.set_function(*conn.context, SetScope::LOCAL, v);
+		}
+		conn.context->config.user_settings.SetUserSetting(ext_opt.setting_index.GetIndex(), std::move(v));
+	}
+}
+
 std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
 SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const vector<string> &route,
                            quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
                            const string &qid, int64_t batch, int64_t timeout_ms) {
-	const int64_t effective_timeout_ms = std::max<int64_t>(100, timeout_ms);
+	const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
 	const int64_t submit_deadline_ms = NowEpochMs() + effective_timeout_ms;
 	const string exec_sql =
 	    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, effective_timeout_ms);
@@ -2077,6 +2302,24 @@ uint64_t GetMeshConfigUInt64(ClientContext &context, const string &name, uint64_
 	return default_val;
 }
 
+int64_t GetMeshConfigInt64(ClientContext &context, const string &name, int64_t default_val) {
+	Value val;
+	if (context.TryGetCurrentSetting(Identifier(name), val) && !val.IsNull()) {
+		try {
+			return val.GetValue<int64_t>();
+		} catch (...) {
+			return default_val;
+		}
+	}
+	return default_val;
+}
+
+int64_t GetMeshQueryTimeoutMs(ClientContext &context) {
+	const uint64_t raw = GetMeshConfigUInt64(context, "mesh_query_timeout", 60000);
+	const uint64_t clamped = std::min<uint64_t>(std::max<uint64_t>(raw, 50ULL), 86400000ULL);
+	return static_cast<int64_t>(clamped);
+}
+
 string GetMeshConfigString(ClientContext &context, const string &name, const string &default_val) {
 	Value val;
 	if (context.TryGetCurrentSetting(Identifier(name), val) && !val.IsNull()) {
@@ -2103,6 +2346,14 @@ ScopedMeshPrincipalToken::ScopedMeshPrincipalToken(const string &token) : prev_(
 
 ScopedMeshPrincipalToken::~ScopedMeshPrincipalToken() {
 	g_tls_principal_token = prev_;
+}
+
+ScopedMeshSessionTimeZone::ScopedMeshSessionTimeZone(const string &tz) : prev_(g_tls_session_tz) {
+	g_tls_session_tz = tz;
+}
+
+ScopedMeshSessionTimeZone::~ScopedMeshSessionTimeZone() {
+	g_tls_session_tz = prev_;
 }
 
 MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight, ClientContext *context,
@@ -2229,8 +2480,11 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	               LogicalType::VARCHAR, Value("mesh_key"));
 	add_global_opt("mesh_principal_token", "Caller bearer JWT forwarded in quack_oauth mode",
 	               LogicalType::VARCHAR, Value(""), SetScope::SESSION, reject_global_scope);
-	add_global_opt("mesh_query_timeout", "Default remote query deadline in milliseconds (default 60000)",
-	               LogicalType::UBIGINT, Value::UBIGINT(60000));
+	add_global_opt("mesh_query_timeout", "Default remote query deadline in milliseconds (default 60000, clamped [50, 86400000])",
+	               LogicalType::UBIGINT, Value::UBIGINT(60000), SetScope::AUTOMATIC);
+	add_global_opt("mesh_stats_ttl_ms",
+	               "TTL in milliseconds for cached remote zone-map statistics (default 1500; negative disables TTL refresh)",
+	               LogicalType::BIGINT, Value::BIGINT(1500), SetScope::AUTOMATIC);
 	add_global_opt("mesh_allow_writes", "Allow remote writes in mesh_key mode (default false)",
 	               LogicalType::BOOLEAN, Value::BOOLEAN(false));
 	add_global_opt("mesh_parallel_union",
@@ -2266,11 +2520,19 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 		loader.RegisterFunction(fn);
 	}
 	{
-		FunctionSignature sig;
-		sig.AddParameter(LogicalType::VARCHAR);
-		sig.AddKeywordOnly(Identifier("count"), LogicalType::INTEGER, Value::INTEGER(1));
-		TableFunction fn("mesh_ping", std::move(sig), MeshPingScan, MeshPingBind, MeshPingInitGlobal);
-		loader.RegisterFunction(fn);
+		TableFunctionSet ping_set("mesh_ping");
+		{
+			FunctionSignature sig;
+			sig.AddParameter(LogicalType::VARCHAR);
+			sig.AddKeywordOnly(Identifier("count"), LogicalType::INTEGER, Value::INTEGER(1));
+			ping_set.AddFunction(
+			    TableFunction("mesh_ping", std::move(sig), MeshPingScan, MeshPingBind, MeshPingInitGlobal));
+		}
+		{
+			ping_set.AddFunction(TableFunction("mesh_ping", {LogicalType::VARCHAR, LogicalType::INTEGER}, MeshPingScan,
+			                                   MeshPingBind, MeshPingInitGlobal));
+		}
+		loader.RegisterFunction(ping_set);
 	}
 	{
 		struct CacheStatsState : public GlobalTableFunctionState {

@@ -66,6 +66,9 @@ struct Envelope {
 	/// Optional base64url-encoded 32-byte Ed25519 pubkey for first-contact TOFU/OAuth flat-DNS pinning.
 	/// Omitted from canonical JSON & wire JSON when empty for full backward compatibility.
 	std::string origin_pubkey;
+	/// Optional coordinator session TimeZone (e.g., "America/New_York").
+	/// Omitted from canonical JSON & wire JSON when empty for full backward compatibility.
+	std::string tz;
 	std::string sig;
 };
 

@@ -53,6 +53,7 @@ struct PendingMeshWrite {
 	string schema_hash;
 	string qid;
 	int64_t batch = 0;
+	bool invalidates_catalog = false;
 };
 
 class MeshTransaction : public Transaction {
@@ -208,6 +209,7 @@ private:
 	bool stats_refresh_in_flight = false;
 	std::thread::id stats_refresh_thread;
 	uint64_t stats_generation = 0;
+	int64_t stats_fetched_at_ms = 0;
 	string cached_stats_digest;
 	string last_seen_lsdb_stats_digest;
 	std::unordered_map<string, quack_mesh::TableStats> table_stats;
