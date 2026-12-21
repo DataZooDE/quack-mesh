@@ -11,6 +11,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -21,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <unordered_set>
 #include <vector>
 
 namespace duckdb {
@@ -76,9 +78,15 @@ struct CatalogComputeResult {
 
 CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceState &state,
                                             bool allow_prepare_unbound_views, bool build_json) {
+	struct ColMeta {
+		string name;
+		string type;
+		string default_expr;
+		bool not_null = false;
+	};
 	struct TableEntryMeta {
 		string table_type;
-		vector<std::pair<string, string>> columns;
+		vector<ColMeta> columns;
 	};
 	std::map<string, std::map<string, TableEntryMeta>> schemas;
 	vector<std::pair<string, string>> views_to_prepare;
@@ -115,8 +123,10 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 						auto &meta = schemas[sname][view.name.GetIdentifierName()];
 						meta.table_type = "VIEW";
 						for (size_t i = 0; i < col_info->names.size(); ++i) {
-							meta.columns.emplace_back(col_info->names[i].GetIdentifierName(),
-							                          col_info->types[i].ToString());
+							ColMeta cm;
+							cm.name = col_info->names[i].GetIdentifierName();
+							cm.type = col_info->types[i].ToString();
+							meta.columns.push_back(std::move(cm));
 						}
 					} else if (allow_prepare_unbound_views) {
 						views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
@@ -129,8 +139,22 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 				auto &tbl = entry.Cast<TableCatalogEntry>();
 				auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
 				meta.table_type = "BASE TABLE";
+				std::unordered_set<idx_t> not_null_logical_cols;
+				for (const auto &constraint : tbl.GetConstraints()) {
+					if (constraint && constraint->type == ConstraintType::NOT_NULL) {
+						auto &nn = constraint->Cast<NotNullConstraint>();
+						not_null_logical_cols.insert(nn.index.index);
+					}
+				}
 				for (const auto &col : tbl.GetColumns().Physical()) {
-					meta.columns.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
+					ColMeta cm;
+					cm.name = col.Name().GetIdentifierName();
+					cm.type = col.Type().ToString();
+					if (col.HasDefaultValue()) {
+						cm.default_expr = col.DefaultValue().ToString();
+					}
+					cm.not_null = not_null_logical_cols.count(col.Logical().index) > 0;
+					meta.columns.push_back(std::move(cm));
 				}
 			});
 		});
@@ -146,7 +170,10 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 			const auto &vnames = prep->GetNames();
 			const auto &vtypes = prep->GetTypes();
 			for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
-				meta.columns.emplace_back(vnames[i], vtypes[i].ToString());
+				ColMeta cm;
+				cm.name = vnames[i].GetIdentifierName();
+				cm.type = vtypes[i].ToString();
+				meta.columns.push_back(std::move(cm));
 			}
 		}
 		conn.Commit();
@@ -160,8 +187,19 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 	for (const auto &sp : schemas) {
 		Json tables_json = Json::object();
 		for (const auto &tp : sp.second) {
-			const string shash = ComputeTableSchemaHash(sp.first, tp.first, tp.second.columns);
-			digest_input += sp.first + "." + tp.first + "=" + shash + "\n";
+			vector<std::pair<string, string>> name_types;
+			name_types.reserve(tp.second.columns.size());
+			for (const auto &cp : tp.second.columns) {
+				name_types.emplace_back(cp.name, cp.type);
+			}
+			const string shash = ComputeTableSchemaHash(sp.first, tp.first, name_types);
+			digest_input += sp.first + "." + tp.first + "=" + shash;
+			for (const auto &cp : tp.second.columns) {
+				if (!cp.default_expr.empty() || cp.not_null) {
+					digest_input += ";" + cp.name + ":nn=" + (cp.not_null ? "1" : "0") + ":def=" + cp.default_expr;
+				}
+			}
+			digest_input += "\n";
 
 			if (build_json) {
 				Json tbl = Json::object();
@@ -170,8 +208,14 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 				Json cols = Json::array();
 				for (const auto &cp : tp.second.columns) {
 					Json c = Json::object();
-					c["name"] = cp.first;
-					c["type"] = cp.second;
+					c["name"] = cp.name;
+					c["type"] = cp.type;
+					if (!cp.default_expr.empty()) {
+						c["default_expr"] = cp.default_expr;
+					}
+					if (cp.not_null) {
+						c["not_null"] = true;
+					}
 					cols.push_back(std::move(c));
 				}
 				tbl["columns"] = std::move(cols);

@@ -1,0 +1,383 @@
+# name: test/sql/explore_exec_storage_fixes.test
+# description: Red/Green TDD regression tests for execution, streaming, TimeZone, stats TTL, distributed writes, and ops/timeout fixes
+# group: [quack_mesh]
+
+require quack_mesh
+
+require icu
+
+# ===========================================================================
+# Setup local node + mesh self-alias
+# ===========================================================================
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 60 SECOND);
+
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
+ATTACH 'mesh:hub' AS hub_r (TYPE mesh);
+
+# ===========================================================================
+# BUG-2 (#426 F1, #428 F6): Streaming runtime errors MUST NOT be swallowed
+# ===========================================================================
+statement ok
+CREATE TABLE main.t_err (id INTEGER, val VARCHAR);
+
+statement ok
+INSERT INTO main.t_err VALUES (1, '100'), (2, 'not_an_int');
+
+statement ok
+CREATE VIEW main.v_cast_err AS SELECT id, CAST(val AS INTEGER) AS n FROM main.t_err;
+
+statement ok
+CREATE VIEW main.v_err_fn AS SELECT id, CASE WHEN id = 2 THEN error('kaboom') ELSE 'ok' END AS msg FROM main.t_err;
+
+# Chunk-1 CAST error on remote view must propagate (not return 0 rows)
+statement error
+SELECT * FROM hub_r.main.v_cast_err;
+----
+not_an_int
+
+# Chunk-1 error() function on remote view must propagate
+statement error
+SELECT * FROM hub_r.main.v_err_fn;
+----
+kaboom
+
+# Pushed projection CAST error must propagate
+statement error
+SELECT id, CAST(val AS INTEGER) FROM hub_r.main.t_err;
+----
+not_an_int
+
+# Pushed filter CAST error must propagate
+statement error
+SELECT * FROM hub_r.main.t_err WHERE CAST(val AS INTEGER) > 0;
+----
+not_an_int
+
+# First-chunk error must be recorded in mesh_last_query_info() and mesh_trace_local() (#428 F6)
+query T
+SELECT error LIKE '%not_an_int%' FROM mesh_last_query_info();
+----
+true
+
+query T
+SELECT count(*) >= 1 FROM mesh_trace_local() WHERE role = 'coordinator' AND error LIKE '%not_an_int%';
+----
+true
+
+# Mid-stream error (beyond first 2048-row vector chunk) must propagate and record trace
+statement ok
+CREATE TABLE main.big_err AS
+SELECT i::BIGINT AS id, CASE WHEN i = 4500 THEN 'bad_mid_chunk' ELSE i::VARCHAR END AS val
+FROM range(6000) t(i);
+
+statement error
+SELECT id, CAST(val AS BIGINT) FROM hub_r.main.big_err;
+----
+bad_mid_chunk
+
+query T
+SELECT error LIKE '%bad_mid_chunk%' FROM mesh_last_query_info();
+----
+true
+
+# ===========================================================================
+# BUG-6 (#427 #3): Coordinator session TimeZone propagation
+# ===========================================================================
+statement ok
+CREATE TABLE main.tz_tbl (id INTEGER, ts TIMESTAMPTZ);
+
+statement ok
+INSERT INTO main.tz_tbl VALUES
+    (1, TIMESTAMPTZ '2024-01-05 03:00:00+00:00'),
+    (2, TIMESTAMPTZ '2024-01-05 18:00:00+00:00');
+
+statement ok
+SET TimeZone = 'America/New_York';
+
+query II
+SELECT EXTRACT(DAY FROM date_trunc('day', ts))::INTEGER AS d, count(*)::BIGINT
+FROM hub_r.main.tz_tbl
+GROUP BY 1
+ORDER BY 1;
+----
+4	1
+5	1
+
+statement ok
+SET TimeZone = 'Asia/Tokyo';
+
+query II
+SELECT EXTRACT(DAY FROM date_trunc('day', ts))::INTEGER AS d, count(*)::BIGINT
+FROM hub_r.main.tz_tbl
+GROUP BY 1
+ORDER BY 1;
+----
+5	1
+6	1
+
+statement ok
+SET TimeZone = 'UTC';
+
+query II
+SELECT EXTRACT(DAY FROM date_trunc('day', ts))::INTEGER AS d, count(*)::BIGINT
+FROM hub_r.main.tz_tbl
+GROUP BY 1
+ORDER BY 1;
+----
+5	2
+
+# ===========================================================================
+# BUG-5 (#428 F2): mesh_stats_ttl_ms setting & stale zone-map refresh
+# ===========================================================================
+query I
+SELECT current_setting('mesh_stats_ttl_ms')::BIGINT;
+----
+1500
+
+statement ok
+CREATE TABLE main.zm_ttl (id BIGINT, tag VARCHAR);
+
+statement ok
+INSERT INTO main.zm_ttl VALUES (1, 'cat_0001'), (2, 'cat_0002');
+
+# Prime stats cache
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.zm_ttl;
+----
+2
+
+# Local out-of-band INSERT expanding numeric + VARCHAR min/max without LSA refresh
+statement ok
+INSERT INTO main.zm_ttl VALUES (9999, 'zzz_9999');
+
+# With mesh_stats_ttl_ms = 0, stats refresh immediately so new out-of-range rows are NOT pruned
+statement ok
+SET mesh_stats_ttl_ms = 0;
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.zm_ttl WHERE id = 9999;
+----
+1
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.zm_ttl WHERE tag = 'zzz_9999';
+----
+1
+
+statement ok
+SET mesh_stats_ttl_ms = 1500;
+
+# ===========================================================================
+# BUG-10 F3: Explicit tx atomicity with >4 MiB staged write + failing statement
+# ===========================================================================
+statement ok
+CREATE TABLE main.tx_pk (id INTEGER PRIMARY KEY, v VARCHAR);
+
+statement ok
+INSERT INTO main.tx_pk VALUES (1, 'orig');
+
+statement ok
+CREATE TABLE main.tx_big (id INTEGER, payload VARCHAR);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.tx_big SELECT i::INTEGER, repeat('M', 1024) FROM range(4600) t(i);
+
+statement ok
+INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict');
+
+statement error
+COMMIT;
+----
+Constraint Error
+
+# Entire transaction must have rolled back atomically: 0 rows in tx_big!
+query I
+SELECT count(*)::BIGINT FROM main.tx_big;
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
+# Valid explicit tx mixing >4 MiB staged write + plain write commits atomically
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.tx_big SELECT i::INTEGER, repeat('M', 1024) FROM range(4600) t(i);
+
+statement ok
+INSERT INTO hub_r.main.tx_pk VALUES (2, 'ok_tx');
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT count(*)::BIGINT FROM main.tx_big), (SELECT count(*)::BIGINT FROM main.tx_pk);
+----
+4600	2
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
+# ===========================================================================
+# BUG-10 F4: Remote DEFAULT & NOT NULL preservation
+# ===========================================================================
+statement ok
+CREATE TABLE main.def_tbl (
+    id INTEGER PRIMARY KEY,
+    name VARCHAR DEFAULT 'unnamed',
+    qty INTEGER NOT NULL DEFAULT 10,
+    note VARCHAR
+);
+
+statement ok
+INSERT INTO hub_r.main.def_tbl (id, note) VALUES (1, 'x');
+
+statement ok
+INSERT INTO hub_r.main.def_tbl VALUES (2, DEFAULT, DEFAULT, 'y');
+
+query ITIT
+SELECT id, name, qty, note FROM main.def_tbl ORDER BY id;
+----
+1	unnamed	10	x
+2	unnamed	10	y
+
+statement ok
+UPDATE hub_r.main.def_tbl SET name = 'changed', qty = 99 WHERE id = 1;
+
+statement ok
+UPDATE hub_r.main.def_tbl SET name = DEFAULT, qty = DEFAULT WHERE id = 1;
+
+query ITIT
+SELECT id, name, qty, note FROM main.def_tbl WHERE id = 1;
+----
+1	unnamed	10	x
+
+# DESCRIBE reflects NOT NULL constraint on qty
+query T
+SELECT "null" FROM (DESCRIBE hub_r.main.def_tbl) WHERE column_name = 'qty';
+----
+NO
+
+# ===========================================================================
+# BUG-10 F9: '-NaN'::FLOAT / '-NaN'::DOUBLE in distributed writes
+# ===========================================================================
+statement ok
+CREATE TABLE main.nan_tbl (id INTEGER, f FLOAT, d DOUBLE);
+
+statement ok
+INSERT INTO hub_r.main.nan_tbl VALUES
+    (1, '-NaN'::FLOAT, '-NaN'::DOUBLE),
+    (2, 'NaN'::FLOAT, '-Inf'::DOUBLE);
+
+query ITT
+SELECT id, isnan(f), isnan(d) FROM main.nan_tbl WHERE id = 1;
+----
+1	true	true
+
+query ITT
+SELECT id, isnan(f), isinf(d) FROM main.nan_tbl WHERE id = 2;
+----
+2	true	true
+
+# ===========================================================================
+# BUG-10 F10: Catalog cache invalidation after CREATE OR REPLACE TABLE
+# ===========================================================================
+statement ok
+CREATE TABLE hub_r.main.ctas_rep AS SELECT i::INTEGER AS old_col FROM range(3) t(i);
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ctas_rep;
+----
+3
+
+statement ok
+CREATE OR REPLACE TABLE hub_r.main.ctas_rep AS
+SELECT i::BIGINT AS new_id, 'ok'::VARCHAR AS tag FROM range(4) t(i);
+
+query IIT
+SELECT count(*)::BIGINT, max(new_id)::BIGINT, min(tag) FROM hub_r.main.ctas_rep;
+----
+4	3	ok
+
+# ===========================================================================
+# BUG-10 F12: CREATE TABLE IF NOT EXISTS ... AS SELECT on existing table
+# ===========================================================================
+statement ok
+CREATE TABLE hub_r.main.ctas_ine AS SELECT 1::INTEGER AS a;
+
+statement ok
+CREATE TABLE IF NOT EXISTS hub_r.main.ctas_ine AS SELECT 99::INTEGER AS a;
+
+query I
+SELECT a FROM main.ctas_ine ORDER BY a;
+----
+1
+
+# ===========================================================================
+# BUG-12 F11 & P6: mesh_query_timeout scope + [50, 86400000] clamp
+# ===========================================================================
+# Session-local SET works (SetScope::AUTOMATIC) and INT64_MAX does not overflow
+statement ok
+SET mesh_query_timeout = 9223372036854775807;
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.def_tbl;
+----
+2
+
+# Sub-second timeout (100ms) is respected (not clamped to 1000ms)
+statement ok
+CREATE TABLE main.slow_cross AS SELECT i::BIGINT AS k, 1::INTEGER AS grp FROM range(25000) t(i);
+
+statement ok
+SET mesh_query_timeout = 100;
+
+statement error
+SELECT count(*) FROM hub_r.main.slow_cross a JOIN hub_r.main.slow_cross b ON a.grp = b.grp WHERE a.k + b.k > 0;
+----
+MESH_DEADLINE
+
+statement ok
+SET mesh_query_timeout = 60000;
+
+# ===========================================================================
+# BUG-12 P7: mesh_ping 2-arg positional overload + keyword overload
+# ===========================================================================
+query I
+SELECT count(*)::BIGINT FROM mesh_ping('hub', 3);
+----
+3
+
+query I
+SELECT count(*)::BIGINT FROM mesh_ping('hub', count := 2);
+----
+2
+
+statement error
+SELECT * FROM mesh_ping('hub', 101);
+----
+between 1 and 100
+
+# ===========================================================================
+# BUG-12 F5: mesh_down() prevents outbound remote SELECTs (MESH_NOT_READY)
+# ===========================================================================
+statement ok
+CALL mesh_down();
+
+statement error
+SELECT count(*)::BIGINT FROM hub_r.main.def_tbl;
+----
+MESH_NOT_READY
