@@ -920,7 +920,9 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		const bool use_bind_cache = cacheable_catalog && !has_host_binder;
 		string cache_key;
 		if (use_bind_cache) {
-			cache_key = catalog_key + "\x1f" + env.schema_hash + "\x1f" + env.sql;
+			cache_key = std::to_string(catalog_key.size()) + ":" + catalog_key + ":" +
+			            std::to_string(env.schema_hash.size()) + ":" + env.schema_hash + ":" +
+			            std::to_string(env.sql.size()) + ":" + env.sql;
 			std::lock_guard<std::mutex> guard(state.bind_schema_mu);
 			if (state.bind_schema_catalog_key != catalog_key) {
 				state.bind_schema_catalog_key = catalog_key;
@@ -962,28 +964,25 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (use_bind_cache) {
 			state.bind_schema_cache_misses.fetch_add(1, std::memory_order_relaxed);
 			std::lock_guard<std::mutex> guard(state.bind_schema_mu);
-			if (state.bind_schema_catalog_key != catalog_key) {
-				state.bind_schema_catalog_key = catalog_key;
-				state.bind_schema_cache.clear();
-				state.bind_schema_lru.clear();
-				state.verified_schema_hashes.clear();
-			}
-			auto existing = state.bind_schema_cache.find(cache_key);
-			if (existing != state.bind_schema_cache.end()) {
-				existing->second->return_types = return_types;
-				existing->second->names = std::move(cached_names);
-				state.bind_schema_lru.splice(state.bind_schema_lru.begin(), state.bind_schema_lru, existing->second);
-			} else {
-				MeshBindSchemaCacheEntry entry;
-				entry.key = cache_key;
-				entry.return_types = return_types;
-				entry.names = std::move(cached_names);
-				state.bind_schema_lru.push_front(std::move(entry));
-				state.bind_schema_cache[cache_key] = state.bind_schema_lru.begin();
-				while (state.bind_schema_lru.size() > kMaxBindSchemaCacheEntries) {
-					const string &evict_key = state.bind_schema_lru.back().key;
-					state.bind_schema_cache.erase(evict_key);
-					state.bind_schema_lru.pop_back();
+			if (state.bind_schema_catalog_key == catalog_key) {
+				auto existing = state.bind_schema_cache.find(cache_key);
+				if (existing != state.bind_schema_cache.end()) {
+					existing->second->return_types = return_types;
+					existing->second->names = std::move(cached_names);
+					state.bind_schema_lru.splice(state.bind_schema_lru.begin(), state.bind_schema_lru,
+					                             existing->second);
+				} else {
+					MeshBindSchemaCacheEntry entry;
+					entry.key = cache_key;
+					entry.return_types = return_types;
+					entry.names = std::move(cached_names);
+					state.bind_schema_lru.push_front(std::move(entry));
+					state.bind_schema_cache[cache_key] = state.bind_schema_lru.begin();
+					while (state.bind_schema_lru.size() > kMaxBindSchemaCacheEntries) {
+						const string &evict_key = state.bind_schema_lru.back().key;
+						state.bind_schema_cache.erase(evict_key);
+						state.bind_schema_lru.pop_back();
+					}
 				}
 			}
 		}
