@@ -2850,18 +2850,30 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 		}
 	}
 
+	// Re-align planned_strategy with the actual build side (e.g., if build_is_left was flipped because the other side
+	// had no remote fragments, or if eager partial-agg lowered probe est_rows below a large local build table).
+	const auto &actual_build_stats = build_is_left ? left_in.stats : right_in.stats;
+	const uint64_t actual_build_ndv =
+	    (actual_build_stats.ndv > 0) ? actual_build_stats.ndv : actual_build_stats.row_count;
+	auto planned_strategy = decision.strategy;
+	if (actual_build_stats.stats_known && actual_build_ndv > cfg.mesh_in_list_max) {
+		planned_strategy = quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN;
+	} else if (build_is_left != (decision.build_side == quack_mesh::JoinSideRole::LEFT)) {
+		planned_strategy = quack_mesh::JoinStrategy::RUNTIME_IN_FILTER;
+	}
+
 	const auto &build_key_expr = join.conditions[eq_cond_idx].GetRHS();
 	auto sj_state = std::make_shared<MeshSemiJoinState>();
-	sj_state->planned_strategy = decision.strategy;
+	sj_state->planned_strategy = planned_strategy;
 	sj_state->mesh_in_list_max = cfg.mesh_in_list_max;
 	sj_state->mesh_inline_limit = cfg.mesh_inline_limit;
 	sj_state->key_type = build_key_expr.GetReturnType();
 	// ALG-3: restrict int64 fast-path to types that fit losslessly in int64_t (avoid UBIGINT/HUGEINT overflow)
 	sj_state->is_integral = IsSignedInt64CompatibleType(build_key_expr.GetReturnType());
 
-	const auto frag_strategy = (decision.strategy == quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN)
+	const auto frag_strategy = (planned_strategy == quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN)
 	                               ? quack_mesh::FragmentExecStrategy::BLOOM_SEMI_JOIN
-	                           : (decision.strategy == quack_mesh::JoinStrategy::SHIP_SMALL_TO_LARGE)
+	                           : (planned_strategy == quack_mesh::JoinStrategy::SHIP_SMALL_TO_LARGE)
 	                               ? quack_mesh::FragmentExecStrategy::SHIP_SMALL_TO_LARGE
 	                               : quack_mesh::FragmentExecStrategy::RUNTIME_IN_FILTER;
 

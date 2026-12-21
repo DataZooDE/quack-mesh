@@ -728,6 +728,28 @@ ORDER BY z.Borough;
 ----
 Queens	2
 
+# Regression: eager partial-agg below INNER JOIN + build_ndv > mesh_in_list_max MUST still report BLOOM_SEMI_JOIN in EXPLAIN
+statement ok
+SET mesh_in_list_max = 2;
+
+query TT
+EXPLAIN
+SELECT COUNT(*)::BIGINT, SUM(t.total_amount)
+FROM s1.main.big_trips_s1 t
+JOIN main.taxi_zones z ON t.PULocationID = z.LocationID;
+----
+physical_plan	<REGEX>:(?is).*BLOOM_SEMI_JOIN.*mesh_bloom_contains.*
+
+query IR
+SELECT COUNT(*)::BIGINT, SUM(t.total_amount)
+FROM s1.main.big_trips_s1 t
+JOIN main.taxi_zones z ON t.PULocationID = z.LocationID;
+----
+8	80.0
+
+statement ok
+SET mesh_in_list_max = 50000;
+
 # ALG-3: UBIGINT join key > INT64_MAX must not overflow int64 in semi-join collector
 query II
 SELECT f.k, f.v
