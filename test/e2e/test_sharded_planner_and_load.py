@@ -393,7 +393,7 @@ def test_06_concurrent_16_thread_storm_no_deadlock_bounded_fds(sharded_cluster: 
 
 def test_07_deadline_1000ms_and_zero_inflight_leak(sharded_cluster: LocalShardedTestCluster) -> None:
     """OPT-2: mesh_query_timeout = 1000ms aborts slow shard query with MESH_DEADLINE in <2.5s & 0 leaked slots."""
-    sharded_cluster.query_peer.sql("SET mesh_query_timeout = 1000", use_root_conn=True)
+    sharded_cluster.query_peer.sql("SET GLOBAL mesh_query_timeout = 1000", use_root_conn=True)
     heavy_sql = (
         "SELECT COUNT(*)::BIGINT FROM shard_01.main.trips a, range(2500) r "
         "WHERE length(md5(a.total_amount::VARCHAR || ':' || r.range::VARCHAR)) > 0"
@@ -409,7 +409,7 @@ def test_07_deadline_1000ms_and_zero_inflight_leak(sharded_cluster: LocalSharded
             )
             assert dt < 2.5, f"Iter {i}: deadline took {dt:.2f}s (expected <2.5s)"
     finally:
-        sharded_cluster.query_peer.sql("SET mesh_query_timeout = 60000", use_root_conn=True)
+        sharded_cluster.query_peer.sql("SET GLOBAL mesh_query_timeout = 60000", use_root_conn=True)
 
     # Verify post-deadline all-shards query succeeds cleanly
     ok_res = sharded_cluster.query_peer.sql("SELECT COUNT(*)::BIGINT FROM all_trips", timeout_s=15.0)
