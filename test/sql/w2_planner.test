@@ -573,5 +573,38 @@ HAVING COUNT(DISTINCT PULocationID) >= 2 AND COUNT(*) FILTER (WHERE tip_amount >
 ----
 1	2	4
 
+# Regression CRITICAL-1: constant projection above ungrouped scalar aggregate MUST preserve 1-row scalar agg semantics
+# (both on non-empty table AND 0-row empty table!)
+query I
+SELECT 42 FROM (SELECT COUNT(*) AS c FROM s1.main.trips_s1) sub;
+----
+42
+
+query I
+SELECT 42 FROM (SELECT COUNT(*) AS c FROM s1.main.trips_empty) sub;
+----
+42
+
+# Regression CRITICAL-2: SELECT DISTINCT a FROM s1.main.t ORDER BY b (distinct_targets is strict subset of child cols)
+# MUST NOT remove coordinator LogicalDistinct or emit duplicate 'a' values!
+query I rowsort
+SELECT DISTINCT payment_type FROM s1.main.trips_s1 ORDER BY DOLocationID;
+----
+1
+2
+
+query I rowsort
+SELECT DISTINCT VendorID FROM s1.main.trips_s1 ORDER BY total_amount DESC;
+----
+1
+2
+
+query I rowsort
+SELECT DISTINCT payment_type FROM main.remote_trips ORDER BY DOLocationID;
+----
+1
+2
+NULL
+
 statement ok
 CALL mesh_down();

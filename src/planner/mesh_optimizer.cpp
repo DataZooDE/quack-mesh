@@ -933,8 +933,11 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		const auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 
 		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__proj");
-		const bool can_fuse_agg_proj = st.is_grouped_or_agg && !st.has_distinct && st.order_by_items.empty() &&
-		                               !st.has_limit && !st.has_offset &&
+		// Only fuse a projection directly into a grouped/agg query block when GROUP BY is present;
+		// ungrouped scalar aggregates (group_by_exprs.empty()) must stay wrapped so a constant projection
+		// (e.g. SELECT 42 FROM (SELECT COUNT(*) FROM t)) cannot erase the scalar aggregation.
+		const bool can_fuse_agg_proj = st.is_grouped_or_agg && !st.group_by_exprs.empty() && !st.has_distinct &&
+		                               st.order_by_items.empty() && !st.has_limit && !st.has_offset &&
 		                               std::all_of(st.col_exprs.begin(), st.col_exprs.end(),
 		                                           [](const string &e) { return e.size() <= 256; });
 		if (!CanInlineExpressions(st) && !can_fuse_agg_proj) {
@@ -1064,6 +1067,25 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			return;
 		}
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
+		const auto child_bindings = child_get.GetColumnBindings();
+		if (child_bindings.empty() || dist.distinct_targets.size() < child_bindings.size()) {
+			return;
+		}
+		column_binding_set_t child_set(child_bindings.begin(), child_bindings.end());
+		column_binding_set_t target_set;
+		for (const auto &target : dist.distinct_targets) {
+			if (!target || target->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+				return;
+			}
+			const auto b = target->Cast<BoundColumnRefExpression>().Binding();
+			if (child_set.find(b) == child_set.end()) {
+				return;
+			}
+			target_set.insert(b);
+		}
+		if (target_set.size() != child_set.size()) {
+			return;
+		}
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 		ApplyDistinctToFragmentState(child_bind, sql_map);
 		op = std::move(op->children[0]);
