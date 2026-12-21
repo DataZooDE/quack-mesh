@@ -59,6 +59,40 @@ SELECT quack_mesh_check_authorization(
 ----
 true
 
+# FIFO eviction above 10,000 auth_sessions evicts oldest sessions without wiping newest in-flight sessions
+query I
+SELECT count(*) FILTER (WHERE quack_mesh_check_token('fifo_' || i::VARCHAR, 'tok_peer_a_secret', 'srv'))
+FROM range(10050) t(i);
+----
+10050
+
+query TTTT
+SELECT
+    quack_mesh_check_authorization(
+        'fifo_0',
+        'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+    ),
+    quack_mesh_check_authorization(
+        'fifo_10000',
+        'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+    ),
+    quack_mesh_check_authorization(
+        'fifo_10049',
+        'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+    ),
+    quack_mesh_check_authorization(
+        'sess_a',
+        'FROM mesh_exec(''' || replace(replace(rtrim(base64('{"v":1,"qid":"q1","kind":"PING","origin":"peer_a","route":["peer_a","hub"],"hop":1,"deadline_ms":9999999999999,"principal":"","sql":"","schema_hash":"","batch":0,"sig":"AA"}'::BLOB), '='), '+', '-'), '/', '_') || ''')'
+    );
+----
+false	true	true	false
+
+# Re-authenticate sess_a before revocation test
+query T
+SELECT quack_mesh_check_token('sess_a', 'tok_peer_a_secret', 'srv');
+----
+true
+
 # Revoking peer_a evicts existing auth_sessions
 statement ok
 CALL mesh_revoke('peer_a', reason := 'test');

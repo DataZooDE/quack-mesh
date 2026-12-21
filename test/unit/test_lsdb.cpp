@@ -292,3 +292,36 @@ TEST_CASE("LSA signing and authenticated key-rotation proof", "[lsdb][crit07]") 
 	REQUIRE_FALSE(VerifyLsaRotation("plant_17", evil_b64, evil_rot_sig, k1_b64));
 	REQUIRE_FALSE(VerifyLsaRotation("plant_17", evil_b64, rot_sig, k1_b64)); // reusing K1->K2 proof for K_evil fails
 }
+
+TEST_CASE("LSDB propagates updated catalog_digest and stats_digest across sequence bumps", "[lsdb][opt7]") {
+	Ed25519KeyPair shard_keys;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(shard_keys, err));
+	const std::string shard_pk = Base64UrlEncode(shard_keys.public_key.data(), shard_keys.public_key.size());
+
+	Lsdb lsdb;
+	Lsa lsa1 = MakeSampleLsa("shard_01", 1, 1, shard_pk);
+	lsa1.catalog_digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+	lsa1.stats_digest = "1111111111111111111111111111111111111111111111111111111111111111";
+	REQUIRE(lsdb.MergeLsa(lsa1, 1000) == LsaMergeStatus::ACCEPTED);
+
+	// After a write, stats_digest changes while catalog_digest stays identical -> higher seq updates LSDB.
+	Lsa lsa2 = lsa1;
+	lsa2.seq = 2;
+	lsa2.stats_digest = "2222222222222222222222222222222222222222222222222222222222222222";
+	REQUIRE(lsdb.MergeLsa(lsa2, 2000) == LsaMergeStatus::ACCEPTED);
+
+	auto latest = lsdb.GetLsa("shard_01");
+	REQUIRE(latest.has_value());
+	REQUIRE(latest->catalog_digest == lsa1.catalog_digest);
+	REQUIRE(latest->stats_digest == lsa2.stats_digest);
+
+	// Signature covers stats_digest and catalog_digest (tampering stats_digest fails verification).
+	std::string sig;
+	REQUIRE(SignLsaFields("shard_01", 1, 2, "[]", lsa2.catalog_digest, lsa2.stats_digest, shard_pk, "",
+	                      shard_keys.private_key, sig, err));
+	REQUIRE(VerifyLsaFields("shard_01", 1, 2, "[]", lsa2.catalog_digest, lsa2.stats_digest, shard_pk, "", sig,
+	                        shard_pk));
+	REQUIRE_FALSE(VerifyLsaFields("shard_01", 1, 2, "[]", lsa2.catalog_digest, lsa1.stats_digest, shard_pk, "", sig,
+	                              shard_pk));
+}

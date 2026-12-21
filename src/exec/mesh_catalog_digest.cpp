@@ -6,16 +6,19 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cmath>
 #include <map>
 #include <vector>
 
@@ -52,7 +55,15 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 	return HexEncodeSha256(digest);
 }
 
-string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+namespace {
+
+struct CatalogComputeResult {
+	string digest;
+	string json;
+};
+
+CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceState &state,
+                                            bool allow_prepare_unbound_views, bool build_json) {
 	struct TableEntryMeta {
 		string table_type;
 		vector<std::pair<string, string>> columns;
@@ -60,11 +71,20 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 	std::map<string, std::map<string, TableEntryMeta>> schemas;
 	vector<std::pair<string, string>> views_to_prepare;
 
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	if (state_catalog.empty()) {
+		return {};
+	}
+
 	Connection conn(db);
 	InvokeMeshHostConnectionMarker(state, conn);
 	conn.BeginTransaction();
 	try {
-		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
+		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
 		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
 			const string sname = schema_entry.name.GetIdentifierName();
 			const string lsname = StringUtil::Lower(sname);
@@ -77,7 +97,18 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 					return;
 				}
 				if (entry.type == CatalogType::VIEW_ENTRY) {
-					views_to_prepare.emplace_back(sname, entry.name.GetIdentifierName());
+					auto &view = entry.Cast<ViewCatalogEntry>();
+					auto col_info = view.GetColumnInfo();
+					if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+						auto &meta = schemas[sname][view.name.GetIdentifierName()];
+						meta.table_type = "VIEW";
+						for (size_t i = 0; i < col_info->names.size(); ++i) {
+							meta.columns.emplace_back(col_info->names[i].GetIdentifierName(),
+							                          col_info->types[i].ToString());
+						}
+					} else if (allow_prepare_unbound_views) {
+						views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
+					}
 					return;
 				}
 				if (entry.type != CatalogType::TABLE_ENTRY) {
@@ -92,7 +123,7 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 			});
 		});
 		for (const auto &vp : views_to_prepare) {
-			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
+			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
 			                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
 			auto prep = conn.Prepare(q);
 			if (prep->HasError()) {
@@ -112,7 +143,6 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 		throw;
 	}
 
-	Json root = Json::object();
 	Json schemas_json = Json::object();
 	string digest_input;
 	for (const auto &sp : schemas) {
@@ -121,26 +151,46 @@ string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &stat
 			const string shash = ComputeTableSchemaHash(sp.first, tp.first, tp.second.columns);
 			digest_input += sp.first + "." + tp.first + "=" + shash + "\n";
 
-			Json tbl = Json::object();
-			tbl["table_type"] = tp.second.table_type;
-			tbl["schema_hash"] = shash;
-			Json cols = Json::array();
-			for (const auto &cp : tp.second.columns) {
-				Json c = Json::object();
-				c["name"] = cp.first;
-				c["type"] = cp.second;
-				cols.push_back(std::move(c));
+			if (build_json) {
+				Json tbl = Json::object();
+				tbl["table_type"] = tp.second.table_type;
+				tbl["schema_hash"] = shash;
+				Json cols = Json::array();
+				for (const auto &cp : tp.second.columns) {
+					Json c = Json::object();
+					c["name"] = cp.first;
+					c["type"] = cp.second;
+					cols.push_back(std::move(c));
+				}
+				tbl["columns"] = std::move(cols);
+				tables_json[tp.first] = std::move(tbl);
 			}
-			tbl["columns"] = std::move(cols);
-			tables_json[tp.first] = std::move(tbl);
 		}
-		schemas_json[sp.first] = std::move(tables_json);
+		if (build_json) {
+			schemas_json[sp.first] = std::move(tables_json);
+		}
 	}
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
-	root["catalog_digest"] = HexEncodeSha256(cat_digest);
-	root["schemas"] = std::move(schemas_json);
-	return root.dump();
+	CatalogComputeResult out;
+	out.digest = HexEncodeSha256(cat_digest);
+	if (build_json) {
+		Json root = Json::object();
+		root["catalog_digest"] = out.digest;
+		root["schemas"] = std::move(schemas_json);
+		out.json = root.dump();
+	}
+	return out;
+}
+
+} // namespace
+
+string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	return ComputeCatalogInternal(db, state, /*allow_prepare_unbound_views=*/true, /*build_json=*/true).json;
+}
+
+string ComputeLocalCatalogDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	return ComputeCatalogInternal(db, state, /*allow_prepare_unbound_views=*/false, /*build_json=*/false).digest;
 }
 
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec) {
@@ -214,11 +264,23 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 	}
 }
 
-string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+namespace {
+
+struct StatsComputeResult {
+	string digest;
+	string json;
+};
+
+StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState &state, bool build_json) {
 	struct ColStatsMeta {
 		string name;
 		uint64_t ndv = 0;
 		uint64_t width_bytes = 8;
+		bool has_min_max = false;
+		string min_str;
+		string max_str;
+		bool has_null = true;
+		bool has_no_null = true;
 	};
 	struct TableStatsMeta {
 		uint64_t row_count = 0;
@@ -226,6 +288,15 @@ string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state)
 		vector<ColStatsMeta> columns;
 	};
 	std::map<string, std::map<string, TableStatsMeta>> schemas;
+
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	if (state_catalog.empty()) {
+		return {};
+	}
 
 	auto estimate_type_width = [](const LogicalType &t) -> uint64_t {
 		switch (t.id()) {
@@ -245,6 +316,10 @@ string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state)
 		case LogicalTypeId::UBIGINT:
 		case LogicalTypeId::DOUBLE:
 		case LogicalTypeId::TIMESTAMP:
+		case LogicalTypeId::TIMESTAMP_SEC:
+		case LogicalTypeId::TIMESTAMP_MS:
+		case LogicalTypeId::TIMESTAMP_NS:
+		case LogicalTypeId::TIMESTAMP_TZ:
 		case LogicalTypeId::DECIMAL:
 			return 8;
 		case LogicalTypeId::HUGEINT:
@@ -260,7 +335,7 @@ string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state)
 	InvokeMeshHostConnectionMarker(state, conn);
 	conn.BeginTransaction();
 	try {
-		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
+		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
 		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
 			const string sname = schema_entry.name.GetIdentifierName();
 			const string lsname = StringUtil::Lower(sname);
@@ -281,10 +356,38 @@ string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state)
 					cmeta.name = col.Name().GetIdentifierName();
 					cmeta.width_bytes = estimate_type_width(col.Type());
 					row_width += cmeta.width_bytes;
+					if (meta.row_count == 0) {
+						cmeta.ndv = 0;
+						cmeta.has_null = false;
+						cmeta.has_no_null = false;
+						meta.columns.push_back(std::move(cmeta));
+						continue;
+					}
 					auto st = tbl.GetStatistics(*conn.context, col.Oid());
 					if (st) {
 						idx_t dc = st->GetDistinctCount();
 						cmeta.ndv = dc > 0 ? std::min<uint64_t>(dc, meta.row_count) : meta.row_count;
+						cmeta.has_null = st->CanHaveNull();
+						cmeta.has_no_null = st->CanHaveNoNull();
+						if (st->GetStatsType() == StatisticsType::NUMERIC_STATS && NumericStats::HasMinMax(*st)) {
+							Value min_v = NumericStats::Min(*st);
+							Value max_v = NumericStats::Max(*st);
+							if (!min_v.IsNull() && !max_v.IsNull()) {
+								bool finite_ok = true;
+								if (col.Type().id() == LogicalTypeId::FLOAT) {
+									finite_ok = std::isfinite(min_v.GetValue<float>()) &&
+									            std::isfinite(max_v.GetValue<float>());
+								} else if (col.Type().id() == LogicalTypeId::DOUBLE) {
+									finite_ok = std::isfinite(min_v.GetValue<double>()) &&
+									            std::isfinite(max_v.GetValue<double>());
+								}
+								if (finite_ok) {
+									cmeta.has_min_max = true;
+									cmeta.min_str = min_v.ToString();
+									cmeta.max_str = max_v.ToString();
+								}
+							}
+						}
 					} else {
 						cmeta.ndv = meta.row_count;
 					}
@@ -299,33 +402,66 @@ string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state)
 		throw;
 	}
 
-	Json root = Json::object();
 	Json schemas_json = Json::object();
 	string digest_input;
 	for (const auto &sp : schemas) {
 		Json tables_json = Json::object();
 		for (const auto &tp : sp.second) {
 			digest_input += sp.first + "." + tp.first + "=" + std::to_string(tp.second.row_count) + ":" +
-			                std::to_string(tp.second.approx_bytes) + "\n";
-			Json tbl = Json::object();
-			tbl["row_count"] = tp.second.row_count;
-			tbl["approx_bytes"] = tp.second.approx_bytes;
+			                std::to_string(tp.second.approx_bytes);
 			Json cols = Json::object();
 			for (const auto &c : tp.second.columns) {
-				Json cj = Json::object();
-				cj["ndv"] = c.ndv;
-				cols[c.name] = std::move(cj);
+				digest_input += ";" + c.name + ":" + std::to_string(c.ndv) + ":" + (c.has_null ? "1" : "0") +
+				                (c.has_no_null ? "1" : "0");
+				if (c.has_min_max) {
+					digest_input += "[" + c.min_str + "," + c.max_str + "]";
+				}
+				if (build_json) {
+					Json cj = Json::object();
+					cj["ndv"] = c.ndv;
+					cj["has_null"] = c.has_null;
+					cj["has_no_null"] = c.has_no_null;
+					if (c.has_min_max) {
+						cj["min"] = c.min_str;
+						cj["max"] = c.max_str;
+					}
+					cols[c.name] = std::move(cj);
+				}
 			}
-			tbl["columns"] = std::move(cols);
-			tables_json[tp.first] = std::move(tbl);
+			digest_input += "\n";
+			if (build_json) {
+				Json tbl = Json::object();
+				tbl["row_count"] = tp.second.row_count;
+				tbl["approx_bytes"] = tp.second.approx_bytes;
+				tbl["columns"] = std::move(cols);
+				tables_json[tp.first] = std::move(tbl);
+			}
 		}
-		schemas_json[sp.first] = std::move(tables_json);
+		if (build_json) {
+			schemas_json[sp.first] = std::move(tables_json);
+		}
 	}
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> st_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), st_digest);
-	root["stats_digest"] = HexEncodeSha256(st_digest);
-	root["schemas"] = std::move(schemas_json);
-	return root.dump();
+	StatsComputeResult out;
+	out.digest = HexEncodeSha256(st_digest);
+	if (build_json) {
+		Json root = Json::object();
+		root["stats_digest"] = out.digest;
+		root["schemas"] = std::move(schemas_json);
+		out.json = root.dump();
+	}
+	return out;
+}
+
+} // namespace
+
+string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	return ComputeStatsInternal(db, state, /*build_json=*/true).json;
+}
+
+string ComputeLocalStatsDigest(DatabaseInstance &db, MeshInstanceState &state) {
+	return ComputeStatsInternal(db, state, /*build_json=*/false).digest;
 }
 
 } // namespace duckdb

@@ -282,3 +282,27 @@ TEST_CASE("CanDeparse cleanly rejects unsupported operators and expressions for 
 
 	REQUIRE_FALSE(CanDeparse(nullptr, &reason));
 }
+
+TEST_CASE("Deparses Top-N (ORDER BY NULLS FIRST/LAST + LIMIT + OFFSET) and single-branch UNION ALL cleanly",
+          "[sql_deparser][topn]") {
+	auto scan = FragmentNode::Scan("shard_01", "main", "trips");
+	auto filt = FragmentNode::Filter(
+	    scan, SqlExpr::Binary(BinaryOp::EQ, SqlExpr::Column("PULocationID"), SqlExpr::Literal(SqlValue::Int64(132))));
+	auto ordered = FragmentNode::OrderBy(
+	    filt, {{SqlExpr::Column("total_amount"), false, NullsOrder::NULLS_LAST},
+	           {SqlExpr::Column("tpep_pickup_datetime"), true, NullsOrder::NULLS_FIRST}});
+	auto topn = FragmentNode::Limit(ordered, 20, 5);
+
+	auto res = DeparseFragment(topn, DeparseOptions{"shard_01"});
+	REQUIRE(res.ok);
+	REQUIRE(res.sql ==
+	        R"(SELECT * FROM "main"."trips" WHERE ("PULocationID" = 132) ORDER BY "total_amount" DESC NULLS LAST, "tpep_pickup_datetime" ASC NULLS FIRST LIMIT 20 OFFSET 5)");
+
+	// Partial AVG combiner always guards division by zero with NULLIF(..., 0)
+	auto partial_avg = FragmentNode::Aggregate(
+	    scan, {}, {{SqlExpr::Aggregate(AggFunc::AVG, SqlExpr::Column("tip_amount")), "avg_tip"}}, true);
+	auto pres = DeparseFragment(partial_avg, DeparseOptions{"shard_01"});
+	REQUIRE(pres.ok);
+	REQUIRE(pres.partial_mappings.size() == 1);
+	REQUIRE(pres.partial_mappings[0].coordinator_expr_sql.find("NULLIF") != std::string::npos);
+}

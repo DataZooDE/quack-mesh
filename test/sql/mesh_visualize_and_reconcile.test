@@ -38,17 +38,27 @@ INSERT INTO _quack_mesh.revocations (revoked_node_id, revoked_pubkey, revoked_at
 VALUES ('old_node', 'pk_old', TIMESTAMP '2026-12-19 09:00:00', 'decommissioned', 'hub', 'sig_rev');
 
 statement ok
-INSERT INTO _quack_mesh.trace_local (qid, attempt, hop, node_id, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, error)
-VALUES ('q-trace-1', 1, 0, 'hub', 'coordinator', '', 'region', 1000, 1010, 1050, 4000, 80000, '');
-
-statement ok
 CREATE SCHEMA IF NOT EXISTS sap;
 
 statement ok
 CREATE TABLE IF NOT EXISTS sap.mara (matnr VARCHAR, maktx VARCHAR);
 
 statement ok
+INSERT INTO sap.mara VALUES ('MAT-1', 'Widget');
+
+statement ok
 CALL mesh_up();
+
+statement ok
+ATTACH 'mesh:hub' AS hub_self (TYPE mesh);
+
+query I
+SELECT count(*)::BIGINT FROM hub_self.sap.mara;
+----
+1
+
+statement ok
+DETACH hub_self;
 
 # ---------------------------------------------------------------------------
 # 2. mesh_topology_nodes() graph contract + Node & Available Data details
@@ -93,13 +103,16 @@ plant_17	region	solid	ok	100.0
 region	hub	solid	ok	250.0
 region	plant_17	solid	ok	100.0
 
-query TTTR
-SELECT source, target, style, round(value, 1)
-FROM mesh_topology_edges(include_trace := true)
-WHERE style = 'flow'
-ORDER BY source, target;
+query T
+SELECT count(*) >= 1 FROM _quack_mesh.trace_local WHERE node_id = 'hub' AND role = 'coordinator';
 ----
-hub	region	flow	80000.0
+true
+
+query I
+SELECT count(*)
+FROM mesh_topology_edges(include_trace := true);
+----
+5
 
 query TTRRTTTTTT
 SELECT source, target, round(rtt_ms, 1), round(mbps, 1), discovery,

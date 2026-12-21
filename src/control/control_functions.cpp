@@ -94,9 +94,23 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 
 	std::lock_guard<std::mutex> guard(mesh.mu);
 	mesh.auth_sessions.erase(sid);
-	if (mesh.auth_sessions.size() > 10000) {
-		mesh.auth_sessions.clear();
-	}
+
+	auto record_session = [&](MeshAuthSession::Kind kind, const string &id) {
+		constexpr size_t kMaxAuthSessions = 10000;
+		const uint64_t seq = mesh.next_auth_session_seq++;
+		mesh.auth_sessions[sid] = {kind, id, seq};
+		mesh.auth_session_order.emplace_back(sid, seq);
+		while ((mesh.auth_sessions.size() > kMaxAuthSessions ||
+		        mesh.auth_session_order.size() > kMaxAuthSessions * 2) &&
+		       !mesh.auth_session_order.empty()) {
+			const auto oldest = std::move(mesh.auth_session_order.front());
+			mesh.auth_session_order.pop_front();
+			auto it = mesh.auth_sessions.find(oldest.first);
+			if (it != mesh.auth_sessions.end() && it->second.seq == oldest.second) {
+				mesh.auth_sessions.erase(it);
+			}
+		}
+	};
 
 	// 1) Check active peer link inbound tokens (constant-time comparison).
 	if (!tok.empty()) {
@@ -110,7 +124,7 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 				continue;
 			}
 			if (quack_mesh::ConstantTimeEquals(tok, link.inbound_token)) {
-				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::LINK, link.peer_id};
+				record_session(MeshAuthSession::Kind::LINK, link.peer_id);
 				return true;
 			}
 		}
@@ -131,7 +145,7 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 				continue;
 			}
 			if (quack_mesh::ConstantTimeEquals(tok, inv.secret_nonce)) {
-				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::INVITE, inv.token_id};
+				record_session(MeshAuthSession::Kind::INVITE, inv.token_id);
 				return true;
 			}
 		}
@@ -145,12 +159,12 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 	if (flat_discovery_active) {
 		if (!mesh.cluster_token.empty()) {
 			if (!tok.empty() && quack_mesh::ConstantTimeEquals(tok, mesh.cluster_token)) {
-				mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+				record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
 				return true;
 			}
 		} else if ((!mesh.host_managed_listener || tok.empty() || tok == "dns-mesh") &&
 		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
-			mesh.auth_sessions[sid] = {MeshAuthSession::Kind::CLUSTER, "__cluster__"};
+			record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
 			return true;
 		}
 	}
@@ -1897,24 +1911,14 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 		return std::move(gs);
 	}
 
-	const string tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.trace_local";
-	Connection conn(*context.db);
-	InvokeMeshHostConnectionMarker(state, conn);
-	auto res = conn.Query(StringUtil::Format(
-	    "SELECT qid, attempt, hop, node_id, role, coalesce(peer_in, ''), coalesce(peer_out, ''), t0, "
-	    "coalesce(t_first, 0), coalesce(t_end, 0), rows, bytes, coalesce(error, '') "
-	    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
-	    tbl, SqlQuote(qid)));
-	if (!res->HasError()) {
-		while (auto chunk = res->Fetch()) {
-			for (idx_t r = 0; r < chunk->size(); ++r) {
-				vector<Value> row;
-				for (idx_t c = 0; c < chunk->ColumnCount(); ++c) {
-					row.push_back(chunk->GetValue(c, r));
-				}
-				gs->rows.push_back(std::move(row));
-			}
-		}
+	// OPT-3: Read local trace records directly from O(1) bounded in-memory ring buffer.
+	auto local_traces = SnapshotTraceLocal(state, qid);
+	for (const auto &rec : local_traces) {
+		gs->rows.push_back({Value(rec.qid), Value::INTEGER(rec.attempt), Value::INTEGER(rec.hop), Value(rec.node_id),
+		                    Value(rec.role), Value(rec.peer_in), Value(rec.peer_out), Value::BIGINT(rec.t0),
+		                    Value::BIGINT(rec.t_first > 0 ? rec.t_first : 0),
+		                    Value::BIGINT(rec.t_end > 0 ? rec.t_end : 0), Value::BIGINT(rec.rows),
+		                    Value::BIGINT(rec.bytes), Value(rec.error)});
 	}
 
 	if (!state.listen.empty()) {
@@ -1965,6 +1969,46 @@ unique_ptr<GlobalTableFunctionState> MeshTraceInit(ClientContext &context, Table
 		}
 		return a[7].GetValue<int64_t>() < b[7].GetValue<int64_t>();
 	});
+	return std::move(gs);
+}
+
+// ---------------------------------------------------------------------------
+// mesh_trace_local() — O(1) bounded in-memory trace ring buffer table function
+// ---------------------------------------------------------------------------
+
+unique_ptr<FunctionData> MeshTraceLocalBind(ClientContext &, TableFunctionBindInput &input,
+                                            vector<LogicalType> &return_types, vector<Identifier> &names) {
+	return_types = {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER,
+	                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
+	                LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR};
+	names = {"rowid", "qid", "attempt", "hop", "node_id", "role",     "peer_in", "peer_out",
+	         "t0",    "t_first", "t_end", "rows", "bytes", "snapshot", "error"};
+	return CallArgsBindData::Capture(input);
+}
+
+unique_ptr<GlobalTableFunctionState> MeshTraceLocalInit(ClientContext &context, TableFunctionInitInput &) {
+	auto &state = GetMeshState(context);
+	auto gs = make_uniq<VectorRowsGlobalState>();
+	auto traces = SnapshotTraceLocal(state);
+	gs->rows.reserve(traces.size());
+	for (const auto &rec : traces) {
+		gs->rows.push_back({Value::BIGINT(rec.rowid),
+		                    Value(rec.qid),
+		                    Value::INTEGER(rec.attempt),
+		                    Value::INTEGER(rec.hop),
+		                    Value(rec.node_id),
+		                    Value(rec.role),
+		                    rec.peer_in.empty() ? Value(LogicalType::VARCHAR) : Value(rec.peer_in),
+		                    rec.peer_out.empty() ? Value(LogicalType::VARCHAR) : Value(rec.peer_out),
+		                    Value::BIGINT(rec.t0),
+		                    rec.t_first > 0 ? Value::BIGINT(rec.t_first) : Value(LogicalType::BIGINT),
+		                    rec.t_end > 0 ? Value::BIGINT(rec.t_end) : Value(LogicalType::BIGINT),
+		                    Value::BIGINT(rec.rows),
+		                    Value::BIGINT(rec.bytes),
+		                    Value(LogicalType::VARCHAR),
+		                    rec.error.empty() ? Value(LogicalType::VARCHAR) : Value(rec.error)});
+	}
 	return std::move(gs);
 }
 
@@ -2624,49 +2668,51 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 		}
 	}
 
-	// 3. Optional trace flow overlay from _quack_mesh.trace_local
+	// 3. Optional trace flow overlay from in-memory trace ring buffer (OPT-3)
 	if (include_trace) {
-		const string tbl = QuoteMeshSqlIdentifier(state_catalog) + "._quack_mesh.trace_local";
-		Connection conn(*context.db);
-		InvokeMeshHostConnectionMarker(state, conn);
-		if (trace_qid.empty()) {
-			auto qres = conn.Query(StringUtil::Format("SELECT qid FROM %s ORDER BY t0 DESC LIMIT 1", tbl));
-			if (!qres->HasError()) {
-				if (auto chunk = qres->Fetch(); chunk && chunk->size() > 0 && !chunk->GetValue(0, 0).IsNull()) {
-					trace_qid = chunk->GetValue(0, 0).ToString();
+		auto all_traces = SnapshotTraceLocal(state);
+		if (trace_qid.empty() && !all_traces.empty()) {
+			int64_t best_t0 = std::numeric_limits<int64_t>::min();
+			for (const auto &r : all_traces) {
+				if (r.t0 >= best_t0) {
+					best_t0 = r.t0;
+					trace_qid = r.qid;
 				}
 			}
 		}
 		if (!trace_qid.empty()) {
-			auto res = conn.Query(StringUtil::Format(
-			    "SELECT node_id, coalesce(peer_out, ''), rows, bytes, coalesce(error, '') "
-			    "FROM %s WHERE qid = %s ORDER BY attempt, hop, t0",
-			    tbl, SqlQuote(trace_qid)));
-			if (!res->HasError()) {
-				while (auto chunk = res->Fetch()) {
-					for (idx_t r = 0; r < chunk->size(); ++r) {
-						const string src = chunk->GetValue(0, r).IsNull() ? "" : chunk->GetValue(0, r).ToString();
-						const string dst = chunk->GetValue(1, r).IsNull() ? "" : chunk->GetValue(1, r).ToString();
-						if (src.empty() || dst.empty()) {
-							continue;
-						}
-						const int64_t rows = chunk->GetValue(2, r).IsNull() ? 0 : chunk->GetValue(2, r).GetValue<int64_t>();
-						const int64_t bytes =
-						    chunk->GetValue(3, r).IsNull() ? 0 : chunk->GetValue(3, r).GetValue<int64_t>();
-						const string err = chunk->GetValue(4, r).IsNull() ? "" : chunk->GetValue(4, r).ToString();
-						const string label = StringUtil::Format("%lld rows · %lld B", static_cast<long long>(rows),
-						                                        static_cast<long long>(bytes));
-						const string status = err.empty() ? "ok" : "bad";
-						const string tip = err.empty() ? ("qid=" + trace_qid) : ("qid=" + trace_qid + " err=" + err);
-						const string tsec = FormatTransportSecurity(!state_disable_ssl, has_ca, "none");
-						const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, "paired", "");
-						const string authz = FormatEdgeAuthorization(auth_mode, writes_allowed);
-						gs->rows.push_back({Value(src), Value(dst), Value::DOUBLE(static_cast<double>(bytes)),
-						                    Value(label), Value("flow"), Value(status), Value(tip), Value(""),
-						                    Value::DOUBLE(0.0), Value::DOUBLE(0.0), Value("trace"), Value(""),
-						                    Value("none"), Value(""), Value(tsec), Value(authn), Value(authz)});
-					}
+			vector<MeshTraceRecord> filtered;
+			for (const auto &r : all_traces) {
+				if (r.qid == trace_qid) {
+					filtered.push_back(r);
 				}
+			}
+			std::sort(filtered.begin(), filtered.end(), [](const MeshTraceRecord &a, const MeshTraceRecord &b) {
+				if (a.attempt != b.attempt) {
+					return a.attempt < b.attempt;
+				}
+				if (a.hop != b.hop) {
+					return a.hop < b.hop;
+				}
+				return a.t0 < b.t0;
+			});
+			for (const auto &rec : filtered) {
+				const string &src = rec.node_id;
+				const string &dst = rec.peer_out;
+				if (src.empty() || dst.empty()) {
+					continue;
+				}
+				const string label = StringUtil::Format("%lld rows · %lld B", static_cast<long long>(rec.rows),
+				                                        static_cast<long long>(rec.bytes));
+				const string status = rec.error.empty() ? "ok" : "bad";
+				const string tip = rec.error.empty() ? ("qid=" + trace_qid) : ("qid=" + trace_qid + " err=" + rec.error);
+				const string tsec = FormatTransportSecurity(!state_disable_ssl, has_ca, "none");
+				const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, "paired", "");
+				const string authz = FormatEdgeAuthorization(auth_mode, writes_allowed);
+				gs->rows.push_back({Value(src), Value(dst), Value::DOUBLE(static_cast<double>(rec.bytes)),
+				                    Value(label), Value("flow"), Value(status), Value(tip), Value(""),
+				                    Value::DOUBLE(0.0), Value::DOUBLE(0.0), Value("trace"), Value(""),
+				                    Value("none"), Value(""), Value(tsec), Value(authn), Value(authz)});
 			}
 		}
 	}
@@ -3297,6 +3343,12 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		trace_set.AddFunction(
 		    TableFunction({LogicalType::VARCHAR}, ScanVectorRows, MeshTraceBind, MeshTraceInit));
 		loader.RegisterFunction(trace_set);
+	}
+
+	// mesh_trace_local()
+	{
+		TableFunction fn("mesh_trace_local", {}, ScanVectorRows, MeshTraceLocalBind, MeshTraceLocalInit);
+		loader.RegisterFunction(fn);
 	}
 
 	// mesh_topology_nodes()

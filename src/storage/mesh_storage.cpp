@@ -18,11 +18,14 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
@@ -59,17 +62,105 @@ using Json = nlohmann::json;
 inline constexpr idx_t kMaxWriteStageBatchBytes = 4ULL * 1024ULL * 1024ULL;
 
 // ---------------------------------------------------------------------------
-// MeshFragmentScan TableFunction
+// Per-query cleanup state for prepared-statement semi-join reset (ALG-3)
+// ---------------------------------------------------------------------------
+
+struct MeshSemiJoinCleanupState : public ClientContextState {
+	std::mutex mu;
+	vector<std::weak_ptr<MeshSemiJoinState>> states_to_reset;
+
+	void Register(const std::shared_ptr<MeshSemiJoinState> &sj) {
+		if (!sj) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu);
+		states_to_reset.push_back(sj);
+	}
+
+	void ResetAll() {
+		vector<std::weak_ptr<MeshSemiJoinState>> copy;
+		{
+			std::lock_guard<std::mutex> guard(mu);
+			copy.swap(states_to_reset);
+		}
+		for (auto &wp : copy) {
+			if (auto sj = wp.lock()) {
+				std::lock_guard<std::mutex> sj_lock(sj->mu);
+				sj->int_keys.clear();
+				sj->str_keys.clear();
+				sj->cached_predicate.reset();
+				sj->cached_probe_col_sql.clear();
+				sj->finalized = false;
+			}
+		}
+	}
+
+	void QueryEnd(ClientContext &) override {
+		ResetAll();
+	}
+	void QueryEnd(ClientContext &, optional_ptr<ErrorData>) override {
+		ResetAll();
+	}
+};
+
+// ---------------------------------------------------------------------------
+// MeshFragmentScan TableFunction (OPT-1 Lazy Parallel Dispatch + OPT-2 Deadlines)
 // ---------------------------------------------------------------------------
 
 struct MeshScanGlobalState : public GlobalTableFunctionState {
+	~MeshScanGlobalState() override {
+		deadline_watchdog.Reset();
+		if (stream) {
+			try {
+				stream->Close();
+			} catch (...) {
+			}
+		}
+		if (conn) {
+			try {
+				conn->Interrupt();
+			} catch (...) {
+			}
+		}
+		stream.reset();
+		conn.reset();
+		inflight_guard.reset();
+		if (started && !trace_recorded && db && mesh_state) {
+			trace_recorded = true;
+			const string peer_out = route.size() > 1 ? route[1] : "";
+			const int64_t t_end = NowEpochMs();
+			RecordTraceLocal(*db, *mesh_state, qid, "coordinator", "", peer_out, t0_ms, t_first_ms, t_end, total_rows,
+			                 total_bytes, "", attempt, 0);
+			try {
+				std::lock_guard<std::mutex> guard(mesh_state->mu);
+				mesh_state->last_query_info = {qid,       remote_node_id, route, attempt, total_rows, total_bytes,
+				                               t_end - t0_ms, ""};
+			} catch (...) {
+			}
+		}
+	}
+
+	DatabaseInstance *db = nullptr;
+	MeshInstanceState *mesh_state = nullptr;
+	string remote_node_id;
+	string prepared_sql;
+	string schema_hash_spec;
+	string principal_token;
+	uint64_t max_inflight = 256;
+	int64_t query_timeout_ms = 60000;
+	int64_t deadline_ms = 0;
+
+	bool started = false;
+	bool closed = false;
+	bool first_chunk_consumed = false;
+	bool trace_recorded = false;
+
 	unique_ptr<Connection> conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
 	unique_ptr<DataChunk> prefetched_first_chunk;
-	bool first_chunk_consumed = false;
 	vector<LogicalType> expected_types;
-	bool closed = false;
+	ScopedDeadlineWatchdog deadline_watchdog;
 	std::unique_ptr<MeshInflightGuard> inflight_guard;
 
 	string qid;
@@ -79,26 +170,437 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	int64_t t_first_ms = 0;
 	int64_t total_rows = 0;
 	int64_t total_bytes = 0;
-	bool trace_recorded = false;
 };
 
-void MeshScanPushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
-                                   vector<unique_ptr<Expression>> &filters) {
-	if (!bind_data_p) {
-		return;
+string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj, const string &probe_col_sql) {
+	if (sj.cached_predicate.has_value() && sj.cached_probe_col_sql == probe_col_sql) {
+		return *sj.cached_predicate;
 	}
-	auto &bind = bind_data_p->Cast<MeshScanBindData>();
-	const auto &column_ids = get.GetColumnIds();
-	vector<unique_ptr<Expression>> remaining;
-	for (auto &expr : filters) {
-		string clause;
-		if (expr && TrySerializeBoundExprToSql(*expr, column_ids, bind.column_names, clause)) {
-			bind.pushed_where_clauses.push_back(std::move(clause));
-		} else {
-			remaining.push_back(std::move(expr));
+	auto cache_and_return = [&](string pred) -> string {
+		sj.cached_probe_col_sql = probe_col_sql;
+		sj.cached_predicate = pred;
+		sj.finalized = true;
+		return pred;
+	};
+	auto enforce_bloom_limit = [&](const string &bloom_pred) -> string {
+		if (sj.mesh_inline_limit > 0 && bloom_pred.size() > sj.mesh_inline_limit) {
+			return "TRUE";
+		}
+		return bloom_pred;
+	};
+	static const char kHex[] = "0123456789abcdef";
+	auto to_hex = [&](const vector<uint8_t> &bytes) -> string {
+		string hex;
+		hex.reserve(bytes.size() * 2);
+		for (uint8_t b : bytes) {
+			hex.push_back(kHex[(b >> 4) & 0x0F]);
+			hex.push_back(kHex[b & 0x0F]);
+		}
+		return hex;
+	};
+
+	if (sj.is_integral && MeshSemiJoinState::IsSignedInt64Compatible(sj.key_type)) {
+		if (sj.int_keys.empty()) {
+			return cache_and_return("FALSE");
+		}
+		if (sj.int_keys.size() <= sj.mesh_in_list_max) {
+			string pred = probe_col_sql + " IN (";
+			bool first = true;
+			bool over_limit = false;
+			for (int64_t k : sj.int_keys) {
+				if (!first) {
+					pred += ", ";
+				}
+				first = false;
+				pred += std::to_string(k);
+				if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
+					over_limit = true;
+					break;
+				}
+			}
+			if (!over_limit) {
+				pred += ")";
+				return cache_and_return(std::move(pred));
+			}
+		}
+		quack_mesh::BloomFilter bf(sj.int_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
+		for (int64_t k : sj.int_keys) {
+			bf.AddInt64(k);
+		}
+		return cache_and_return(enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) +
+		                                            "'), " + probe_col_sql + ")"));
+	}
+
+	// Non-integral or wide (>64-bit / unsigned 64-bit) key path (ALG-3)
+	if (sj.is_integral && sj.str_keys.empty() && !sj.int_keys.empty()) {
+		// Backward-compatible fallback if an external caller populated int_keys with a wide integral type
+		string pred = probe_col_sql + " IN (";
+		bool first = true;
+		for (int64_t k : sj.int_keys) {
+			if (!first) {
+				pred += ", ";
+			}
+			first = false;
+			pred += FormatMeshSqlLiteral(Value::BIGINT(k), LogicalType::BIGINT);
+		}
+		pred += ")";
+		return cache_and_return(std::move(pred));
+	}
+
+	if (sj.str_keys.empty()) {
+		return cache_and_return("FALSE");
+	}
+	if (sj.str_keys.size() <= sj.mesh_in_list_max) {
+		string pred = probe_col_sql + " IN (";
+		bool first = true;
+		bool over_limit = false;
+		for (const auto &k : sj.str_keys) {
+			if (!first) {
+				pred += ", ";
+			}
+			first = false;
+			if (sj.key_type.id() == LogicalTypeId::VARCHAR) {
+				pred += SqlQuote(k);
+			} else {
+				try {
+					Value typed_val = Value(k).CastAs(context, sj.key_type);
+					pred += FormatMeshSqlLiteral(typed_val, sj.key_type);
+				} catch (...) {
+					pred += "CAST(" + SqlQuote(k) + " AS " + sj.key_type.ToString() + ")";
+				}
+			}
+			if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
+				over_limit = true;
+				break;
+			}
+		}
+		if (!over_limit) {
+			pred += ")";
+			return cache_and_return(std::move(pred));
 		}
 	}
-	filters = std::move(remaining);
+	quack_mesh::BloomFilter bf(sj.str_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
+	for (const auto &k : sj.str_keys) {
+		bf.Add(k);
+	}
+	return cache_and_return(enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " +
+	                                            probe_col_sql + ")"));
+}
+
+void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, MeshInstanceState &state) {
+	gs.deadline_watchdog.Reset();
+	if (gs.stream) {
+		try {
+			gs.stream->Close();
+		} catch (...) {
+		}
+	}
+	if (gs.conn) {
+		try {
+			gs.conn->Interrupt();
+		} catch (...) {
+		}
+	}
+	gs.stream.reset();
+	gs.conn.reset();
+	gs.closed = true;
+	gs.inflight_guard.reset();
+	if (!gs.trace_recorded) {
+		gs.trace_recorded = true;
+		const string peer_out = gs.route.size() > 1 ? gs.route[1] : "";
+		const int64_t t_end = NowEpochMs();
+		RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms, t_end,
+		                 gs.total_rows, gs.total_bytes, "MESH_DEADLINE", gs.attempt, 0);
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.last_query_info = {gs.qid,       gs.remote_node_id, gs.route, gs.attempt, gs.total_rows, gs.total_bytes,
+		                         t_end - gs.t0_ms, "MESH_DEADLINE"};
+	}
+	throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+}
+
+void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, const string &base_sql,
+                             const string &schema_hash_spec,
+                             const std::shared_ptr<MeshSemiJoinState> &semi_join_state,
+                             const string &semi_join_probe_col_sql) {
+	if (gs.started || gs.closed) {
+		return;
+	}
+	if (context.IsInterrupted()) {
+		gs.closed = true;
+		throw InterruptException();
+	}
+	auto &state = GetMeshState(context);
+	if (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms) {
+		AbortMeshScanOnDeadline(context, gs, state);
+	}
+
+	string sql = base_sql;
+	if (semi_join_state && !semi_join_probe_col_sql.empty()) {
+		std::lock_guard<std::mutex> sj_lock(semi_join_state->mu);
+		if (semi_join_state->IsEmptyLocked()) {
+			// OPT-1: Short-circuit empty build side with 0 RPCs and 0 inflight slots.
+			gs.closed = true;
+			return;
+		}
+		const string pred = BuildSemiJoinWherePredicate(context, *semi_join_state, semi_join_probe_col_sql);
+		sql = "SELECT * FROM (" + sql + ") AS __mesh_sj WHERE " + pred;
+	}
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.revocations.find(gs.remote_node_id) != state.revocations.end()) {
+			gs.closed = true;
+			throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", gs.remote_node_id);
+		}
+	}
+
+	vector<string> primary_route = FindRouteToNode(state, gs.remote_node_id);
+	if (primary_route.empty()) {
+		gs.closed = true;
+		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", gs.remote_node_id,
+		                            gs.remote_node_id);
+	}
+
+	ScopedMeshPrincipalToken principal_scope(gs.principal_token);
+	gs.inflight_guard = std::make_unique<MeshInflightGuard>(state, gs.max_inflight, &context, gs.deadline_ms);
+
+	const int64_t dispatch_ms = NowEpochMs();
+	gs.t0_ms = dispatch_ms;
+	if (gs.deadline_ms > 0 && dispatch_ms >= gs.deadline_ms) {
+		AbortMeshScanOnDeadline(context, gs, state);
+	}
+	gs.started = true;
+
+	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
+		const int64_t now_ms = NowEpochMs();
+		if (gs.deadline_ms > 0 && now_ms >= gs.deadline_ms) {
+			return "MESH_DEADLINE: query deadline exceeded";
+		}
+		const int64_t rem_timeout_ms =
+		    gs.deadline_ms > 0 ? std::max<int64_t>(100, gs.deadline_ms - now_ms) : gs.query_timeout_ms;
+		try {
+			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
+			                                       sql, schema_hash_spec, gs.qid, 0, rem_timeout_ms);
+			gs.conn = std::move(pair.first);
+			gs.stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
+			gs.route = route_to_try;
+			gs.attempt = attempt_no;
+			gs.deadline_watchdog.Arm(state, gs.conn.get(), gs.deadline_ms);
+			gs.prefetched_first_chunk = gs.stream->Fetch();
+			if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+				gs.deadline_watchdog.Reset();
+				gs.stream.reset();
+				gs.conn.reset();
+				return "MESH_DEADLINE: query deadline exceeded";
+			}
+			gs.t_first_ms = NowEpochMs();
+			return "";
+		} catch (std::exception &ex) {
+			const bool hit_deadline =
+			    gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms);
+			gs.deadline_watchdog.Reset();
+			gs.stream.reset();
+			gs.conn.reset();
+			if (hit_deadline) {
+				return "MESH_DEADLINE: query deadline exceeded";
+			}
+			return ex.what();
+		}
+	};
+
+	string err_msg = try_route(primary_route, 1);
+	if (!err_msg.empty()) {
+		if (context.IsInterrupted()) {
+			gs.closed = true;
+			gs.inflight_guard.reset();
+			throw InterruptException();
+		}
+		if (err_msg.find("MESH_DEADLINE") != string::npos ||
+		    (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+			gs.route = primary_route;
+			gs.attempt = 1;
+			AbortMeshScanOnDeadline(context, gs, state);
+		}
+		if (!IsRetryableMeshTransportError(err_msg)) {
+			gs.closed = true;
+			gs.inflight_guard.reset();
+			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, gs.remote_node_id);
+			}
+			const string safe = SanitizeMeshError(err_msg);
+			if (err_msg.find("Transferred a partial file") != string::npos &&
+			    safe.find("MESH_STREAM_ABORTED") == string::npos) {
+				throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", gs.remote_node_id, safe);
+			}
+			throw InvalidInputException("%s", safe);
+		}
+
+		const string safe_err = SanitizeMeshError(err_msg);
+		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
+		RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, 0, NowEpochMs(), 0, 0,
+		                 safe_err, 1, 0);
+
+		vector<string> alt_route;
+		if (primary_route.size() >= 2) {
+			MarkLinkSuspect(*context.db, state, primary_route[1]);
+			alt_route = FindAlternativeRoute(state, gs.remote_node_id, primary_route);
+		}
+		if (alt_route.empty()) {
+			gs.closed = true;
+			gs.trace_recorded = true;
+			gs.inflight_guard.reset();
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.last_query_info = {gs.qid, gs.remote_node_id, primary_route, 1, 0, 0, NowEpochMs() - gs.t0_ms,
+			                         err_msg};
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", gs.remote_node_id, err_msg);
+		}
+
+		string alt_err = try_route(alt_route, 2);
+		if (!alt_err.empty()) {
+			if (context.IsInterrupted()) {
+				gs.closed = true;
+				gs.inflight_guard.reset();
+				throw InterruptException();
+			}
+			if (alt_err.find("MESH_DEADLINE") != string::npos ||
+			    (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+				gs.route = alt_route;
+				gs.attempt = 2;
+				AbortMeshScanOnDeadline(context, gs, state);
+			}
+			gs.closed = true;
+			gs.trace_recorded = true;
+			gs.inflight_guard.reset();
+			const string safe_alt = SanitizeMeshError(alt_err);
+			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, gs.remote_node_id);
+				throw InvalidInputException("%s", safe_alt);
+			}
+			if (alt_err.find("Transferred a partial file") != string::npos ||
+			    alt_err.find("MESH_STREAM_ABORTED") != string::npos) {
+				if (safe_alt.find("MESH_STREAM_ABORTED") == string::npos) {
+					throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", gs.remote_node_id, safe_alt);
+				}
+				throw InvalidInputException("%s", safe_alt);
+			}
+			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
+			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", alt_out, gs.t0_ms, 0, NowEpochMs(), 0, 0,
+			                 safe_alt, 2, 0);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.last_query_info = {gs.qid, gs.remote_node_id, alt_route, 2, 0, 0, NowEpochMs() - gs.t0_ms,
+				                         safe_alt};
+			}
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", gs.remote_node_id, safe_alt);
+		}
+	}
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.last_query_info = {gs.qid, gs.remote_node_id, gs.route, gs.attempt, 0, 0, NowEpochMs() - gs.t0_ms, ""};
+	}
+}
+
+void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, DataChunk &output) {
+	auto &state = GetMeshState(context);
+	if (gs.closed || !gs.stream) {
+		output.SetCardinalityUnsafe(0);
+		return;
+	}
+	if (context.IsInterrupted()) {
+		gs.deadline_watchdog.Reset();
+		if (gs.stream) {
+			try {
+				gs.stream->Close();
+			} catch (...) {
+			}
+		}
+		if (gs.conn) {
+			try {
+				gs.conn->Interrupt();
+			} catch (...) {
+			}
+		}
+		gs.closed = true;
+		gs.inflight_guard.reset();
+		throw InterruptException();
+	}
+	if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+		AbortMeshScanOnDeadline(context, gs, state);
+	}
+
+	const string peer_out = gs.route.size() > 1 ? gs.route[1] : "";
+	if (!gs.first_chunk_consumed) {
+		gs.first_chunk_consumed = true;
+		gs.current_chunk = std::move(gs.prefetched_first_chunk);
+	} else {
+		try {
+			gs.current_chunk = gs.stream->Fetch();
+		} catch (std::exception &ex) {
+			if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+				AbortMeshScanOnDeadline(context, gs, state);
+			}
+			gs.deadline_watchdog.Reset();
+			gs.closed = true;
+			gs.inflight_guard.reset();
+			const string msg = SanitizeMeshError(ex.what());
+			if (msg.find("MESH_DEADLINE") != string::npos) {
+				AbortMeshScanOnDeadline(context, gs, state);
+			}
+			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, gs.remote_node_id);
+				throw InvalidInputException("%s", msg);
+			}
+			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
+			                           ? ("MESH_STREAM_ABORTED(" + gs.remote_node_id + "): " + msg)
+			                           : msg;
+			gs.trace_recorded = true;
+			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms,
+			                 NowEpochMs(), gs.total_rows, gs.total_bytes, err_out, gs.attempt, 0);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.last_query_info = {gs.qid,       gs.remote_node_id, gs.route, gs.attempt, gs.total_rows,
+				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
+			}
+			throw InvalidInputException("%s", err_out);
+		}
+	}
+
+	if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
+		AbortMeshScanOnDeadline(context, gs, state);
+	}
+
+	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
+		gs.deadline_watchdog.Reset();
+		gs.closed = true;
+		gs.inflight_guard.reset();
+		output.SetCardinalityUnsafe(0);
+		if (!gs.trace_recorded) {
+			gs.trace_recorded = true;
+			const int64_t t_end = NowEpochMs();
+			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms, t_end,
+			                 gs.total_rows, gs.total_bytes, "", gs.attempt, 0);
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.last_query_info = {gs.qid,       gs.remote_node_id, gs.route, gs.attempt, gs.total_rows,
+			                         gs.total_bytes, t_end - gs.t0_ms, ""};
+		}
+		return;
+	}
+
+	const idx_t count = gs.current_chunk->size();
+	gs.total_rows += static_cast<int64_t>(count);
+	gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
+	const idx_t ncols = std::min<idx_t>(output.ColumnCount(), gs.current_chunk->ColumnCount());
+	for (idx_t c = 0; c < ncols; ++c) {
+		auto &src = gs.current_chunk->data[c];
+		auto &dst = output.data[c];
+		if (src.GetType() == dst.GetType()) {
+			dst.Reference(src);
+		} else {
+			VectorOperations::Cast(context, src, dst, count);
+		}
+	}
+	output.SetCardinalityUnsafe(count);
 }
 
 unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
@@ -157,369 +659,47 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	sh_spec[bind.schema_name + "." + bind.table_name] = bind.schema_hash;
 
 	auto &state = GetMeshState(context);
-	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	gs->inflight_guard =
-	    std::make_unique<MeshInflightGuard>(state, GetMeshConfigUInt64(context, "mesh_max_inflight", 16));
+	gs->db = context.db.get();
+	gs->mesh_state = &state;
+	gs->remote_node_id = bind.remote_node_id;
+	gs->prepared_sql = std::move(sql);
+	gs->schema_hash_spec = sh_spec.dump();
+	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
+	gs->query_timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 	gs->qid = GenerateQid();
 	gs->t0_ms = NowEpochMs();
-
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		if (state.revocations.find(bind.remote_node_id) != state.revocations.end()) {
-			throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", bind.remote_node_id);
-		}
-	}
-
-	vector<string> primary_route = FindRouteToNode(state, bind.remote_node_id);
-	if (primary_route.empty()) {
-		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", bind.remote_node_id,
-		                            bind.remote_node_id);
-	}
-
-	const int64_t query_timeout_ms =
-	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
-	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
-		try {
-			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, sh_spec.dump(), gs->qid, 0, query_timeout_ms);
-			gs->conn = std::move(pair.first);
-			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
-			gs->prefetched_first_chunk = gs->stream->Fetch();
-			gs->t_first_ms = NowEpochMs();
-			gs->route = route_to_try;
-			gs->attempt = attempt_no;
-			return "";
-		} catch (std::exception &ex) {
-			gs->stream.reset();
-			gs->conn.reset();
-			return ex.what();
-		}
-	};
-
-	string err_msg = try_route(primary_route, 1);
-	if (!err_msg.empty()) {
-		if (!IsRetryableMeshTransportError(err_msg)) {
-			gs->inflight_guard.reset();
-			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-			}
-			const string safe = SanitizeMeshError(err_msg);
-			if (err_msg.find("Transferred a partial file") != string::npos &&
-			    safe.find("MESH_STREAM_ABORTED") == string::npos) {
-				throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe);
-			}
-			throw InvalidInputException("%s", safe);
-		}
-
-		const string safe_err = SanitizeMeshError(err_msg);
-		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
-		RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", peer_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-		                 safe_err, 1, 0);
-
-		vector<string> alt_route;
-		if (primary_route.size() >= 2) {
-			MarkLinkSuspect(*context.db, state, primary_route[1]);
-			alt_route = FindAlternativeRoute(state, bind.remote_node_id, primary_route);
-		}
-		if (alt_route.empty()) {
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs->qid, bind.remote_node_id, primary_route, 1, 0, 0,
-			                         NowEpochMs() - gs->t0_ms, err_msg};
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, err_msg);
-		}
-
-		string alt_err = try_route(alt_route, 2);
-		if (!alt_err.empty()) {
-			gs->inflight_guard.reset();
-			const string safe_alt = SanitizeMeshError(alt_err);
-			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", safe_alt);
-			}
-			if (alt_err.find("Transferred a partial file") != string::npos ||
-			    alt_err.find("MESH_STREAM_ABORTED") != string::npos) {
-				if (safe_alt.find("MESH_STREAM_ABORTED") == string::npos) {
-					throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe_alt);
-				}
-				throw InvalidInputException("%s", safe_alt);
-			}
-			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
-			RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", alt_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-			                 safe_alt, 2, 0);
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0,
-				                         NowEpochMs() - gs->t0_ms, safe_alt};
-			}
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, safe_alt);
-		}
-	}
-
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		state.last_query_info = {gs->qid, bind.remote_node_id, gs->route, gs->attempt, 0, 0,
-		                         NowEpochMs() - gs->t0_ms, ""};
-	}
+	gs->deadline_ms = gs->t0_ms + gs->query_timeout_ms;
 	return std::move(gs);
 }
 
 void MeshScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
-	const auto &bind = data.bind_data->Cast<MeshScanBindData>();
 	auto &gs = data.global_state->Cast<MeshScanGlobalState>();
-	auto &state = GetMeshState(context);
-	if (gs.closed || !gs.stream) {
-		output.SetCardinalityUnsafe(0);
-		return;
+	if (!gs.started && !gs.closed) {
+		EnsureMeshStreamStarted(context, gs, gs.prepared_sql, gs.schema_hash_spec, nullptr, "");
 	}
-
-	const string peer_out = gs.route.size() > 1 ? gs.route[1] : "";
-	if (!gs.first_chunk_consumed) {
-		gs.first_chunk_consumed = true;
-		gs.current_chunk = std::move(gs.prefetched_first_chunk);
-	} else {
-		try {
-			gs.current_chunk = gs.stream->Fetch();
-		} catch (std::exception &ex) {
-			gs.inflight_guard.reset();
-			const string msg = SanitizeMeshError(ex.what());
-			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", msg);
-			}
-			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
-			                           ? ("MESH_STREAM_ABORTED(" + bind.remote_node_id + "): " + msg)
-			                           : msg;
-			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms,
-			                 NowEpochMs(), gs.total_rows, gs.total_bytes, err_out, gs.attempt, 0);
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
-				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
-			}
-			throw InvalidInputException("%s", err_out);
-		}
-	}
-
-	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
-		gs.closed = true;
-		gs.inflight_guard.reset();
-		output.SetCardinalityUnsafe(0);
-		if (!gs.trace_recorded) {
-			gs.trace_recorded = true;
-			const int64_t t_end = NowEpochMs();
-			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms, t_end,
-			                 gs.total_rows, gs.total_bytes, "", gs.attempt, 0);
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
-			                         gs.total_bytes, t_end - gs.t0_ms, ""};
-		}
-		return;
-	}
-
-	const idx_t count = gs.current_chunk->size();
-	gs.total_rows += static_cast<int64_t>(count);
-	gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
-	const idx_t ncols = std::min<idx_t>(output.ColumnCount(), gs.current_chunk->ColumnCount());
-	for (idx_t c = 0; c < ncols; ++c) {
-		auto &src = gs.current_chunk->data[c];
-		auto &dst = output.data[c];
-		if (src.GetType() == dst.GetType()) {
-			dst.Reference(src);
-		} else {
-			VectorOperations::Cast(context, src, dst, count);
-		}
-	}
-	output.SetCardinalityUnsafe(count);
-}
-
-string BuildSemiJoinWherePredicate(const MeshSemiJoinState &sj, const string &probe_col_sql) {
-	auto enforce_bloom_limit = [&](const string &bloom_pred) -> string {
-		if (sj.mesh_inline_limit > 0 && bloom_pred.size() > sj.mesh_inline_limit) {
-			return "TRUE";
-		}
-		return bloom_pred;
-	};
-	static const char kHex[] = "0123456789abcdef";
-	auto to_hex = [&](const vector<uint8_t> &bytes) -> string {
-		string hex;
-		hex.reserve(bytes.size() * 2);
-		for (uint8_t b : bytes) {
-			hex.push_back(kHex[(b >> 4) & 0x0F]);
-			hex.push_back(kHex[b & 0x0F]);
-		}
-		return hex;
-	};
-
-	if (sj.is_integral) {
-		if (sj.int_keys.empty()) {
-			return "FALSE";
-		}
-		if (sj.int_keys.size() <= sj.mesh_in_list_max) {
-			string pred = probe_col_sql + " IN (";
-			bool first = true;
-			bool over_limit = false;
-			for (int64_t k : sj.int_keys) {
-				if (!first) {
-					pred += ", ";
-				}
-				first = false;
-				pred += std::to_string(k);
-				if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
-					over_limit = true;
-					break;
-				}
-			}
-			if (!over_limit) {
-				pred += ")";
-				return pred;
-			}
-		}
-		quack_mesh::BloomFilter bf(sj.int_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
-		for (int64_t k : sj.int_keys) {
-			bf.AddInt64(k);
-		}
-		return enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " + probe_col_sql +
-		                           ")");
-	}
-
-	if (sj.str_keys.empty()) {
-		return "FALSE";
-	}
-	if (sj.str_keys.size() <= sj.mesh_in_list_max) {
-		string pred = probe_col_sql + " IN (";
-		bool first = true;
-		bool over_limit = false;
-		for (const auto &k : sj.str_keys) {
-			if (!first) {
-				pred += ", ";
-			}
-			first = false;
-			pred += SqlQuote(k);
-			if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
-				over_limit = true;
-				break;
-			}
-		}
-		if (!over_limit) {
-			pred += ")";
-			return pred;
-		}
-	}
-	quack_mesh::BloomFilter bf(sj.str_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
-	for (const auto &k : sj.str_keys) {
-		bf.Add(k);
-	}
-	return enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " + probe_col_sql +
-	                           ")");
+	ExecuteMeshStreamChunk(context, gs, output);
 }
 
 unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	const auto &bind = input.bind_data->Cast<MeshFragmentScanBindData>();
 	auto gs = make_uniq<MeshScanGlobalState>();
-	gs->expected_types = bind.column_types;
-
-	string sql = bind.sql;
-	if (bind.semi_join_state && !bind.semi_join_probe_col_sql.empty()) {
-		std::lock_guard<std::mutex> sj_lock(bind.semi_join_state->mu);
-		const string pred = BuildSemiJoinWherePredicate(*bind.semi_join_state, bind.semi_join_probe_col_sql);
-		sql = "SELECT * FROM (" + sql + ") AS __mesh_sj WHERE " + pred;
-	}
-
 	auto &state = GetMeshState(context);
-	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	gs->inflight_guard =
-	    std::make_unique<MeshInflightGuard>(state, GetMeshConfigUInt64(context, "mesh_max_inflight", 16));
+	gs->db = context.db.get();
+	gs->mesh_state = &state;
+	gs->remote_node_id = bind.remote_node_id;
+	gs->expected_types = bind.column_types;
+	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
+	gs->query_timeout_ms =
+	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 	gs->qid = GenerateQid();
 	gs->t0_ms = NowEpochMs();
-
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		if (state.revocations.find(bind.remote_node_id) != state.revocations.end()) {
-			throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", bind.remote_node_id);
-		}
-	}
-
-	vector<string> primary_route = FindRouteToNode(state, bind.remote_node_id);
-	if (primary_route.empty()) {
-		throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): no route to node '%s'", bind.remote_node_id,
-		                            bind.remote_node_id);
-	}
-
-	const int64_t query_timeout_ms =
-	    static_cast<int64_t>(std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
-	auto try_route = [&](const vector<string> &route_to_try, int32_t attempt_no) -> string {
-		try {
-			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, bind.schema_hash_spec, gs->qid, 0, query_timeout_ms);
-			gs->conn = std::move(pair.first);
-			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
-			gs->prefetched_first_chunk = gs->stream->Fetch();
-			gs->t_first_ms = NowEpochMs();
-			gs->route = route_to_try;
-			gs->attempt = attempt_no;
-			return "";
-		} catch (std::exception &ex) {
-			gs->stream.reset();
-			gs->conn.reset();
-			return ex.what();
-		}
-	};
-
-	string err_msg = try_route(primary_route, 1);
-	if (!err_msg.empty()) {
-		if (!IsRetryableMeshTransportError(err_msg)) {
-			gs->inflight_guard.reset();
-			if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-			}
-			const string safe = SanitizeMeshError(err_msg);
-			if (err_msg.find("Transferred a partial file") != string::npos &&
-			    safe.find("MESH_STREAM_ABORTED") == string::npos) {
-				throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe);
-			}
-			throw InvalidInputException("%s", safe);
-		}
-		const string safe_err = SanitizeMeshError(err_msg);
-		const string peer_out = primary_route.size() > 1 ? primary_route[1] : "";
-		RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", peer_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-		                 safe_err, 1, 0);
-		vector<string> alt_route;
-		if (primary_route.size() >= 2) {
-			MarkLinkSuspect(*context.db, state, primary_route[1]);
-			alt_route = FindAlternativeRoute(state, bind.remote_node_id, primary_route);
-		}
-		if (alt_route.empty()) {
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs->qid, bind.remote_node_id, primary_route, 1, 0, 0, NowEpochMs() - gs->t0_ms, err_msg};
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, err_msg);
-		}
-		string alt_err = try_route(alt_route, 2);
-		if (!alt_err.empty()) {
-			gs->inflight_guard.reset();
-			const string safe_alt = SanitizeMeshError(alt_err);
-			if (alt_err.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", safe_alt);
-			}
-			if (alt_err.find("Transferred a partial file") != string::npos ||
-			    alt_err.find("MESH_STREAM_ABORTED") != string::npos) {
-				if (safe_alt.find("MESH_STREAM_ABORTED") == string::npos) {
-					throw InvalidInputException("MESH_STREAM_ABORTED(%s): %s", bind.remote_node_id, safe_alt);
-				}
-				throw InvalidInputException("%s", safe_alt);
-			}
-			const string alt_out = alt_route.size() > 1 ? alt_route[1] : "";
-			RecordTraceLocal(*context.db, state, gs->qid, "coordinator", "", alt_out, gs->t0_ms, 0, NowEpochMs(), 0, 0,
-			                 safe_alt, 2, 0);
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs->qid, bind.remote_node_id, alt_route, 2, 0, 0, NowEpochMs() - gs->t0_ms,
-			                         safe_alt};
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", bind.remote_node_id, safe_alt);
-		}
-	}
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		state.last_query_info = {gs->qid, bind.remote_node_id, gs->route, gs->attempt, 0, 0, NowEpochMs() - gs->t0_ms, ""};
+	gs->deadline_ms = gs->t0_ms + gs->query_timeout_ms;
+	if (bind.semi_join_state) {
+		auto cleanup = context.registered_state->GetOrCreate<MeshSemiJoinCleanupState>("quack_mesh_sj_cleanup");
+		cleanup->Register(bind.semi_join_state);
 	}
 	return std::move(gs);
 }
@@ -527,67 +707,11 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 void MeshFragmentScanExecute(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	const auto &bind = data.bind_data->Cast<MeshFragmentScanBindData>();
 	auto &gs = data.global_state->Cast<MeshScanGlobalState>();
-	auto &state = GetMeshState(context);
-	if (gs.closed || !gs.stream) {
-		output.SetCardinalityUnsafe(0);
-		return;
+	if (!gs.started && !gs.closed) {
+		EnsureMeshStreamStarted(context, gs, bind.sql, bind.schema_hash_spec, bind.semi_join_state,
+		                        bind.semi_join_probe_col_sql);
 	}
-	const string peer_out = gs.route.size() > 1 ? gs.route[1] : "";
-	if (!gs.first_chunk_consumed) {
-		gs.first_chunk_consumed = true;
-		gs.current_chunk = std::move(gs.prefetched_first_chunk);
-	} else {
-		try {
-			gs.current_chunk = gs.stream->Fetch();
-		} catch (std::exception &ex) {
-			gs.inflight_guard.reset();
-			const string msg = SanitizeMeshError(ex.what());
-			if (msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
-				InvalidatePeerCatalogCache(*context.db, bind.remote_node_id);
-				throw InvalidInputException("%s", msg);
-			}
-			const string err_out = (gs.total_rows > 0 && msg.find("MESH_STREAM_ABORTED") == string::npos)
-			                           ? ("MESH_STREAM_ABORTED(" + bind.remote_node_id + "): " + msg)
-			                           : msg;
-			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms,
-			                 NowEpochMs(), gs.total_rows, gs.total_bytes, err_out, gs.attempt, 0);
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
-				                         gs.total_bytes, NowEpochMs() - gs.t0_ms, err_out};
-			}
-			throw InvalidInputException("%s", err_out);
-		}
-	}
-	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
-		gs.closed = true;
-		gs.inflight_guard.reset();
-		output.SetCardinalityUnsafe(0);
-		if (!gs.trace_recorded) {
-			gs.trace_recorded = true;
-			const int64_t t_end = NowEpochMs();
-			RecordTraceLocal(*context.db, state, gs.qid, "coordinator", "", peer_out, gs.t0_ms, gs.t_first_ms, t_end,
-			                 gs.total_rows, gs.total_bytes, "", gs.attempt, 0);
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.last_query_info = {gs.qid, bind.remote_node_id, gs.route, gs.attempt, gs.total_rows,
-			                         gs.total_bytes, t_end - gs.t0_ms, ""};
-		}
-		return;
-	}
-	const idx_t count = gs.current_chunk->size();
-	gs.total_rows += static_cast<int64_t>(count);
-	gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
-	const idx_t ncols = std::min<idx_t>(output.ColumnCount(), gs.current_chunk->ColumnCount());
-	for (idx_t c = 0; c < ncols; ++c) {
-		auto &src = gs.current_chunk->data[c];
-		auto &dst = output.data[c];
-		if (src.GetType() == dst.GetType()) {
-			dst.Reference(src);
-		} else {
-			VectorOperations::Cast(context, src, dst, count);
-		}
-	}
-	output.SetCardinalityUnsafe(count);
+	ExecuteMeshStreamChunk(context, gs, output);
 }
 
 InsertionOrderPreservingMap<string> MeshFragmentScanToString(TableFunctionToStringInput &input) {
@@ -617,7 +741,36 @@ TableFunction CreateMeshFragmentScanFunction() {
 	TableFunction fn("mesh_fragment_scan", {}, MeshScanExecute, nullptr, MeshScanInitGlobal);
 	fn.projection_pushdown = true;
 	fn.filter_pushdown = false;
-	fn.pushdown_complex_filter = MeshScanPushdownComplexFilter;
+	// OPT-7: Leave LogicalFilter above LogicalGet during FilterPushdown so StatisticsPropagator
+	// can evaluate zone-map min/max pruning via fn.statistics -> MeshTableEntry::GetStatistics
+	// before MeshOptimizerFun collapses surviving filters into MeshFragmentScan.
+	fn.pushdown_complex_filter = nullptr;
+	fn.statistics = [](ClientContext &context, const FunctionData *bind_data_p,
+	                   column_t column_index) -> unique_ptr<BaseStatistics> {
+		if (!bind_data_p) {
+			return nullptr;
+		}
+		const auto &bind = bind_data_p->Cast<MeshScanBindData>();
+		if (!bind.table_entry) {
+			return nullptr;
+		}
+		return const_cast<TableCatalogEntry *>(bind.table_entry.get())->GetStatistics(context, column_index);
+	};
+	fn.cardinality = [](ClientContext &context, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
+		if (!bind_data_p) {
+			return nullptr;
+		}
+		const auto &bind = bind_data_p->Cast<MeshScanBindData>();
+		if (!bind.table_entry) {
+			return nullptr;
+		}
+		auto &mcat = const_cast<Catalog &>(bind.table_entry->catalog).Cast<MeshCatalog>();
+		quack_mesh::TableStats ts;
+		if (!mcat.GetTableStats(context, bind.schema_name, bind.table_name, ts) || !ts.stats_known) {
+			return nullptr;
+		}
+		return make_uniq<NodeStatistics>(ts.row_count, ts.row_count);
+	};
 	fn.get_table_entry = [](optional_ptr<const FunctionData> bind_data_p) -> optional_ptr<TableCatalogEntry> {
 		if (!bind_data_p) {
 			return nullptr;
@@ -715,6 +868,8 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	try {
 		ExecuteAtomicMeshWrites(*context.db, state, writes, timeout_ms);
+		// OPT-7: Invalidate cached stats (and catalog on CTAS) on the target peer immediately on write commit.
+		InvalidatePeerStatsCache(*context.db, writes[0].target_node);
 	} catch (std::exception &ex) {
 		if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
 			InvalidatePeerCatalogCache(*context.db, writes[0].target_node);
@@ -1197,6 +1352,7 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 			    std::max<uint64_t>(1000, GetMeshConfigUInt64(context, "mesh_query_timeout", 60000)));
 			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 			ExecuteAtomicMeshWrites(*context.db, state, owned->pending_writes, timeout_ms);
+			InvalidatePeerStatsCache(*context.db, owned->pending_writes[0].target_node);
 		} catch (std::exception &ex) {
 			return ErrorData(ex);
 		}
@@ -1231,8 +1387,61 @@ const ColumnList &MeshTableEntry::GetColumns() const {
 	return columns;
 }
 
-unique_ptr<BaseStatistics> MeshTableEntry::GetStatistics(ClientContext &, column_t) {
-	return nullptr;
+unique_ptr<BaseStatistics> MeshTableEntry::GetStatistics(ClientContext &context, column_t column_id) {
+	if (column_id == COLUMN_IDENTIFIER_ROW_ID || column_id == COLUMN_IDENTIFIER_EMPTY) {
+		return nullptr;
+	}
+	if (column_id >= columns.PhysicalColumnCount()) {
+		return nullptr;
+	}
+	const auto &col = columns.GetColumn(PhysicalIndex(column_id));
+	const auto &col_type = col.Type();
+	auto &mcat = catalog.Cast<MeshCatalog>();
+	uint64_t row_count = 0;
+	MeshColumnStats cstats;
+	if (!mcat.GetColumnStats(context, schema.name.GetIdentifierName(), name.GetIdentifierName(),
+	                         col.Name().GetIdentifierName(), row_count, cstats)) {
+		return nullptr;
+	}
+	const auto stats_type = BaseStatistics::GetStatsType(col_type);
+	if (row_count == 0) {
+		if (stats_type == StatisticsType::NUMERIC_STATS) {
+			return NumericStats::CreateEmpty(col_type).ToUnique();
+		}
+		return BaseStatistics::CreateEmpty(col_type).ToUnique();
+	}
+	if (stats_type != StatisticsType::NUMERIC_STATS) {
+		auto st = BaseStatistics::CreateUnknown(col_type);
+		if (!cstats.has_null) {
+			st.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+		}
+		if (!cstats.has_no_null) {
+			st.Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+		}
+		st.SetDistinctCount(cstats.ndv);
+		return st.ToUnique();
+	}
+	auto st = NumericStats::CreateUnknown(col_type);
+	if (!cstats.has_null) {
+		st.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+	}
+	if (!cstats.has_no_null) {
+		st.Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+	}
+	st.SetDistinctCount(cstats.ndv);
+	if (cstats.has_min_max && !cstats.min_str.empty() && !cstats.max_str.empty()) {
+		try {
+			Value min_v = Value(cstats.min_str).CastAs(context, col_type);
+			Value max_v = Value(cstats.max_str).CastAs(context, col_type);
+			if (!min_v.IsNull() && !max_v.IsNull()) {
+				NumericStats::SetMin(st, min_v);
+				NumericStats::SetMax(st, max_v);
+			}
+		} catch (...) {
+			// Leave min/max unknown if value parsing fails for this type.
+		}
+	}
+	return st.ToUnique();
 }
 
 TableFunction MeshTableEntry::GetScanFunction(ClientContext &, unique_ptr<FunctionData> &bind_data) {
@@ -1277,6 +1486,11 @@ void MeshSchemaEntry::AddOrReplaceTable(unique_ptr<MeshTableEntry> entry) {
 	const string key = entry->name.GetIdentifierName();
 	auto it = tables.find(key);
 	if (it != tables.end() && it->second) {
+		// OPT-3: Avoid accumulating retired_tables when schema_hash and table_type are unchanged.
+		if (it->second->schema_hash == entry->schema_hash &&
+		    it->second->remote_table_type == entry->remote_table_type) {
+			return;
+		}
 		retired_tables.push_back(std::move(it->second));
 	}
 	tables[key] = std::move(entry);
@@ -1369,10 +1583,22 @@ void MeshCatalog::InvalidateCache() {
 	std::lock_guard<std::mutex> guard(cache_mu);
 	has_catalog = false;
 	cached_catalog_digest.clear();
+	last_seen_lsdb_catalog_digest.clear();
+	last_catalog_error.clear();
 	has_stats = false;
 	cached_stats_digest.clear();
+	last_seen_lsdb_stats_digest.clear();
 	table_stats.clear();
-	col_ndv.clear();
+	col_stats.clear();
+}
+
+void MeshCatalog::InvalidateStatsCache() {
+	std::lock_guard<std::mutex> guard(cache_mu);
+	has_stats = false;
+	cached_stats_digest.clear();
+	last_seen_lsdb_stats_digest.clear();
+	table_stats.clear();
+	col_stats.clear();
 }
 
 string MeshCatalog::GetCachedTablesJson() {
@@ -1398,8 +1624,64 @@ string MeshCatalog::GetCachedTablesJson() {
 	return arr.dump();
 }
 
-void MeshCatalog::RefreshStatsLocked(ClientContext &context) {
+void MeshCatalog::EnsureStatsLoaded(ClientContext &context) {
+	if (g_tls_refreshing_catalogs.count(this) > 0) {
+		return;
+	}
 	auto &state = GetMeshState(context);
+	string lsdb_stats_digest;
+	{
+		std::lock_guard<std::mutex> sguard(state.mu);
+		auto it = state.lsdb.find(remote_node_id);
+		if (it != state.lsdb.end()) {
+			lsdb_stats_digest = it->second.stats_digest;
+		}
+	}
+
+	// OPT-3: Single-flight stats refresh releasing cache_mu across network RPC.
+	auto stats_lsdb_changed_locked = [&]() -> bool {
+		return !lsdb_stats_digest.empty() && lsdb_stats_digest != last_seen_lsdb_stats_digest &&
+		       lsdb_stats_digest != cached_stats_digest;
+	};
+	{
+		std::unique_lock<std::mutex> lock(cache_mu);
+		while (true) {
+			const bool need_refresh = !has_stats || stats_lsdb_changed_locked();
+			if (!need_refresh) {
+				return;
+			}
+			if (stats_refresh_in_flight) {
+				if (stats_refresh_thread == std::this_thread::get_id()) {
+					return;
+				}
+				const uint64_t gen = stats_generation;
+				cache_cv.wait(lock, [&]() { return !stats_refresh_in_flight || stats_generation != gen; });
+				if (has_stats && !stats_lsdb_changed_locked()) {
+					return;
+				}
+				// Another thread already attempted and failed; avoid stampede.
+				return;
+			}
+			stats_refresh_in_flight = true;
+			stats_refresh_thread = std::this_thread::get_id();
+			break;
+		}
+	}
+
+	struct StatsFlightGuard {
+		MeshCatalog *self;
+		~StatsFlightGuard() {
+			g_tls_refreshing_catalogs.erase(self);
+			{
+				std::lock_guard<std::mutex> lock(self->cache_mu);
+				self->stats_refresh_in_flight = false;
+				self->stats_generation++;
+			}
+			self->cache_cv.notify_all();
+		}
+	} flight_guard{this};
+	g_tls_refreshing_catalogs.insert(this);
+
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::STATS, "");
 	auto chunk = res->Fetch();
@@ -1411,9 +1693,10 @@ void MeshCatalog::RefreshStatsLocked(ClientContext &context) {
 	if (root.is_discarded() || !root.is_object() || !root.contains("schemas") || !root["schemas"].is_object()) {
 		return;
 	}
-	cached_stats_digest = root.value("stats_digest", string());
-	table_stats.clear();
-	col_ndv.clear();
+
+	string new_digest = root.value("stats_digest", string());
+	std::unordered_map<string, quack_mesh::TableStats> new_table_stats;
+	std::unordered_map<string, std::unordered_map<string, MeshColumnStats>> new_col_stats;
 	const auto &schemas_json = root["schemas"];
 	for (auto sit = schemas_json.begin(); sit != schemas_json.end(); ++sit) {
 		const string sname = sit.key();
@@ -1429,15 +1712,32 @@ void MeshCatalog::RefreshStatsLocked(ClientContext &context) {
 			ts.bytes = tmeta.value("approx_bytes", uint64_t(0));
 			ts.ndv = ts.row_count;
 			ts.stats_known = true;
-			table_stats[key] = ts;
+			new_table_stats[key] = ts;
 			if (tmeta.contains("columns") && tmeta["columns"].is_object()) {
-				auto &cmap = col_ndv[key];
+				auto &cmap = new_col_stats[key];
 				for (auto cit = tmeta["columns"].begin(); cit != tmeta["columns"].end(); ++cit) {
-					cmap[StringUtil::Lower(cit.key())] = cit.value().value("ndv", ts.row_count);
+					const auto &cjson = cit.value();
+					MeshColumnStats cs;
+					cs.ndv = cjson.value("ndv", ts.row_count);
+					cs.has_null = cjson.value("has_null", true);
+					cs.has_no_null = cjson.value("has_no_null", true);
+					if (cjson.contains("min") && cjson.contains("max") && cjson["min"].is_string() &&
+					    cjson["max"].is_string()) {
+						cs.has_min_max = true;
+						cs.min_str = cjson["min"].get<string>();
+						cs.max_str = cjson["max"].get<string>();
+					}
+					cmap[StringUtil::Lower(cit.key())] = std::move(cs);
 				}
 			}
 		}
 	}
+
+	std::lock_guard<std::mutex> lock(cache_mu);
+	cached_stats_digest = std::move(new_digest);
+	last_seen_lsdb_stats_digest = lsdb_stats_digest;
+	table_stats = std::move(new_table_stats);
+	col_stats = std::move(new_col_stats);
 	has_stats = true;
 }
 
@@ -1446,17 +1746,12 @@ bool MeshCatalog::GetTableStats(ClientContext &context, const string &schema, co
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return false;
 	}
-	std::lock_guard<std::mutex> guard(cache_mu);
-	if (!has_stats) {
-		g_tls_refreshing_catalogs.insert(this);
-		try {
-			RefreshStatsLocked(context);
-		} catch (...) {
-			g_tls_refreshing_catalogs.erase(this);
-			return false;
-		}
-		g_tls_refreshing_catalogs.erase(this);
+	try {
+		EnsureStatsLoaded(context);
+	} catch (...) {
+		return false;
 	}
+	std::lock_guard<std::mutex> guard(cache_mu);
 	const string key = StringUtil::Lower(schema + "." + table);
 	auto it = table_stats.find(key);
 	if (it == table_stats.end()) {
@@ -1464,71 +1759,44 @@ bool MeshCatalog::GetTableStats(ClientContext &context, const string &schema, co
 	}
 	out = it->second;
 	if (!column_name.empty()) {
-		auto cit = col_ndv.find(key);
-		if (cit != col_ndv.end()) {
+		auto cit = col_stats.find(key);
+		if (cit != col_stats.end()) {
 			auto ncol = cit->second.find(StringUtil::Lower(column_name));
 			if (ncol != cit->second.end()) {
-				out.ndv = ncol->second;
+				out.ndv = ncol->second.ndv;
 			}
 		}
 	}
 	return true;
 }
 
-void MeshCatalog::RefreshCatalogLocked(ClientContext &context) {
-	auto &state = GetMeshState(context);
-	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
-	auto chunk = res->Fetch();
-	if (!chunk || chunk->size() == 0) {
-		throw InvalidInputException("MESH_QUERY_ERROR: empty CATALOG reply from '%s'", remote_node_id);
+bool MeshCatalog::GetColumnStats(ClientContext &context, const string &schema, const string &table,
+                                 const string &column_name, uint64_t &row_count_out, MeshColumnStats &out) {
+	if (g_tls_refreshing_catalogs.count(this) > 0) {
+		return false;
 	}
-	const string cat_json_str = chunk->GetValue(0, 0).ToString();
-	Json root = Json::parse(cat_json_str, nullptr, false);
-	if (root.is_discarded() || !root.is_object() || !root.contains("schemas") || !root["schemas"].is_object()) {
-		throw InvalidInputException("MESH_MALFORMED: invalid CATALOG JSON from '%s'", remote_node_id);
+	try {
+		EnsureStatsLoaded(context);
+	} catch (...) {
+		return false;
 	}
-
-	cached_catalog_digest = root.value("catalog_digest", string());
-	// Update existing MeshSchemaEntry objects in place so callers holding a SchemaCatalogEntry& stay valid.
-	for (auto &sp : schemas) {
-		sp.second->ClearTables();
+	std::lock_guard<std::mutex> guard(cache_mu);
+	const string key = StringUtil::Lower(schema + "." + table);
+	auto it = table_stats.find(key);
+	if (it == table_stats.end()) {
+		return false;
 	}
-
-	const auto &schemas_json = root["schemas"];
-	for (auto sit = schemas_json.begin(); sit != schemas_json.end(); ++sit) {
-		const string sname = sit.key();
-		auto existing_schema = schemas.find(sname);
-		if (existing_schema == schemas.end()) {
-			CreateSchemaInfo sinfo;
-			sinfo.SetSchema(Identifier(sname));
-			auto s_entry = make_uniq<MeshSchemaEntry>(*this, sinfo);
-			existing_schema = schemas.emplace(sname, std::move(s_entry)).first;
-		}
-		auto &schema_entry = *existing_schema->second;
-		const auto &tables_json = sit.value();
-		if (!tables_json.is_object()) {
-			continue;
-		}
-		for (auto tit = tables_json.begin(); tit != tables_json.end(); ++tit) {
-			const string tname = tit.key();
-			const auto &tmeta = tit.value();
-			const string shash = tmeta.value("schema_hash", string());
-			const string ttype = tmeta.value("table_type", string("BASE TABLE"));
-			CreateTableInfo tinfo(schema_entry, Identifier(tname));
-			if (tmeta.contains("columns") && tmeta["columns"].is_array()) {
-				for (const auto &cjson : tmeta["columns"]) {
-					const string cname = cjson.value("name", string());
-					const string ctype_str = cjson.value("type", string("VARCHAR"));
-					LogicalType ltype = TransformStringToLogicalType(ctype_str, context);
-					tinfo.columns.AddColumn(ColumnDefinition(Identifier(cname), std::move(ltype)));
-				}
-			}
-			auto tbl_entry = make_uniq<MeshTableEntry>(*this, schema_entry, tinfo, shash, ttype);
-			schema_entry.AddOrReplaceTable(std::move(tbl_entry));
-		}
+	row_count_out = it->second.row_count;
+	auto cit = col_stats.find(key);
+	if (cit == col_stats.end()) {
+		return false;
 	}
-	has_catalog = true;
+	auto ncol = cit->second.find(StringUtil::Lower(column_name));
+	if (ncol == cit->second.end()) {
+		return false;
+	}
+	out = ncol->second;
+	return true;
 }
 
 void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requested_schema,
@@ -1536,7 +1804,6 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return;
 	}
-	std::lock_guard<std::mutex> guard(cache_mu);
 	auto &state = GetMeshState(context);
 	string lsdb_digest;
 	{
@@ -1547,35 +1814,148 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 		}
 	}
 
-	bool need_refresh = !has_catalog;
-	if (!need_refresh && !lsdb_digest.empty() && lsdb_digest != cached_catalog_digest) {
-		need_refresh = true;
-	}
-	if (!need_refresh && !requested_schema.empty()) {
-		auto sit = schemas.find(requested_schema);
-		if (sit == schemas.end()) {
-			need_refresh = true;
-		} else if (!requested_table.empty()) {
-			bool found = false;
-			sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-				if (StringUtil::CIEquals(entry.name.GetIdentifierName(), requested_table)) {
-					found = true;
+	auto check_need_refresh_locked = [&]() -> bool {
+		if (!has_catalog) {
+			return true;
+		}
+		if (!lsdb_digest.empty() && lsdb_digest != last_seen_lsdb_catalog_digest &&
+		    lsdb_digest != cached_catalog_digest) {
+			return true;
+		}
+		if (!requested_schema.empty()) {
+			auto sit = schemas.find(requested_schema);
+			if (sit == schemas.end()) {
+				return true;
+			}
+			if (!requested_table.empty()) {
+				bool found = false;
+				sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+					if (StringUtil::CIEquals(entry.name.GetIdentifierName(), requested_table)) {
+						found = true;
+					}
+				});
+				if (!found) {
+					return true;
 				}
-			});
-			if (!found) {
-				need_refresh = true;
 			}
 		}
-	}
-	if (need_refresh) {
-		struct TlsGuard {
-			const MeshCatalog *self;
-			~TlsGuard() {
-				g_tls_refreshing_catalogs.erase(self);
+		return false;
+	};
+
+	// OPT-3: Release cache_mu during network CATALOG RPC (single-flight refresh).
+	{
+		std::unique_lock<std::mutex> lock(cache_mu);
+		while (true) {
+			if (!check_need_refresh_locked()) {
+				return;
 			}
-		} tls_guard{this};
-		g_tls_refreshing_catalogs.insert(this);
-		RefreshCatalogLocked(context);
+			if (catalog_refresh_in_flight) {
+				if (catalog_refresh_thread == std::this_thread::get_id()) {
+					return;
+				}
+				const uint64_t gen = catalog_generation;
+				cache_cv.wait(lock, [&]() { return !catalog_refresh_in_flight || catalog_generation != gen; });
+				if (!last_catalog_error.empty()) {
+					const string err = last_catalog_error;
+					throw InvalidInputException("%s", err);
+				}
+				continue;
+			}
+			catalog_refresh_in_flight = true;
+			catalog_refresh_thread = std::this_thread::get_id();
+			last_catalog_error.clear();
+			break;
+		}
+	}
+
+	string refresh_err;
+	struct CatalogFlightGuard {
+		MeshCatalog *self;
+		string *err_ptr;
+		~CatalogFlightGuard() {
+			g_tls_refreshing_catalogs.erase(self);
+			{
+				std::lock_guard<std::mutex> lock(self->cache_mu);
+				self->last_catalog_error = *err_ptr;
+				self->catalog_refresh_in_flight = false;
+				self->catalog_generation++;
+			}
+			self->cache_cv.notify_all();
+		}
+	} flight_guard{this, &refresh_err};
+	g_tls_refreshing_catalogs.insert(this);
+
+	try {
+		ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+		auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
+		auto chunk = res->Fetch();
+		if (!chunk || chunk->size() == 0) {
+			throw InvalidInputException("MESH_QUERY_ERROR: empty CATALOG reply from '%s'", remote_node_id);
+		}
+		const string cat_json_str = chunk->GetValue(0, 0).ToString();
+		Json root = Json::parse(cat_json_str, nullptr, false);
+		if (root.is_discarded() || !root.is_object() || !root.contains("schemas") || !root["schemas"].is_object()) {
+			throw InvalidInputException("MESH_MALFORMED: invalid CATALOG JSON from '%s'", remote_node_id);
+		}
+
+		std::lock_guard<std::mutex> lock(cache_mu);
+		cached_catalog_digest = root.value("catalog_digest", string());
+		last_seen_lsdb_catalog_digest = lsdb_digest;
+		const auto &schemas_json = root["schemas"];
+
+		// Track present tables per schema so unchanged tables stay in place without retiring.
+		for (auto sit = schemas_json.begin(); sit != schemas_json.end(); ++sit) {
+			const string sname = sit.key();
+			auto existing_schema = schemas.find(sname);
+			if (existing_schema == schemas.end()) {
+				CreateSchemaInfo sinfo;
+				sinfo.SetSchema(Identifier(sname));
+				auto s_entry = make_uniq<MeshSchemaEntry>(*this, sinfo);
+				existing_schema = schemas.emplace(sname, std::move(s_entry)).first;
+			}
+			auto &schema_entry = *existing_schema->second;
+			const auto &tables_json = sit.value();
+			if (!tables_json.is_object()) {
+				schema_entry.ClearTables();
+				continue;
+			}
+			// Check if any previously cached table disappeared; if so clear and rebuild cleanly.
+			bool dropped_any = false;
+			schema_entry.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+				if (!tables_json.contains(entry.name.GetIdentifierName())) {
+					dropped_any = true;
+				}
+			});
+			if (dropped_any) {
+				schema_entry.ClearTables();
+			}
+			for (auto tit = tables_json.begin(); tit != tables_json.end(); ++tit) {
+				const string tname = tit.key();
+				const auto &tmeta = tit.value();
+				const string shash = tmeta.value("schema_hash", string());
+				const string ttype = tmeta.value("table_type", string("BASE TABLE"));
+				CreateTableInfo tinfo(schema_entry, Identifier(tname));
+				if (tmeta.contains("columns") && tmeta["columns"].is_array()) {
+					for (const auto &cjson : tmeta["columns"]) {
+						const string cname = cjson.value("name", string());
+						const string ctype_str = cjson.value("type", string("VARCHAR"));
+						LogicalType ltype = TransformStringToLogicalType(ctype_str, context);
+						tinfo.columns.AddColumn(ColumnDefinition(Identifier(cname), std::move(ltype)));
+					}
+				}
+				auto tbl_entry = make_uniq<MeshTableEntry>(*this, schema_entry, tinfo, shash, ttype);
+				schema_entry.AddOrReplaceTable(std::move(tbl_entry));
+			}
+		}
+		for (auto &sp : schemas) {
+			if (!schemas_json.contains(sp.first)) {
+				sp.second->ClearTables();
+			}
+		}
+		has_catalog = true;
+	} catch (std::exception &ex) {
+		refresh_err = ex.what();
+		throw;
 	}
 }
 
@@ -1819,6 +2199,16 @@ TableFunction MakeMeshFragmentScanFunction() {
 	fn.projection_pushdown = false;
 	fn.filter_pushdown = false;
 	fn.to_string = MeshFragmentScanToString;
+	fn.cardinality = [](ClientContext &, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
+		if (!bind_data_p) {
+			return nullptr;
+		}
+		const auto &bind = bind_data_p->Cast<MeshFragmentScanBindData>();
+		if (bind.est_rows == 0) {
+			return nullptr;
+		}
+		return make_uniq<NodeStatistics>(bind.est_rows, bind.est_rows);
+	};
 	return fn;
 }
 
@@ -1829,6 +2219,18 @@ void InvalidatePeerCatalogCache(DatabaseInstance &db, const string &remote_node_
 			auto &mcat = attached->GetCatalog().Cast<MeshCatalog>();
 			if (mcat.remote_node_id == remote_node_id) {
 				mcat.InvalidateCache();
+			}
+		}
+	}
+}
+
+void InvalidatePeerStatsCache(DatabaseInstance &db, const string &remote_node_id) {
+	auto &db_mgr = DatabaseManager::Get(db);
+	for (const auto &attached : db_mgr.GetDatabases()) {
+		if (attached && attached->GetCatalog().GetCatalogType() == "mesh") {
+			auto &mcat = attached->GetCatalog().Cast<MeshCatalog>();
+			if (mcat.remote_node_id == remote_node_id) {
+				mcat.InvalidateStatsCache();
 			}
 		}
 	}

@@ -1,4 +1,5 @@
 #include "quack_mesh/dns_naming.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
@@ -26,6 +27,7 @@
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <queue>
 #include <sstream>
 
@@ -115,6 +117,7 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 } // namespace
 
 MeshInstanceState::~MeshInstanceState() {
+	StopDeadlineWatchdog(*this);
 	StopBackgroundGossipAgent(*this);
 	StopMdnsService(*this);
 	std::unordered_map<int32_t, string> dirs;
@@ -127,6 +130,90 @@ MeshInstanceState::~MeshInstanceState() {
 			std::error_code ec;
 			std::filesystem::remove_all(kv.second, ec);
 		}
+	}
+}
+
+namespace {
+
+void DeadlineWatchdogLoop(MeshInstanceState *state) {
+	while (true) {
+		std::unique_lock<std::mutex> lock(state->watchdog_mu);
+		if (state->watchdog_stop) {
+			break;
+		}
+		if (state->active_deadlines.empty()) {
+			state->watchdog_cv.wait(lock,
+			                        [&]() { return state->watchdog_stop || !state->active_deadlines.empty(); });
+			continue;
+		}
+		const int64_t now_ms = NowEpochMs();
+		int64_t earliest_ms = std::numeric_limits<int64_t>::max();
+		for (auto it = state->active_deadlines.begin(); it != state->active_deadlines.end();) {
+			if (now_ms >= it->second.deadline_ms) {
+				if (it->second.triggered) {
+					it->second.triggered->store(true, std::memory_order_release);
+				}
+				if (it->second.conn) {
+					try {
+						it->second.conn->Interrupt();
+					} catch (...) {
+					}
+				}
+				it = state->active_deadlines.erase(it);
+			} else {
+				earliest_ms = std::min(earliest_ms, it->second.deadline_ms);
+				++it;
+			}
+		}
+		if (earliest_ms < std::numeric_limits<int64_t>::max()) {
+			const int64_t wait_ms = std::max<int64_t>(1, earliest_ms - NowEpochMs());
+			state->watchdog_cv.wait_for(lock, std::chrono::milliseconds(std::min<int64_t>(wait_ms, 100)));
+		}
+	}
+}
+
+} // namespace
+
+uint64_t RegisterDeadlineWatchdog(MeshInstanceState &state, Connection *conn, int64_t deadline_ms,
+                                  std::shared_ptr<std::atomic<bool>> triggered) {
+	if (!conn || deadline_ms <= 0) {
+		return 0;
+	}
+	std::lock_guard<std::mutex> lock(state.watchdog_mu);
+	if (state.watchdog_stop) {
+		return 0;
+	}
+	if (!state.watchdog_started) {
+		state.watchdog_thread = std::thread(DeadlineWatchdogLoop, &state);
+		state.watchdog_started = true;
+	}
+	const uint64_t id = state.next_watchdog_id++;
+	state.active_deadlines[id] = MeshWatchdogEntry{id, conn, deadline_ms, std::move(triggered)};
+	state.watchdog_cv.notify_one();
+	return id;
+}
+
+void UnregisterDeadlineWatchdog(MeshInstanceState &state, uint64_t id) {
+	if (id == 0) {
+		return;
+	}
+	std::lock_guard<std::mutex> lock(state.watchdog_mu);
+	state.active_deadlines.erase(id);
+}
+
+void StopDeadlineWatchdog(MeshInstanceState &state) {
+	std::thread to_join;
+	{
+		std::lock_guard<std::mutex> lock(state.watchdog_mu);
+		state.watchdog_stop = true;
+		state.active_deadlines.clear();
+		if (state.watchdog_thread.joinable()) {
+			to_join = std::move(state.watchdog_thread);
+		}
+	}
+	state.watchdog_cv.notify_all();
+	if (to_join.joinable()) {
+		to_join.join();
 	}
 }
 
@@ -321,21 +408,24 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	                 " (qid VARCHAR NOT NULL, batch INTEGER NOT NULL, applied_at TIMESTAMP NOT NULL, "
 	                 "rows BIGINT NOT NULL, PRIMARY KEY (qid, batch))");
 
+	// OPT-3: Migrate any legacy physical `_quack_mesh.trace_local` table to a VIEW over `mesh_trace_local()`.
+	// Check table_type first because `DROP TABLE IF EXISTS` fails in DuckDB if the object is already a VIEW.
+	{
+		auto check = ExecReadSql(
+		    db, StringUtil::Format("SELECT table_type FROM information_schema.tables "
+		                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' "
+		                           "AND table_name = 'trace_local' LIMIT 1",
+		                           SqlQuote(state.state_catalog)));
+		if (auto chunk = check->Fetch(); chunk && chunk->size() > 0 && !chunk->GetValue(0, 0).IsNull()) {
+			const string ttype = StringUtil::Upper(chunk->GetValue(0, 0).ToString());
+			if (ttype == "BASE TABLE") {
+				ExecWriteSql(db, state, "DROP TABLE IF EXISTS " + QualifiedMeshTable(state, "trace_local"));
+			}
+		}
+	}
 	ExecWriteSql(db, state,
-	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "trace_local") +
-	                 " (qid VARCHAR NOT NULL, attempt INTEGER NOT NULL DEFAULT 1, hop INTEGER NOT NULL DEFAULT 0, "
-	                 "node_id VARCHAR NOT NULL DEFAULT '', role VARCHAR NOT NULL, peer_in VARCHAR, peer_out VARCHAR, "
-	                 "t0 BIGINT NOT NULL, t_first BIGINT, t_end BIGINT, rows BIGINT NOT NULL DEFAULT 0, "
-	                 "bytes BIGINT NOT NULL DEFAULT 0, snapshot VARCHAR, error VARCHAR)");
-	ExecWriteSql(db, state,
-	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
-	                 " ADD COLUMN IF NOT EXISTS attempt INTEGER DEFAULT 1");
-	ExecWriteSql(db, state,
-	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
-	                 " ADD COLUMN IF NOT EXISTS hop INTEGER DEFAULT 0");
-	ExecWriteSql(db, state,
-	             "ALTER TABLE " + QualifiedMeshTable(state, "trace_local") +
-	                 " ADD COLUMN IF NOT EXISTS node_id VARCHAR DEFAULT ''");
+	             "CREATE OR REPLACE VIEW " + QualifiedMeshTable(state, "trace_local") +
+	                 " AS SELECT * FROM mesh_trace_local()");
 }
 
 void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
@@ -575,28 +665,54 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 	ExecWriteSql(db, state, sql);
 }
 
-void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
+void RecordTraceLocal(DatabaseInstance &, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
                       int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt,
                       int32_t hop, const string &node_id_override) {
-	const string tbl = QualifiedMeshTable(state, "trace_local");
-	const string nid = node_id_override.empty() ? state.node_id : node_id_override;
-	const string peer_in_sql = peer_in.empty() ? "NULL" : SqlQuote(peer_in);
-	const string peer_out_sql = peer_out.empty() ? "NULL" : SqlQuote(peer_out);
-	const string t_first_sql = t_first_ms > 0 ? std::to_string(t_first_ms) : "NULL";
-	const string t_end_sql = t_end_ms > 0 ? std::to_string(t_end_ms) : "NULL";
-	const string err_sql = error.empty() ? "NULL" : SqlQuote(error);
-	const string sql = StringUtil::Format(
-	    "INSERT INTO %s (qid, attempt, hop, node_id, role, peer_in, peer_out, t0, t_first, t_end, rows, bytes, snapshot, error) "
-	    "VALUES (%s, %d, %d, %s, %s, %s, %s, %lld, %s, %s, %lld, %lld, NULL, %s)",
-	    tbl, SqlQuote(qid), attempt, hop, SqlQuote(nid), SqlQuote(role), peer_in_sql, peer_out_sql,
-	    static_cast<long long>(t0_ms), t_first_sql, t_end_sql, static_cast<long long>(rows),
-	    static_cast<long long>(bytes), err_sql);
-	try {
-		ExecWriteSql(db, state, sql);
-	} catch (...) {
-		// Tracing must not mask query execution results.
+	string nid = node_id_override;
+	if (nid.empty()) {
+		std::lock_guard<std::mutex> guard(state.mu);
+		nid = state.node_id;
 	}
+	MeshTraceRecord rec;
+	rec.qid = qid;
+	rec.attempt = attempt;
+	rec.hop = hop;
+	rec.node_id = std::move(nid);
+	rec.role = role;
+	rec.peer_in = peer_in;
+	rec.peer_out = peer_out;
+	rec.t0 = t0_ms;
+	rec.t_first = t_first_ms;
+	rec.t_end = t_end_ms;
+	rec.rows = rows;
+	rec.bytes = bytes;
+	rec.error = error;
+
+	std::lock_guard<std::mutex> guard(state.trace_mu);
+	rec.rowid = state.next_trace_rowid++;
+	if (state.trace_ring.size() >= kMaxTraceRingEntries) {
+		state.trace_ring.pop_front();
+	}
+	state.trace_ring.push_back(std::move(rec));
+}
+
+vector<MeshTraceRecord> SnapshotTraceLocal(MeshInstanceState &state, const string &qid_filter) {
+	std::lock_guard<std::mutex> guard(state.trace_mu);
+	vector<MeshTraceRecord> out;
+	if (qid_filter.empty()) {
+		out.reserve(state.trace_ring.size());
+		for (const auto &r : state.trace_ring) {
+			out.push_back(r);
+		}
+	} else {
+		for (const auto &r : state.trace_ring) {
+			if (r.qid == qid_filter) {
+				out.push_back(r);
+			}
+		}
+	}
+	return out;
 }
 
 bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
@@ -942,6 +1058,18 @@ void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 }
 
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
+	// OPT-7: Compute live catalog & stats digests BEFORE acquiring state.mu (avoids lock inversion).
+	string live_catalog_digest;
+	string live_stats_digest;
+	try {
+		live_catalog_digest = ComputeLocalCatalogDigest(db, state);
+	} catch (...) {
+	}
+	try {
+		live_stats_digest = ComputeLocalStatsDigest(db, state);
+	} catch (...) {
+	}
+
 	MeshLsaRecord self_lsa;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -964,6 +1092,8 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		self_lsa.epoch = state.epoch;
 		self_lsa.seq = ++state.lsa_seq;
 		self_lsa.links_json = links_arr.dump();
+		self_lsa.catalog_digest = std::move(live_catalog_digest);
+		self_lsa.stats_digest = std::move(live_stats_digest);
 		self_lsa.pubkey = state.identity_pubkey_b64;
 		self_lsa.prev_pubkey = state.prev_identity_pubkey_b64;
 		self_lsa.rotation_sig = state.key_rotation_sig;

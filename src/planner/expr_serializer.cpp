@@ -5,6 +5,7 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/planner/expression/bound_aggregate_expression.hpp"
 #include "duckdb/planner/expression/bound_between_expression.hpp"
+#include "duckdb/planner/expression/bound_case_expression.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
@@ -13,7 +14,97 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 
+#include <cctype>
+
 namespace duckdb {
+
+namespace {
+
+bool IsSafeSqlFunctionIdentifier(const string &name) {
+	if (name.empty()) {
+		return false;
+	}
+	// Reject DuckDB internal-only functions (e.g. __internal_compress_string_*, __internal_decompress_*)
+	if (name.size() >= 2 && name[0] == '_' && name[1] == '_') {
+		return false;
+	}
+	const unsigned char first = static_cast<unsigned char>(name[0]);
+	if (!(std::isalpha(first) || first == '_')) {
+		return false;
+	}
+	for (size_t i = 1; i < name.size(); ++i) {
+		const unsigned char c = static_cast<unsigned char>(name[i]);
+		if (!(std::isalnum(c) || c == '_')) {
+			return false;
+		}
+	}
+	return true;
+}
+
+} // namespace
+
+bool IsVolatileExpression(const Expression &expr) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_FUNCTION: {
+		const auto &fn = expr.Cast<BoundFunctionExpression>();
+		if (fn.Function().GetStability() == FunctionStability::VOLATILE) {
+			return true;
+		}
+		for (const auto &c : fn.GetChildren()) {
+			if (c && IsVolatileExpression(*c)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_AGGREGATE: {
+		const auto &agg = expr.Cast<BoundAggregateExpression>();
+		if (agg.IsVolatile()) {
+			return true;
+		}
+		if (agg.GetFilter() && IsVolatileExpression(*agg.GetFilter())) {
+			return true;
+		}
+		for (const auto &c : agg.GetChildren()) {
+			if (c && IsVolatileExpression(*c)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_CONJUNCTION: {
+		for (const auto &c : expr.Cast<BoundConjunctionExpression>().GetChildren()) {
+			if (c && IsVolatileExpression(*c)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_OPERATOR: {
+		for (const auto &c : expr.Cast<BoundOperatorExpression>().GetChildren()) {
+			if (c && IsVolatileExpression(*c)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	case ExpressionClass::BOUND_CASE: {
+		const auto &ce = expr.Cast<BoundCaseExpression>();
+		for (const auto &chk : ce.CaseChecks()) {
+			if ((chk.when_expr && IsVolatileExpression(*chk.when_expr)) ||
+			    (chk.then_expr && IsVolatileExpression(*chk.then_expr))) {
+				return true;
+			}
+		}
+		if (ce.ElseExpression() && IsVolatileExpression(*ce.ElseExpression())) {
+			return true;
+		}
+		return false;
+	}
+	default:
+		return expr.IsVolatile();
+	}
+}
 
 bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, string &sql_out) {
 	switch (expr.GetExpressionClass()) {
@@ -81,6 +172,22 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			sql_out = "(NOT " + child_sql + ")";
 			return true;
 		}
+		if (etype == ExpressionType::OPERATOR_COALESCE && !children.empty()) {
+			string out = "COALESCE(";
+			for (size_t i = 0; i < children.size(); ++i) {
+				string item;
+				if (!TryDeparseBoundExpr(*children[i], bindings, item)) {
+					return false;
+				}
+				if (i > 0) {
+					out += ", ";
+				}
+				out += item;
+			}
+			out += ")";
+			sql_out = std::move(out);
+			return true;
+		}
 		if ((etype == ExpressionType::COMPARE_IN || etype == ExpressionType::COMPARE_NOT_IN) &&
 		    children.size() >= 2) {
 			string lhs;
@@ -104,8 +211,36 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 		}
 		return false;
 	}
+	case ExpressionClass::BOUND_CASE: {
+		const auto &ce = expr.Cast<BoundCaseExpression>();
+		if (ce.CaseChecks().empty()) {
+			return false;
+		}
+		string out = "(CASE";
+		for (const auto &chk : ce.CaseChecks()) {
+			string when_sql, then_sql;
+			if (!chk.when_expr || !chk.then_expr || !TryDeparseBoundExpr(*chk.when_expr, bindings, when_sql) ||
+			    !TryDeparseBoundExpr(*chk.then_expr, bindings, then_sql)) {
+				return false;
+			}
+			out += " WHEN " + when_sql + " THEN " + then_sql;
+		}
+		if (ce.ElseExpression()) {
+			string else_sql;
+			if (!TryDeparseBoundExpr(*ce.ElseExpression(), bindings, else_sql)) {
+				return false;
+			}
+			out += " ELSE " + else_sql;
+		}
+		out += " END)";
+		sql_out = std::move(out);
+		return true;
+	}
 	case ExpressionClass::BOUND_FUNCTION: {
 		const auto &fn = expr.Cast<BoundFunctionExpression>();
+		if (fn.Function().GetStability() == FunctionStability::VOLATILE) {
+			return false;
+		}
 		if (BoundComparisonExpression::IsComparison(expr)) {
 			string lhs, rhs;
 			if (!TryDeparseBoundExpr(BoundComparisonExpression::Left(fn), bindings, lhs) ||
@@ -175,9 +310,11 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			return true;
 		}
 
-		const string fname = StringUtil::Lower(fn.Function().GetName().GetIdentifierName());
+		const string raw_name = fn.Function().GetName().GetIdentifierName();
+		const string fname = StringUtil::Lower(raw_name);
 		const auto &children = fn.GetChildren();
-		if ((fname == "+" || fname == "-" || fname == "*" || fname == "/" || fname == "||") &&
+		if ((fname == "+" || fname == "-" || fname == "*" || fname == "/" || fname == "||" || fname == "%" ||
+		     fname == "//") &&
 		    children.size() == 2) {
 			string lhs, rhs;
 			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
@@ -213,10 +350,28 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			sql_out = "(" + lhs + " NOT LIKE " + rhs + ")";
 			return true;
 		}
-		if (fname == "mesh_semi_join_collect") {
+		if (fname == "~~*" && children.size() == 2) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
+			    !TryDeparseBoundExpr(*children[1], bindings, rhs)) {
+				return false;
+			}
+			sql_out = "(" + lhs + " ILIKE " + rhs + ")";
+			return true;
+		}
+		if (fname == "!~~*" && children.size() == 2) {
+			string lhs, rhs;
+			if (!TryDeparseBoundExpr(*children[0], bindings, lhs) ||
+			    !TryDeparseBoundExpr(*children[1], bindings, rhs)) {
+				return false;
+			}
+			sql_out = "(" + lhs + " NOT ILIKE " + rhs + ")";
+			return true;
+		}
+		if (fname == "mesh_semi_join_collect" || !IsSafeSqlFunctionIdentifier(raw_name)) {
 			return false;
 		}
-		string out = fn.Function().GetName().GetIdentifierName() + "(";
+		string out = raw_name + "(";
 		for (size_t i = 0; i < children.size(); ++i) {
 			string arg;
 			if (!TryDeparseBoundExpr(*children[i], bindings, arg)) {
@@ -233,24 +388,39 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 	}
 	case ExpressionClass::BOUND_AGGREGATE: {
 		const auto &agg = expr.Cast<BoundAggregateExpression>();
+		if (agg.GetOrderBys() || agg.IsVolatile()) {
+			return false;
+		}
+		string filter_sql;
 		if (agg.GetFilter()) {
-			return false;
+			if (!TryDeparseBoundExpr(*agg.GetFilter(), bindings, filter_sql)) {
+				return false;
+			}
 		}
-		const string fname = StringUtil::Lower(agg.Function().GetName().GetIdentifierName());
+		const string raw_name = agg.Function().GetName().GetIdentifierName();
+		const string fname = StringUtil::Lower(raw_name);
 		const auto &children = agg.GetChildren();
+		string base;
 		if (fname == "count_star" && children.empty()) {
-			sql_out = "COUNT(*)";
-			return true;
-		}
-		if (children.size() != 1) {
+			base = "COUNT(*)";
+		} else if (children.size() == 1) {
+			const string emit_name = (fname == "sum_no_overflow") ? "SUM" : StringUtil::Upper(raw_name);
+			if (!IsSafeSqlFunctionIdentifier(emit_name)) {
+				return false;
+			}
+			string arg;
+			if (!TryDeparseBoundExpr(*children[0], bindings, arg)) {
+				return false;
+			}
+			const string dist = agg.IsDistinct() ? "DISTINCT " : "";
+			base = emit_name + "(" + dist + arg + ")";
+		} else {
 			return false;
 		}
-		string arg;
-		if (!TryDeparseBoundExpr(*children[0], bindings, arg)) {
-			return false;
+		if (!filter_sql.empty()) {
+			base += " FILTER (WHERE " + filter_sql + ")";
 		}
-		const string dist = agg.IsDistinct() ? "DISTINCT " : "";
-		sql_out = StringUtil::Upper(agg.Function().GetName().GetIdentifierName()) + "(" + dist + arg + ")";
+		sql_out = std::move(base);
 		return true;
 	}
 	default:
@@ -291,6 +461,21 @@ bool TrySerializeBoundExprToSql(const Expression &expr, const vector<ColumnIndex
 				}
 			}
 			break;
+		case ExpressionClass::BOUND_CASE: {
+			const auto &ce = e.Cast<BoundCaseExpression>();
+			for (const auto &chk : ce.CaseChecks()) {
+				if (chk.when_expr) {
+					self(self, *chk.when_expr);
+				}
+				if (chk.then_expr) {
+					self(self, *chk.then_expr);
+				}
+			}
+			if (ce.ElseExpression()) {
+				self(self, *ce.ElseExpression());
+			}
+			break;
+		}
 		case ExpressionClass::BOUND_FUNCTION:
 			for (const auto &c : e.Cast<BoundFunctionExpression>().GetChildren()) {
 				if (c) {
@@ -298,13 +483,18 @@ bool TrySerializeBoundExprToSql(const Expression &expr, const vector<ColumnIndex
 				}
 			}
 			break;
-		case ExpressionClass::BOUND_AGGREGATE:
-			for (const auto &c : e.Cast<BoundAggregateExpression>().GetChildren()) {
+		case ExpressionClass::BOUND_AGGREGATE: {
+			const auto &agg = e.Cast<BoundAggregateExpression>();
+			if (agg.GetFilter()) {
+				self(self, *agg.GetFilter());
+			}
+			for (const auto &c : agg.GetChildren()) {
 				if (c) {
 					self(self, *c);
 				}
 			}
 			break;
+		}
 		default:
 			break;
 		}

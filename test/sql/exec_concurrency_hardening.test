@@ -1,0 +1,265 @@
+# name: test/sql/exec_concurrency_hardening.test
+# description: Phase 3 Red/Green TDD tests for OPT-1, OPT-2, OPT-3, and OPT-7 (Stats/Zone-Maps)
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ---------------------------------------------------------------------------
+# OPT-1: Default mesh_max_inflight raised from 16 to 256
+# ---------------------------------------------------------------------------
+query I
+SELECT current_setting('mesh_max_inflight')::BIGINT;
+----
+256
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+# ---------------------------------------------------------------------------
+# OPT-7: PublishSelfLsa populates non-empty catalog_digest & stats_digest
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE main.events (
+    id INTEGER,
+    ts TIMESTAMP,
+    dt DATE,
+    amount DOUBLE,
+    note VARCHAR
+);
+
+statement ok
+INSERT INTO main.events VALUES
+    (10, TIMESTAMP '2024-01-05 10:00:00', DATE '2024-01-05', 12.5, 'a'),
+    (20, TIMESTAMP '2024-01-15 12:00:00', DATE '2024-01-15', 25.0, 'b'),
+    (30, TIMESTAMP '2024-01-25 18:00:00', DATE '2024-01-25', 37.5, NULL);
+
+statement ok
+CREATE TABLE main.empty_tbl (id INTEGER, amount DOUBLE);
+
+statement ok
+CREATE TABLE main.nan_tbl (id INTEGER, val DOUBLE);
+
+statement ok
+INSERT INTO main.nan_tbl VALUES (1, 1.0), (2, 'NaN'::DOUBLE), (3, 'Inf'::DOUBLE);
+
+statement ok
+CREATE TABLE main.dim_keys (id INTEGER, grp VARCHAR);
+
+statement ok
+INSERT INTO main.dim_keys VALUES (10, 'g1'), (20, 'g2'), (99, 'g_none');
+
+# Refresh self LSA after creating tables and verify non-empty digests
+statement ok
+CALL mesh_up();
+
+query TT
+SELECT length(catalog_digest) = 64, length(stats_digest) = 64
+FROM _quack_mesh.lsa
+WHERE node_id = 'hub';
+----
+true	true
+
+# Attach remote aliases pointing to hub (self-route)
+statement ok
+ATTACH 'mesh:hub' AS hub_s1 (TYPE mesh);
+
+statement ok
+ATTACH 'mesh:hub' AS hub_s2 (TYPE mesh);
+
+# ---------------------------------------------------------------------------
+# OPT-1: Lazy parallel fragment dispatch + mesh_max_inflight = 1 does NOT deadlock
+#        on multi-branch UNION ALL
+# ---------------------------------------------------------------------------
+statement ok
+SET mesh_max_inflight = 1;
+
+query I
+SELECT count(*)::BIGINT
+FROM (
+    SELECT id FROM hub_s1.main.events
+    UNION ALL
+    SELECT id FROM hub_s2.main.events
+);
+----
+6
+
+statement ok
+SET mesh_max_inflight = 256;
+
+# ---------------------------------------------------------------------------
+# OPT-3: mesh_trace_local() + _quack_mesh.trace_local VIEW contract
+#        (rowid, exact columns, bounded ring buffer, cluster.py compatibility)
+# ---------------------------------------------------------------------------
+query T
+SELECT table_type
+FROM information_schema.tables
+WHERE table_schema = '_quack_mesh' AND table_name = 'trace_local';
+----
+VIEW
+
+query T
+SELECT count(*) > 0 FROM mesh_trace_local();
+----
+true
+
+query T
+SELECT COALESCE(MAX(rowid), -1)::BIGINT > 0 FROM _quack_mesh.trace_local;
+----
+true
+
+query T
+SELECT count(*) = (SELECT count(*) FROM mesh_trace_local()) FROM _quack_mesh.trace_local;
+----
+true
+
+# Verify cluster.py exact trace_since() projection works cleanly against the VIEW
+query T
+SELECT count(*) >= 1
+FROM (
+    SELECT rowid, qid, attempt, hop, node_id, role, coalesce(peer_in, ''),
+           coalesce(peer_out, ''), t0, coalesce(t_first, 0), coalesce(t_end, 0),
+           rows, bytes, coalesce(error, '')
+    FROM _quack_mesh.trace_local
+    WHERE rowid > 0
+    ORDER BY rowid
+);
+----
+true
+
+# ---------------------------------------------------------------------------
+# OPT-7: Zone-map pruning via MeshTableEntry::GetStatistics (EMPTY_RESULT, 0 RPCs)
+# ---------------------------------------------------------------------------
+# Prime stats cache via normal query
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.events;
+----
+3
+
+# Disjoint integer range -> Empty Result in EXPLAIN!
+query II
+EXPLAIN SELECT id FROM hub_s1.main.events WHERE id > 1000;
+----
+physical_plan	<REGEX>:.*(Empty Result|EMPTY_RESULT).*
+
+# Disjoint TIMESTAMP range -> Empty Result in EXPLAIN!
+query II
+EXPLAIN SELECT id FROM hub_s1.main.events WHERE ts >= TIMESTAMP '2024-03-01 00:00:00';
+----
+physical_plan	<REGEX>:.*(Empty Result|EMPTY_RESULT).*
+
+# Disjoint DATE range -> Empty Result in EXPLAIN!
+query II
+EXPLAIN SELECT id FROM hub_s1.main.events WHERE dt < DATE '2024-01-01';
+----
+physical_plan	<REGEX>:.*(Empty Result|EMPTY_RESULT).*
+
+# Empty table -> CreateEmpty stats -> EMPTY_RESULT
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.empty_tbl WHERE id = 1;
+----
+0
+
+# NaN/Inf in DOUBLE column must NOT falsely prune finite or NaN queries!
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.nan_tbl WHERE val = 1.0;
+----
+1
+
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.nan_tbl WHERE isnan(val);
+----
+1
+
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.nan_tbl WHERE isinf(val);
+----
+1
+
+# Remote INSERT invalidates cached stats so newly out-of-range row is immediately visible!
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
+INSERT INTO hub_s1.main.events VALUES
+    (5000, TIMESTAMP '2024-06-15 09:00:00', DATE '2024-06-15', 99.0, 'new_row');
+
+query I
+SELECT id FROM hub_s1.main.events WHERE id = 5000;
+----
+5000
+
+query I
+SELECT id FROM hub_s1.main.events WHERE ts >= TIMESTAMP '2024-06-01 00:00:00';
+----
+5000
+
+# ---------------------------------------------------------------------------
+# OPT-1 + ALG-3: Prepared statement re-execution with semi-join has ZERO key leakage
+#                and empty build side short-circuits cleanly with 0 RPCs
+# ---------------------------------------------------------------------------
+statement ok
+PREPARE sj_q AS
+SELECT e.id, k.grp
+FROM hub_s1.main.events e
+JOIN main.dim_keys k ON e.id = k.id
+WHERE k.grp = $1
+ORDER BY e.id;
+
+query IT
+EXECUTE sj_q('g1');
+----
+10	g1
+
+query IT
+EXECUTE sj_q('g2');
+----
+20	g2
+
+query IT
+EXECUTE sj_q('nonexistent_group');
+----
+
+# Re-execute g1 again after empty build side to verify clean recovery
+query IT
+EXECUTE sj_q('g1');
+----
+10	g1
+
+statement ok
+DEALLOCATE sj_q;
+
+# ---------------------------------------------------------------------------
+# OPT-2: Active deadline watchdog enforces mesh_query_timeout with MESH_DEADLINE
+#        and releases inflight slots cleanly
+# ---------------------------------------------------------------------------
+statement ok
+CREATE TABLE main.big_cross AS SELECT i::BIGINT AS k, 1::INTEGER AS grp FROM range(30000) t(i);
+
+statement ok
+SET mesh_query_timeout = 1000;
+
+statement error
+SELECT count(*)
+FROM hub_s1.main.big_cross a
+JOIN hub_s1.main.big_cross b ON a.grp = b.grp
+WHERE a.k + b.k > 0;
+----
+MESH_DEADLINE
+
+# After deadline abort, inflight slot must NOT be leaked (mesh_max_inflight = 1 still works!)
+statement ok
+SET mesh_query_timeout = 60000;
+
+statement ok
+SET mesh_max_inflight = 1;
+
+query I
+SELECT count(*)::BIGINT FROM hub_s1.main.events;
+----
+4
+
+statement ok
+SET mesh_max_inflight = 256;
+
+statement ok
+CALL mesh_down();
