@@ -70,10 +70,19 @@ struct MeshWatchdogEntry {
 	std::shared_ptr<std::atomic<bool>> triggered;
 };
 
+struct MeshKeyRotationProof {
+	string prev_pubkey;
+	string new_pubkey;
+	string rotation_sig;
+};
+
+inline constexpr size_t kMaxKeyRotationHistory = 8;
+
 struct MeshPeerLink {
 	string peer_id;
 	string uri;
 	string pubkey;
+	string prev_pubkey;
 	string secret_name;
 	string state = "UP";
 	string inbound_token;
@@ -125,6 +134,7 @@ struct MeshLsaRecord {
 	string prev_pubkey;
 	string sig;
 	string rotation_sig;
+	vector<MeshKeyRotationProof> rotation_chain;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
 };
@@ -205,10 +215,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::atomic<bool> has_lazy_discovery{false};
 
 	std::shared_ptr<const quack_mesh::Ed25519KeyPair> identity_keys;
+	vector<std::shared_ptr<const quack_mesh::Ed25519KeyPair>> prev_identity_keys_history;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
 	int64_t key_rotated_at_ms = 0;
 	string key_rotation_sig;
+	vector<MeshKeyRotationProof> key_rotation_chain;
 	string identity_fingerprint;
 
 	std::unordered_map<string, MeshPeerLink> links;
@@ -233,6 +245,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	DatabaseInstance *owner_db = nullptr;
 	std::thread gossip_thread;
 	std::atomic<bool> stop_gossip{false};
+	std::atomic<uint64_t> gossip_wake_epoch{0};
 	std::mutex gossip_cv_mu;
 	std::condition_variable gossip_cv;
 
@@ -330,8 +343,35 @@ void PersistInviteSecret(ClientContext &context, MeshInstanceState &state, const
 void PersistPendingSecret(ClientContext &context, MeshInstanceState &state, const MeshPendingPeer &pending);
 void PersistClusterTokenSecret(ClientContext &context, MeshInstanceState &state);
 
+struct MeshPersistedConfigPreview {
+	string node_id;
+	string listen;
+	string advertise;
+	string auth_mode = "mesh_key";
+	bool disable_ssl = true;
+	string ssl_cert_file;
+	string ssl_key_file;
+	string ssl_ca_file;
+	int64_t pull_interval_ms = 5000;
+	string dns_domain;
+	uint16_t dns_port = 9494;
+	string dns_trust = "auto";
+	bool dns_srv = false;
+	string dns_srv_name;
+	string tunnel_secret;
+	string tunnel_tag = "tag:quack-tunnel";
+	uint16_t tunnel_port = 9494;
+	int32_t tunnel_remote_port = -1;
+	bool mdns_enabled = false;
+	string cluster_token;
+};
+
+/// Read-only peek of `_quack_mesh.config` in `catalog_name` without mutating `state`.
+bool PeekPersistedConfig(ClientContext &context, const string &catalog_name, MeshPersistedConfigPreview &out);
+
 /// SQL table persistence helpers (serialized via state.db_write_mu).
 void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t created_at_ms);
+void ClearConfigRow(DatabaseInstance &db, MeshInstanceState &state);
 void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
 void UpdateLinkMetricsRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPeerLink &link);
 void DeleteLinkRow(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
@@ -430,5 +470,6 @@ bool HasAnyLazyDiscovery(const MeshInstanceState &state);
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);
 void StopBackgroundGossipAgent(MeshInstanceState &state);
+void WakeBackgroundGossipAgent(MeshInstanceState &state);
 
 } // namespace duckdb
