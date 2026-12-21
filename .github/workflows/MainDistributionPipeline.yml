@@ -25,4 +25,4 @@ jobs:
       ci_tools_version: v2.0-cyanoptera
       reduced_ci_mode: disabled
       extension_name: quack_mesh
-      exclude_archs: 'windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
+      exclude_archs: 'windows_amd64;windows_amd64_rtools;windows_amd64_mingw;wasm_mvp;wasm_eh;wasm_threads'
