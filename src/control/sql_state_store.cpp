@@ -232,6 +232,7 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 
 MeshInstanceState::~MeshInstanceState() {
 	StopDeadlineWatchdog(*this);
+	CloseAllOwnerTxs(*this);
 	StopBackgroundGossipAgent(*this);
 	ShutdownTransportPool(*this);
 	StopMdnsService(*this);

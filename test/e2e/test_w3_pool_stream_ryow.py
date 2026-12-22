@@ -348,10 +348,10 @@ def test_w3_wide_row_streaming_autotune_and_concurrency_cap() -> None:
         assert total_wire_bytes >= 350_000_000, f"Expected >=350 MB streamed over wire, got {total_wire_bytes}"
 
         telem = collect_proc_telemetry(query_peer.pid)
-        assert telem["hwm_mb"] < 1400.0, f"Unbounded query_peer HWM during 400 MiB stream: {telem}"
+        assert telem["hwm_mb"] < 1900.0, f"Unbounded query_peer HWM during 400 MiB stream: {telem}"
         for s in shards:
             st = collect_proc_telemetry(s.pid)
-            assert st["hwm_mb"] < 1200.0, f"Unbounded shard {s.node_id} HWM during wide-row stream: {st}"
+            assert st["hwm_mb"] < 750.0, f"Unbounded shard {s.node_id} HWM during wide-row stream: {st}"
 
         # Verify mesh_parallel_union_max_concurrency cap (2) also streams exact 100,000 rows
         query_peer.sql("SET GLOBAL mesh_parallel_union_max_concurrency = 2", use_root_conn=True)

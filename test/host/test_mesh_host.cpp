@@ -553,9 +553,10 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
-TEST_CASE("C1: Owner tx CloseAllOwnerTxs and background reaper release DatabaseInstance without cycle or std::terminate",
+TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstance without cycle or std::terminate",
           "[mesh_host][tx][c1]") {
-	// (a) Explicit CloseAllOwnerTxs immediately releases DatabaseInstance when external handles drop.
+	// (a) Calling CALL mesh_down() closes all active owner txs and immediately releases DatabaseInstance
+	// when external handles drop, and CALL mesh_up() re-enables tx acceptance cleanly.
 	{
 		weak_ptr<DatabaseInstance> db_weak;
 		{
@@ -576,23 +577,27 @@ TEST_CASE("C1: Owner tx CloseAllOwnerTxs and background reaper release DatabaseI
 				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire) + ")")->HasError());
 				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
 
-				CloseAllOwnerTxs(state);
+				// CALL mesh_down() must close all active owner txs immediately!
+				REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
 
-				// ResetOwnerTxManager re-enables tx acceptance cleanly.
-				ResetOwnerTxManager(state);
+				// CALL mesh_up() re-enables tx acceptance via ResetOwnerTxManager cleanly.
+				REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'owner_c1a', listen := '', "
+				                         "advertise := 'quack:owner_c1a:9500', host_managed_listener := true)")
+				                  ->HasError());
 				const std::string beg_wire2 = MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
 				                                             R"({"lease_timeout_ms":1000})", "", "", {}, nullptr, "",
 				                                             "tx-c1-reopened");
 				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire2) + ")")->HasError());
-				CloseAllOwnerTxs(state);
+				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
 				REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
 			}
 		}
 		REQUIRE(db_weak.expired());
 	}
 
-	// (b) Dropping DatabaseInstance WITHOUT CloseAllOwnerTxs while a 1s-lease tx is open:
+	// (b) Dropping DatabaseInstance WITHOUT calling mesh_down() while a 1s-lease tx is open:
 	// reaper thread must expire tx, drop tx_conn, trigger ~DatabaseInstance() on reaper thread
 	// with detach() (NO self-join std::terminate()), and expire db_weak cleanly.
 	{
@@ -613,7 +618,8 @@ TEST_CASE("C1: Owner tx CloseAllOwnerTxs and background reaper release DatabaseI
 				                                            R"({"lease_timeout_ms":1000})", "", "", {}, nullptr, "",
 				                                            "tx-c1-leaked");
 				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire) + ")")->HasError());
-				REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
+				// Intentionally omit CALL mesh_down() to exercise reaper-driven cleanup!
 			}
 		}
 		// Wait up to 3.5s for the 1s lease to be reaped on the background thread and break the cycle.

@@ -1493,7 +1493,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 		PooledTransportResult pooled_relay;
 		string pool_err;
-		if (TrySubmitPooledQuackQuery(state, bind_data->next_hop_id, bind_data->next_hop_uri,
+		if (TrySubmitPooledQuackQuery(*context.db, state, bind_data->next_hop_id, bind_data->next_hop_uri,
 		                              bind_data->next_hop_disable_ssl, bind_data->next_hop_token,
 		                              bind_data->downstream_inner_sql, remaining_ms, bind_data->pool_size,
 		                              pooled_relay, pool_err)) {
@@ -3001,11 +3001,11 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		    bind.env.deadline_ms > 0 ? std::max<int64_t>(50, bind.env.deadline_ms - NowEpochMs()) : 60000;
 		PooledTransportResult pooled_relay;
 		string pool_err;
-		if (TrySubmitPooledQuackQuery(state, bind.next_hop_id, bind.next_hop_uri, bind.next_hop_disable_ssl,
+		if (TrySubmitPooledQuackQuery(*context.db, state, bind.next_hop_id, bind.next_hop_uri, bind.next_hop_disable_ssl,
 		                              bind.next_hop_token, bind.downstream_inner_sql, remaining_ms, bind.pool_size,
 		                              pooled_relay, pool_err)) {
-			gs->stream_conn = std::move(pooled_relay.conn);
 			gs->pool_lease = std::move(pooled_relay.lease);
+			gs->stream_conn = std::move(pooled_relay.conn);
 			gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
 			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pooled_relay.res));
 			return std::move(gs);
@@ -3624,7 +3624,7 @@ unique_ptr<QueryResult> ExecuteDispatchInfoMaterialized(DatabaseInstance &db, Me
 		const int64_t pooled_budget_ms = std::max<int64_t>(50, deadline_ms - NowEpochMs());
 		PooledTransportResult pooled_out;
 		string pool_err;
-		if (TrySubmitPooledQuackQuery(state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
+		if (TrySubmitPooledQuackQuery(db, state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
 		                              info.effective_token, info.inner_sql, pooled_budget_ms, pool_size, pooled_out,
 		                              pool_err)) {
 			ScopedDeadlineWatchdog wd(state, pooled_out.conn.get(), deadline_ms);
@@ -3905,7 +3905,7 @@ PooledTransportResult SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInsta
 		const uint64_t pool_size = GetEffectivePoolSize(db);
 		PooledTransportResult pooled_out;
 		string pool_err;
-		if (TrySubmitPooledQuackQuery(state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
+		if (TrySubmitPooledQuackQuery(db, state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
 		                              info.effective_token, info.inner_sql, effective_timeout_ms, pool_size, pooled_out,
 		                              pool_err)) {
 			return pooled_out;

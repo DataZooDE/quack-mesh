@@ -1291,6 +1291,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			std::lock_guard<std::mutex> guard(state.mu);
 			state.owner_db = context.db.get();
 		}
+		ResetOwnerTxManager(state);
 		state.state_catalog = target_catalog;
 		state.state_in_memory = target_in_memory;
 		const bool loaded = has_persisted ? LoadStateFromSql(context, state) : false;
@@ -1515,6 +1516,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		StartBackgroundGossipAgent(*context.db, state);
 	} catch (...) {
 		if (is_fresh_bootstrap) {
+			CloseAllOwnerTxs(state);
 			ShutdownTransportPool(state);
 			StopMdnsService(state);
 			CloseAllManagedTunnels(*context.db, state);
@@ -1577,6 +1579,7 @@ unique_ptr<FunctionData> MeshDownBind(ClientContext &, TableFunctionBindInput &i
 
 unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableFunctionInitInput &) {
 	auto &state = GetMeshState(context);
+	CloseAllOwnerTxs(state);
 	StopBackgroundGossipAgent(state);
 	StopMdnsService(state);
 	ShutdownTransportPool(state);
