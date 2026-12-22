@@ -7,6 +7,7 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/transport_pool.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
@@ -241,10 +242,12 @@ bool ExtractMeshExecWireArg(const string &query_string, string &wire_out) {
 bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const string &query) {
 	MeshAuthSession session;
 	string self_id;
+	string auth_mode;
 	bool session_valid = false;
 	{
 		std::lock_guard<std::mutex> guard(mesh.mu);
 		self_id = mesh.node_id;
+		auth_mode = mesh.auth_mode;
 		auto it = mesh.auth_sessions.find(sid);
 		if (it != mesh.auth_sessions.end()) {
 			session = it->second;
@@ -260,6 +263,14 @@ bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const st
 	}
 	if (!session_valid) {
 		return false;
+	}
+
+	// Feature B: Allow ONLY the 2 exact read-only `ATTACH (TYPE quack)` catalog-introspection queries
+	// for authenticated LINK or CLUSTER sessions when auth_mode != 'quack_oauth'.
+	if (auth_mode != "quack_oauth" &&
+	    (session.kind == MeshAuthSession::Kind::LINK || session.kind == MeshAuthSession::Kind::CLUSTER) &&
+	    quack_mesh::IsAllowedQuackAttachIntrospectionQuery(query)) {
+		return true;
 	}
 
 	string wire;
@@ -324,12 +335,53 @@ void EnsureQuackExtensionLoaded(DatabaseInstance &db) {
 	}
 }
 
+void ApplyQuackStreamingTuning(ClientContext &context, MeshInstanceState &state) {
+	if (Settings::Get<LockConfigurationSetting>(*context.db)) {
+		return;
+	}
+	if (!GetMeshConfigBool(context, "mesh_tune_quack_streaming", true)) {
+		return;
+	}
+	auto &db_config = DBConfig::GetConfig(*context.db);
+	vector<std::pair<const char *, uint64_t>> to_apply;
+	for (const auto &spec : quack_mesh::kQuackStreamingTuningSpecs) {
+		ExtensionOption ext_opt;
+		if (!db_config.TryGetExtensionOption(Identifier(spec.name), ext_opt)) {
+			continue;
+		}
+		Value cur_val;
+		if (!context.TryGetCurrentSetting(Identifier(spec.name), cur_val) || cur_val.IsNull()) {
+			continue;
+		}
+		try {
+			const uint64_t cur_u64 = cur_val.DefaultCastAs(LogicalType::UBIGINT).GetValue<uint64_t>();
+			if (cur_u64 == spec.factory_default) {
+				to_apply.emplace_back(spec.name, spec.tuned_value);
+			}
+		} catch (...) {
+		}
+	}
+	if (to_apply.empty()) {
+		return;
+	}
+	Connection tune_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, tune_conn);
+	for (const auto &kv : to_apply) {
+		try {
+			tune_conn.Query(StringUtil::Format("SET GLOBAL %s = %llu", kv.first,
+			                                   static_cast<unsigned long long>(kv.second)));
+		} catch (...) {
+		}
+	}
+}
+
 void StartQuackListener(ClientContext &context, MeshInstanceState &state, const string &ssl_cert_file,
                         const string &ssl_key_file) {
 	if (state.host_managed_listener || state.listen.empty() || state.serving) {
 		return;
 	}
 	EnsureQuackExtensionLoaded(*context.db);
+	ApplyQuackStreamingTuning(context, state);
 
 	Connection conn(*context.db);
 	InvokeMeshHostConnectionMarker(state, conn);
@@ -1446,10 +1498,12 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			}
 		}
 
+		ApplyQuackStreamingTuning(context, state);
 		SyncAttachedPeerCatalogs(*context.db, state);
 		StartBackgroundGossipAgent(*context.db, state);
 	} catch (...) {
 		if (is_fresh_bootstrap) {
+			ShutdownTransportPool(state);
 			StopMdnsService(state);
 			CloseAllManagedTunnels(*context.db, state);
 			if (!state.host_managed_listener) {
@@ -1513,6 +1567,7 @@ unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableF
 	auto &state = GetMeshState(context);
 	StopBackgroundGossipAgent(state);
 	StopMdnsService(state);
+	ShutdownTransportPool(state);
 	CloseAllManagedTunnels(*context.db, state);
 	if (!state.host_managed_listener) {
 		StopQuackListener(*context.db, state);
@@ -1738,6 +1793,7 @@ unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, Tab
 	PersistPendingRow(*context.db, state, approved);
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
+	EvictTransportPoolPeer(state, link.peer_id);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
 	StartBackgroundGossipAgent(*context.db, state);
@@ -1861,6 +1917,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	}
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
+	EvictTransportPoolPeer(state, link.peer_id);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
 	StartBackgroundGossipAgent(*context.db, state);
@@ -1914,6 +1971,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, Ta
 	if (drop_tunnel_id >= 0) {
 		CloseManagedTunnel(*context.db, state, drop_tunnel_id);
 	}
+	EvictTransportPoolPeer(state, peer_id);
 	DeletePeerSecrets(context, state, peer_id);
 	DeleteLinkRow(*context.db, state, peer_id);
 	PublishSelfLsa(*context.db, state);
@@ -1993,6 +2051,7 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	if (revoke_tunnel_id >= 0) {
 		CloseManagedTunnel(*context.db, state, revoke_tunnel_id);
 	}
+	EvictTransportPoolPeer(state, target_id);
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);
 	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);

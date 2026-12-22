@@ -47,6 +47,7 @@ set(EXTENSION_SOURCES
     src/exec/mesh_exec.cpp
     src/exec/mesh_catalog_digest.cpp
     src/exec/quack_transport.cpp
+    src/exec/transport_pool.cpp
     src/auth/mesh_auth_bridge.cpp
     src/planner/expr_serializer.cpp
     src/planner/mesh_optimizer.cpp
@@ -94,6 +95,7 @@ if(QUACK_MESH_BUILD_TESTS)
             test/unit/test_mdns_sd.cpp
             test/unit/test_tunnel_spec.cpp
             test/unit/test_reconcile_plan.cpp
+            test/unit/test_transport_pool.cpp
         )
         target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
         target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)

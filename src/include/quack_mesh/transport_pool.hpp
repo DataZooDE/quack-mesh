@@ -1,0 +1,368 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace quack_mesh {
+
+struct QuackStreamingSettingSpec {
+	const char *name;
+	uint64_t factory_default;
+	uint64_t tuned_value;
+};
+
+/// Factory-default -> wide-row-streaming tuned `quack` settings applied in `mesh_up`
+/// ONLY when the current value still equals `factory_default` and configuration is unlocked.
+inline constexpr std::array<QuackStreamingSettingSpec, 4> kQuackStreamingTuningSpecs = {{
+    {"quack_prepare_inline_rows", 24576ULL, 1024ULL},
+    {"quack_target_batch_bytes", 33554432ULL, 4194304ULL},
+    {"quack_server_stream_buffer_bytes", 268435456ULL, 33554432ULL},
+    {"quack_fetch_read_ahead", 0ULL, 2ULL},
+}};
+
+/// Collapses runs of ASCII whitespace to single spaces, trims ends, and strips optional
+/// spaces immediately inside '(' and ')'. Rejects embedded NUL by returning empty string.
+inline std::string NormalizeSqlWhitespace(const std::string &sql) {
+	if (sql.empty() || sql.find('\0') != std::string::npos) {
+		return {};
+	}
+	std::string collapsed;
+	collapsed.reserve(sql.size());
+	bool in_ws = true;
+	for (unsigned char ch : sql) {
+		const bool is_ws = (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f');
+		if (is_ws) {
+			if (!in_ws) {
+				collapsed.push_back(' ');
+				in_ws = true;
+			}
+		} else {
+			collapsed.push_back(static_cast<char>(ch));
+			in_ws = false;
+		}
+	}
+	while (!collapsed.empty() && collapsed.back() == ' ') {
+		collapsed.pop_back();
+	}
+	std::string out;
+	out.reserve(collapsed.size());
+	for (size_t i = 0; i < collapsed.size(); ++i) {
+		const char c = collapsed[i];
+		if (c == ' ') {
+			if (!out.empty() && out.back() == '(') {
+				continue;
+			}
+			if (i + 1 < collapsed.size() && collapsed[i + 1] == ')') {
+				continue;
+			}
+		}
+		out.push_back(c);
+	}
+	return out;
+}
+
+/// Exact-match (whitespace-normalized) allowlist for the 2 read-only catalog-introspection
+/// queries issued by `ATTACH ... (TYPE quack)`. Rejects all other SQL, semicolons, comments,
+/// extra clauses, and NUL bytes.
+inline bool IsAllowedQuackAttachIntrospectionQuery(const std::string &sql) {
+	static const std::string kSchemaTreeQuery =
+	    "WITH RECURSIVE schema_tree AS ("
+	    "SELECT oid, database_name, [schema_name] AS schema_path "
+	    "FROM duckdb_schemas() "
+	    "WHERE parent_schema_oid IS NULL "
+	    "UNION ALL "
+	    "SELECT nested.oid, nested.database_name, list_append(parent.schema_path, nested.schema_name) "
+	    "FROM duckdb_schemas() nested "
+	    "JOIN schema_tree parent ON nested.parent_schema_oid = parent.oid"
+	    ") "
+	    "SELECT oid, database_name, schema_path, current_database() "
+	    "FROM schema_tree "
+	    "WHERE database_name NOT IN ('system', 'temp') "
+	    "ORDER BY (database_name = current_database()) DESC, database_name, length(schema_path), schema_path";
+
+	static const std::string kTablesViewsQuery =
+	    "SELECT schema_oid, sql, 'table' "
+	    "FROM duckdb_tables() "
+	    "UNION ALL "
+	    "SELECT schema_oid, view_name, 'view' "
+	    "FROM duckdb_views()";
+
+	const std::string norm = NormalizeSqlWhitespace(sql);
+	if (norm.empty()) {
+		return false;
+	}
+	return norm == kSchemaTreeQuery || norm == kTablesViewsQuery;
+}
+
+/// Pure thread-safe per-peer slot lease tracker enforcing the 1-active-query-per-catalog invariant.
+struct PoolSlotRecord {
+	uint64_t slot_id = 0;
+	std::string peer_id;
+	std::string catalog_name;
+	std::string secret_name;
+	std::string uri;
+	bool disable_ssl = true;
+	std::string token;
+	bool attached = false;
+	bool in_use = false;
+	bool unhealthy = false;
+	bool retired = false;
+};
+
+struct AcquiredSlot {
+	std::shared_ptr<PoolSlotRecord> slot;
+	bool needs_detach_before_attach = false;
+	bool needs_attach = false;
+};
+
+class PeerSlotTable {
+public:
+	static constexpr size_t kMaxSlotsPerPeer = 64;
+
+	bool Acquire(const std::string &peer_id, const std::string &uri, bool disable_ssl, const std::string &token,
+	             uint64_t pool_size, AcquiredSlot &out) {
+		out = AcquiredSlot{};
+		if (pool_size == 0 || peer_id.empty() || uri.empty()) {
+			return false;
+		}
+		const size_t cap = std::min<size_t>(static_cast<size_t>(pool_size), kMaxSlotsPerPeer);
+		std::lock_guard<std::mutex> guard(mu_);
+		if (shutdown_) {
+			return false;
+		}
+		auto &slots = peers_[peer_id];
+		size_t active_for_peer = 0;
+		for (const auto &s : slots) {
+			if (s->in_use && !s->retired) {
+				++active_for_peer;
+			}
+		}
+		if (active_for_peer >= cap) {
+			return false;
+		}
+
+		// Pass 1: prefer an already-attached, healthy idle slot matching (uri, disable_ssl, token).
+		for (auto &s : slots) {
+			if (!s->in_use && !s->retired && s->attached && !s->unhealthy && s->uri == uri &&
+			    s->disable_ssl == disable_ssl && s->token == token) {
+				s->in_use = true;
+				++active_leases_;
+				out.slot = s;
+				out.needs_detach_before_attach = false;
+				out.needs_attach = false;
+				return true;
+			}
+		}
+
+		// Pass 2: reuse any other idle slot (unattached, unhealthy, or stale endpoint/token).
+		for (auto &s : slots) {
+			if (!s->in_use && !s->retired) {
+				s->in_use = true;
+				s->unhealthy = false;
+				++active_leases_;
+				out.slot = s;
+				out.needs_detach_before_attach = s->attached;
+				out.needs_attach = true;
+				return true;
+			}
+		}
+
+		// Pass 3: lazily allocate a new slot up to `cap`.
+		if (slots.size() >= cap) {
+			return false;
+		}
+		auto rec = std::make_shared<PoolSlotRecord>();
+		rec->slot_id = next_slot_id_++;
+		rec->peer_id = peer_id;
+		rec->catalog_name = "__qm_p_" + std::to_string(rec->slot_id);
+		rec->secret_name = "__qm_s_" + std::to_string(rec->slot_id);
+		rec->in_use = true;
+		slots.push_back(rec);
+		++active_leases_;
+		out.slot = std::move(rec);
+		out.needs_detach_before_attach = false;
+		out.needs_attach = true;
+		return true;
+	}
+
+	void MarkAttached(const std::shared_ptr<PoolSlotRecord> &slot, const std::string &uri, bool disable_ssl,
+	                  const std::string &token) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		slot->uri = uri;
+		slot->disable_ssl = disable_ssl;
+		slot->token = token;
+		slot->attached = true;
+		slot->unhealthy = false;
+	}
+
+	void MarkDetached(const std::shared_ptr<PoolSlotRecord> &slot) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		slot->attached = false;
+	}
+
+	/// Two-phase release: keeps `slot->in_use = true` while caller detaches an unhealthy/retired catalog
+	/// so no other thread can race onto the same catalog during `DETACH`.
+	bool PrepareRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool mark_unhealthy) {
+		if (!slot) {
+			return false;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		if (mark_unhealthy) {
+			slot->unhealthy = true;
+		}
+		return (slot->unhealthy || slot->retired) && slot->attached;
+	}
+
+	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		if (detached) {
+			slot->attached = false;
+		}
+		if (slot->in_use) {
+			slot->in_use = false;
+			if (active_leases_ > 0) {
+				--active_leases_;
+			}
+		}
+	}
+
+	/// Retires all slots for `peer_id`. Returns idle attached slots to detach immediately;
+	/// in-use slots stay marked `retired` and detach themselves in `PrepareRelease`.
+	std::vector<std::shared_ptr<PoolSlotRecord>> EvictPeer(const std::string &peer_id) {
+		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
+		std::lock_guard<std::mutex> guard(mu_);
+		auto it = peers_.find(peer_id);
+		if (it == peers_.end()) {
+			return to_detach;
+		}
+		for (auto &s : it->second) {
+			s->retired = true;
+			if (!s->in_use && s->attached) {
+				to_detach.push_back(s);
+			}
+		}
+		peers_.erase(it);
+		return to_detach;
+	}
+
+	/// Retires all slots across all peers and refuses future acquires. Returns idle attached slots to detach.
+	std::vector<std::shared_ptr<PoolSlotRecord>> Shutdown() {
+		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
+		std::lock_guard<std::mutex> guard(mu_);
+		shutdown_ = true;
+		for (auto &kv : peers_) {
+			for (auto &s : kv.second) {
+				s->retired = true;
+				if (!s->in_use && s->attached) {
+					to_detach.push_back(s);
+				}
+			}
+		}
+		peers_.clear();
+		return to_detach;
+	}
+
+	size_t ActiveLeaseCount() const {
+		std::lock_guard<std::mutex> guard(mu_);
+		return active_leases_;
+	}
+
+private:
+	mutable std::mutex mu_;
+	uint64_t next_slot_id_ = 1;
+	size_t active_leases_ = 0;
+	bool shutdown_ = false;
+	std::unordered_map<std::string, std::vector<std::shared_ptr<PoolSlotRecord>>> peers_;
+};
+
+} // namespace quack_mesh
+
+#if __has_include("duckdb/main/connection.hpp")
+
+#include "duckdb/common/string.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_result.hpp"
+
+namespace duckdb {
+
+struct MeshInstanceState;
+
+/// Holds a live pooled query execution on a hidden `ATTACH ... (TYPE quack)` catalog.
+/// Destruction order is strictly `res` -> `conn` -> `lease` so the slot is never returned
+/// to the pool (and the hidden `DuckDB` instance is never destroyed) while `res` or `conn` is live.
+/// Callers that unpack `conn`, `res`, `lease` into their own state struct MUST destroy `res` and `conn`
+/// BEFORE dropping `lease`.
+struct PooledTransportResult {
+	unique_ptr<Connection> conn;
+	unique_ptr<QueryResult> res;
+	std::shared_ptr<void> lease;
+
+	PooledTransportResult() = default;
+	PooledTransportResult(PooledTransportResult &&) noexcept = default;
+	PooledTransportResult &operator=(PooledTransportResult &&other) noexcept {
+		if (this != &other) {
+			Reset();
+			conn = std::move(other.conn);
+			res = std::move(other.res);
+			lease = std::move(other.lease);
+		}
+		return *this;
+	}
+	PooledTransportResult(const PooledTransportResult &) = delete;
+	PooledTransportResult &operator=(const PooledTransportResult &) = delete;
+
+	void Reset() noexcept {
+		res.reset();
+		conn.reset();
+		lease.reset();
+	}
+
+	~PooledTransportResult() {
+		Reset();
+	}
+};
+
+/// Attempts to submit `inner_sql` over a pooled persistent TCP keep-alive `quack` catalog for `peer_id`.
+///
+/// 3-way contract:
+/// - Returns `true` (`out.conn != nullptr && out.res != nullptr`, `err_out.empty()`):
+///   Query submitted cleanly via pooled slot; stream from `out.res` and keep `out.lease` alive until done.
+///   On subsequent streaming transport errors, call `MarkPooledLeaseUnhealthy(out.lease)`.
+/// - Returns `false` with `err_out.empty()`:
+///   Pool declined (disabled, `quack_oauth`, `host_connection_marker`, custom `ssl_ca_file`,
+///   all `pool_size` slots currently leased, hidden `quack` unavailable, or `ATTACH` failed).
+///   Caller MUST fall back seamlessly to ephemeral `quack_query(...)`.
+/// - Returns `false` with `!err_out.empty()`:
+///   Query executed on the remote peer (or hit `MESH_DEADLINE`) and failed with `err_out`;
+///   caller MUST surface `err_out` rather than silently re-executing via `quack_query(...)`.
+bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, const string &uri, bool disable_ssl,
+                               const string &token, const string &inner_sql, int64_t timeout_ms, uint64_t pool_size,
+                               PooledTransportResult &out, string &err_out);
+
+/// Marks the pooled slot associated with `lease` unhealthy so it will be detached & recreated on release.
+void MarkPooledLeaseUnhealthy(const std::shared_ptr<void> &lease);
+
+/// Evicts all pooled catalogs for `peer_id` on `state` (called on `mesh_link_drop` / `mesh_revoke`).
+void EvictTransportPoolPeer(const MeshInstanceState &state, const string &peer_id);
+
+/// Shuts down and removes the transport pool associated with `state` (called on `mesh_down`).
+void ShutdownTransportPool(const MeshInstanceState &state);
+
+} // namespace duckdb
+
+#endif // __has_include("duckdb/main/connection.hpp")

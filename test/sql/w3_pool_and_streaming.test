@@ -1,0 +1,146 @@
+# name: test/sql/w3_pool_and_streaming.test
+# description: Wave 3 Red/Green TDD tests for Feature A (streaming tuning safety) and Feature B (ATTACH catalog-introspection authz allowlist & pool eviction hooks)
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ===========================================================================
+# 1. mesh_key mode: LINK session allows ONLY the 2 exact ATTACH queries
+# ===========================================================================
+statement ok
+CALL mesh_up(node_id := 'pool_srv', listen := '', advertise := 'quack:pool_srv:9501', auth_mode := 'mesh_key');
+
+statement ok
+CREATE TABLE main.secret_orders (id INTEGER, payload VARCHAR);
+
+statement ok
+INSERT INTO main.secret_orders VALUES (1, 'confidential');
+
+# Add a peer link with a known inbound_token
+statement ok
+CALL mesh_link_add('peer_a', 'quack:127.0.0.1:9502', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', inbound_token := 'tok_peer_a', outbound_token := 'tok_out_a');
+
+# Authenticate LINK session
+query T
+SELECT quack_mesh_check_token('sid_link_a', 'tok_peer_a', '');
+----
+true
+
+# Unauthenticated session MUST reject both ATTACH introspection queries
+query TT
+SELECT
+    quack_mesh_check_authorization('sid_unknown', E'\nWITH RECURSIVE schema_tree AS (\n\tSELECT oid, database_name, [schema_name] AS schema_path\n\tFROM duckdb_schemas()\n\tWHERE parent_schema_oid IS NULL\n\tUNION ALL\n\tSELECT nested.oid, nested.database_name, list_append(parent.schema_path, nested.schema_name)\n\tFROM duckdb_schemas() nested\n\tJOIN schema_tree parent ON nested.parent_schema_oid = parent.oid\n)\nSELECT oid, database_name, schema_path, current_database()\nFROM schema_tree\nWHERE database_name NOT IN (''system'', ''temp'')\nORDER BY (database_name = current_database()) DESC, database_name, length(schema_path), schema_path\n\t'),
+    quack_mesh_check_authorization('sid_unknown', E'\nSELECT schema_oid, sql, ''table''\nFROM duckdb_tables()\nUNION ALL\nSELECT schema_oid, view_name, ''view''\nFROM duckdb_views()\n\t');
+----
+false	false
+
+# Authenticated LINK session in mesh_key mode ALLOWS exact Query 1 and Query 2
+query TT
+SELECT
+    quack_mesh_check_authorization('sid_link_a', E'\nWITH RECURSIVE schema_tree AS (\n\tSELECT oid, database_name, [schema_name] AS schema_path\n\tFROM duckdb_schemas()\n\tWHERE parent_schema_oid IS NULL\n\tUNION ALL\n\tSELECT nested.oid, nested.database_name, list_append(parent.schema_path, nested.schema_name)\n\tFROM duckdb_schemas() nested\n\tJOIN schema_tree parent ON nested.parent_schema_oid = parent.oid\n)\nSELECT oid, database_name, schema_path, current_database()\nFROM schema_tree\nWHERE database_name NOT IN (''system'', ''temp'')\nORDER BY (database_name = current_database()) DESC, database_name, length(schema_path), schema_path\n\t'),
+    quack_mesh_check_authorization('sid_link_a', E'\nSELECT schema_oid, sql, ''table''\nFROM duckdb_tables()\nUNION ALL\nSELECT schema_oid, view_name, ''view''\nFROM duckdb_views()\n\t');
+----
+true	true
+
+# Authenticated LINK session MUST reject arbitrary SQL and near-miss injections
+query TTTTTT
+SELECT
+    quack_mesh_check_authorization('sid_link_a', 'SELECT * FROM main.secret_orders'),
+    quack_mesh_check_authorization('sid_link_a', 'SELECT * FROM duckdb_tables()'),
+    quack_mesh_check_authorization('sid_link_a', 'SELECT * FROM duckdb_secrets()'),
+    quack_mesh_check_authorization('sid_link_a', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables()'),
+    quack_mesh_check_authorization('sid_link_a', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views(); SELECT 1'),
+    quack_mesh_check_authorization('sid_link_a', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views() UNION ALL SELECT 1, ''x'', ''y''');
+----
+false	false	false	false	false	false
+
+# ===========================================================================
+# 2. mesh_link_drop and mesh_revoke evict peer pool & auth sessions
+# ===========================================================================
+statement ok
+CALL mesh_link_drop('peer_a');
+
+query T
+SELECT quack_mesh_check_authorization('sid_link_a', E'\nSELECT schema_oid, sql, ''table''\nFROM duckdb_tables()\nUNION ALL\nSELECT schema_oid, view_name, ''view''\nFROM duckdb_views()\n\t');
+----
+false
+
+statement ok
+CALL mesh_link_add('peer_b', 'quack:127.0.0.1:9503', 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB', inbound_token := 'tok_peer_b', outbound_token := 'tok_out_b');
+
+query T
+SELECT quack_mesh_check_token('sid_link_b', 'tok_peer_b', '');
+----
+true
+
+query T
+SELECT quack_mesh_check_authorization('sid_link_b', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+true
+
+statement ok
+CALL mesh_revoke('peer_b', reason := 'test revoke');
+
+query T
+SELECT quack_mesh_check_authorization('sid_link_b', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false
+
+statement ok
+CALL mesh_down();
+
+statement ok
+DROP SCHEMA IF EXISTS _quack_mesh CASCADE;
+
+# ===========================================================================
+# 3. Flat-mesh CLUSTER session in mesh_key mode allows ONLY exact ATTACH queries
+# ===========================================================================
+statement ok
+CALL mesh_up(node_id := 'cluster_srv', listen := '', advertise := 'quack:cluster_srv:9504', auth_mode := 'mesh_key', dns_domain := 'mesh.local', cluster_token := 'tok_cluster_1');
+
+query T
+SELECT quack_mesh_check_token('sid_cluster', 'tok_cluster_1', '');
+----
+true
+
+query TTT
+SELECT
+    quack_mesh_check_authorization('sid_cluster', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()'),
+    quack_mesh_check_authorization('sid_cluster', 'SELECT * FROM main.secret_orders'),
+    quack_mesh_check_authorization('sid_cluster', 'SELECT * FROM duckdb_tables()');
+----
+true	false	false
+
+statement ok
+CALL mesh_down();
+
+statement ok
+DROP SCHEMA IF EXISTS _quack_mesh CASCADE;
+
+# ===========================================================================
+# 4. quack_oauth mode MUST REJECT ATTACH catalog-introspection queries (no pre-JWT leak)
+# ===========================================================================
+statement ok
+CALL mesh_up(node_id := 'oauth_srv', listen := '', advertise := 'quack:oauth_srv:9505', auth_mode := 'quack_oauth', dns_domain := 'mesh.local', dns_trust := 'oauth');
+
+statement ok
+CALL mesh_link_add('peer_oauth', 'quack:127.0.0.1:9506', 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC', inbound_token := 'tok_peer_oauth', outbound_token := 'tok_out_oauth');
+
+query TT
+SELECT
+    quack_mesh_check_token('sid_oauth_link', 'tok_peer_oauth', ''),
+    quack_mesh_check_token('sid_oauth_cluster', 'dns-mesh', '');
+----
+true	true
+
+query TTTT
+SELECT
+    quack_mesh_check_authorization('sid_oauth_link', E'\nWITH RECURSIVE schema_tree AS (\n\tSELECT oid, database_name, [schema_name] AS schema_path\n\tFROM duckdb_schemas()\n\tWHERE parent_schema_oid IS NULL\n\tUNION ALL\n\tSELECT nested.oid, nested.database_name, list_append(parent.schema_path, nested.schema_name)\n\tFROM duckdb_schemas() nested\n\tJOIN schema_tree parent ON nested.parent_schema_oid = parent.oid\n)\nSELECT oid, database_name, schema_path, current_database()\nFROM schema_tree\nWHERE database_name NOT IN (''system'', ''temp'')\nORDER BY (database_name = current_database()) DESC, database_name, length(schema_path), schema_path\n\t'),
+    quack_mesh_check_authorization('sid_oauth_link', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()'),
+    quack_mesh_check_authorization('sid_oauth_cluster', E'\nWITH RECURSIVE schema_tree AS (\n\tSELECT oid, database_name, [schema_name] AS schema_path\n\tFROM duckdb_schemas()\n\tWHERE parent_schema_oid IS NULL\n\tUNION ALL\n\tSELECT nested.oid, nested.database_name, list_append(parent.schema_path, nested.schema_name)\n\tFROM duckdb_schemas() nested\n\tJOIN schema_tree parent ON nested.parent_schema_oid = parent.oid\n)\nSELECT oid, database_name, schema_path, current_database()\nFROM schema_tree\nWHERE database_name NOT IN (''system'', ''temp'')\nORDER BY (database_name = current_database()) DESC, database_name, length(schema_path), schema_path\n\t'),
+    quack_mesh_check_authorization('sid_oauth_cluster', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false	false	false	false
+
+statement ok
+CALL mesh_down();
