@@ -563,10 +563,23 @@ def test_w3_ryow_transactions_1hop_and_2hop_relay() -> None:
         hub.sql("COMMIT", use_root_conn=True)
         assert owner.sql("SELECT count(*)::BIGINT FROM main.accounts WHERE id = 8888")["rows"][0][0] == 1
 
-        # ---- (f) M14: Streaming wide-row SELECT inside an explicit tx ----
+        # ---- (f) M14 + B1 + M5: Streaming wide-row SELECT, early-closed scan->write (LIMIT 10),
+        #          POSITIONAL JOIN, 1-thread UNION ALL, and EXPLAIN inside explicit tx (2-hop!) ----
+        # M5: EXPLAIN UPDATE inside BEGIN must NOT open a remote tx on owner
+        hub.sql("BEGIN", use_root_conn=True)
+        hub.sql("EXPLAIN UPDATE owner.main.accounts SET n = n + 1 WHERE id = 1", use_root_conn=True)
+        assert owner.sql("SELECT mesh_active_tx_count()")["rows"][0][0] == 0, (
+            "M5 regression: EXPLAIN UPDATE opened a live remote transaction on owner"
+        )
+        hub.sql("ROLLBACK", use_root_conn=True)
+
+        # B1 + M14: Streaming wide-row SELECT + early-closed scan feeding write + POSITIONAL JOIN + 1-thread UNION ALL
+        hub.sql("CREATE TABLE main.local_b1_ids AS SELECT i::INTEGER AS id FROM range(2500) t(i)")
+        owner.sql("CREATE TABLE main.b1_target (id INTEGER, payload VARCHAR)")
+        hub.sql("SET threads = 1", use_root_conn=True)
         hub.sql("BEGIN", use_root_conn=True)
         hub.sql(
-            "INSERT INTO owner.main.big_stage SELECT i::INTEGER, repeat('S', 2048) FROM range(2500) t(i)",
+            "INSERT INTO owner.main.big_stage SELECT i::INTEGER, repeat('S', 2048) || i::VARCHAR FROM range(2500) t(i)",
             use_root_conn=True,
         )
         stream_in_tx = hub.sql(
@@ -575,18 +588,54 @@ def test_w3_ryow_transactions_1hop_and_2hop_relay() -> None:
             timeout_s=60.0,
         )
         assert int(stream_in_tx["rows"][0][0]) == 2500
-        hub.sql("ROLLBACK", use_root_conn=True)
-        assert owner.sql("SELECT count(*)::BIGINT FROM main.big_stage")["rows"][0][0] == 0
 
-        # ---- (g) M4/M15: Mid-tx owner SIGKILL surfaces MESH_COMMIT_UNKNOWN / error & cleanly recovers ----
+        # Early-closed scan (LIMIT 10 over join with local table) feeding INSERT into same owner tx!
+        hub.sql(
+            "INSERT INTO owner.main.b1_target "
+            "SELECT b.id, b.payload FROM owner.main.big_stage b JOIN main.local_b1_ids l USING(id) LIMIT 10",
+            use_root_conn=True,
+            timeout_s=20.0,
+        )
+        assert hub.sql("SELECT count(*)::BIGINT FROM owner.main.b1_target", use_root_conn=True)["rows"][0][0] == 10
+
+        # POSITIONAL JOIN across two streams on same owner tx_id
+        pj_cnt = hub.sql(
+            "SELECT count(*)::BIGINT FROM ("
+            "  SELECT a.id AS aid, b.id AS bid "
+            "  FROM (SELECT id, payload FROM owner.main.big_stage LIMIT 500) a "
+            "  POSITIONAL JOIN (SELECT id, payload FROM owner.main.big_stage LIMIT 500) b"
+            ") t",
+            use_root_conn=True,
+            timeout_s=20.0,
+        )["rows"][0][0]
+        assert pj_cnt == 500
+
+        # 1-thread UNION ALL across two streams on same owner tx_id
+        ua_cnt = hub.sql(
+            "SELECT count(*)::BIGINT FROM ("
+            "  SELECT id, payload FROM owner.main.big_stage WHERE id < 1000 "
+            "  UNION ALL "
+            "  SELECT id, payload FROM owner.main.big_stage WHERE id >= 1000 AND id < 2000"
+            ") u",
+            use_root_conn=True,
+            timeout_s=20.0,
+        )["rows"][0][0]
+        assert ua_cnt == 2000
+
+        hub.sql("ROLLBACK", use_root_conn=True)
+        hub.sql("RESET threads", use_root_conn=True)
+        assert owner.sql("SELECT count(*)::BIGINT FROM main.big_stage")["rows"][0][0] == 0
+        assert owner.sql("SELECT count(*)::BIGINT FROM main.b1_target")["rows"][0][0] == 0
+
+        # ---- (g) M4/M15/L13: Mid-tx owner SIGKILL MUST surface MESH_COMMIT_UNKNOWN & cleanly recover ----
         hub.sql("BEGIN", use_root_conn=True)
         hub.sql("INSERT INTO owner2.main.accounts VALUES (6666, 66, 'crash_mid_tx')", use_root_conn=True)
         assert hub.sql("SELECT count(*)::BIGINT FROM owner2.main.accounts WHERE id = 6666", use_root_conn=True)["rows"][0][0] == 1
         owner2.kill(signal.SIGKILL)
         commit_res = hub.sql("COMMIT", use_root_conn=True, check=False)
         assert not commit_res.get("ok"), f"Expected COMMIT against killed owner2 to fail, got {commit_res}"
-        assert "MESH_COMMIT_UNKNOWN" in str(commit_res.get("error")) or "MESH_" in str(commit_res.get("error")), (
-            f"Expected structured commit error after owner SIGKILL, got {commit_res}"
+        assert "MESH_COMMIT_UNKNOWN" in str(commit_res.get("error")), (
+            f"Expected MESH_COMMIT_UNKNOWN after owner SIGKILL, got {commit_res}"
         )
         owner2.start()
         owner2.sql("CALL mesh_up()")

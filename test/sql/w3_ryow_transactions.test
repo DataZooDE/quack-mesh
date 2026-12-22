@@ -538,5 +538,163 @@ SELECT id, v FROM hub_r.main.ryow_replace_t;
 ----
 1	orig
 
+# ===========================================================================
+# 12. M5: EXPLAIN and PREPARE inside BEGIN must NOT open a remote transaction
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+EXPLAIN UPDATE hub_r.main.ryow_t SET n = n + 1 WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXPLAIN INSERT INTO hub_r.main.ryow_t VALUES (12345, 1, 'explain_only');
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXPLAIN DELETE FROM hub_r.main.ryow_t WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+PREPARE m5_upd AS UPDATE hub_r.main.ryow_t SET n = n + 2 WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXECUTE m5_upd;
+
+query I
+SELECT mesh_active_tx_count();
+----
+1
+
+query I
+SELECT n FROM hub_r.main.ryow_t WHERE id = 1;
+----
+22
+
+statement ok
+DEALLOCATE m5_upd;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+# ===========================================================================
+# 13. B1: Early-closed scan feeding write (LIMIT 10), POSITIONAL JOIN, and
+#     1-thread UNION ALL inside explicit tx must NOT deadlock!
+# ===========================================================================
+statement ok
+CREATE TABLE main.b1_big AS
+SELECT i::INTEGER AS id, repeat('B', 256) AS payload
+FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE main.b1_dst (id INTEGER, payload VARCHAR);
+
+statement ok
+CREATE TABLE main.b1_local AS SELECT i::INTEGER AS id FROM range(50000) t(i);
+
+statement ok
+SET threads = 1;
+
+statement ok
+BEGIN;
+
+# Prime remote tx open so subsequent scans run inside the same tx_id
+statement ok
+INSERT INTO hub_r.main.b1_dst VALUES (-1, 'seed');
+
+# Early-closed scan (LIMIT 10 above join with local table) feeding INSERT into same owner!
+statement ok
+INSERT INTO hub_r.main.b1_dst
+SELECT b.id, b.payload
+FROM hub_r.main.b1_big b
+JOIN main.b1_local l USING (id)
+LIMIT 10;
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.b1_dst;
+----
+11
+
+# POSITIONAL JOIN across two streams on the SAME owner tx_id
+query I
+SELECT count(*)::BIGINT
+FROM (
+    SELECT a.id AS aid, b.id AS bid
+    FROM (SELECT id, payload FROM hub_r.main.b1_big LIMIT 5000) a
+    POSITIONAL JOIN (SELECT id, payload FROM hub_r.main.b1_big LIMIT 5000) b
+) pj;
+----
+5000
+
+# 1-thread UNION ALL across two large streams on the SAME owner tx_id
+query I
+SELECT count(*)::BIGINT
+FROM (
+    SELECT id, payload FROM hub_r.main.b1_big WHERE id < 10000
+    UNION ALL
+    SELECT id, payload FROM hub_r.main.b1_big WHERE id >= 10000 AND id < 20000
+) u;
+----
+20000
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*)::BIGINT FROM main.b1_dst;
+----
+11
+
+statement ok
+RESET threads;
+
+# ===========================================================================
+# 14. Second CTAS inside the same explicit transaction (R2-20)
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE hub_r.main.ryow_ctas_1 AS SELECT 10 AS v;
+
+statement ok
+CREATE TABLE hub_r.main.ryow_ctas_2 AS SELECT v * 2 AS v2 FROM hub_r.main.ryow_ctas_1;
+
+query I
+SELECT v2 FROM hub_r.main.ryow_ctas_2;
+----
+20
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT v FROM main.ryow_ctas_1), (SELECT v2 FROM main.ryow_ctas_2);
+----
+10	20
+
 statement ok
 CALL mesh_down();
