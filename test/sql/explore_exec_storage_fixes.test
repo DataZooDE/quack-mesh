@@ -189,13 +189,13 @@ BEGIN;
 statement ok
 INSERT INTO hub_r.main.tx_big SELECT i::INTEGER, repeat('M', 1024) FROM range(4600) t(i);
 
-statement ok
-INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict');
-
 statement error
-COMMIT;
+INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict');
 ----
 Constraint Error
+
+statement ok
+ROLLBACK;
 
 # Entire transaction must have rolled back atomically: 0 rows in tx_big!
 query I

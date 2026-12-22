@@ -69,6 +69,18 @@ private:
 	string prev_;
 };
 
+/// RAII thread-local scope for forwarding active explicit-transaction `tx_id` into envelope builders.
+class ScopedMeshTxId {
+public:
+	explicit ScopedMeshTxId(const string &tx_id);
+	~ScopedMeshTxId();
+	ScopedMeshTxId(const ScopedMeshTxId &) = delete;
+	ScopedMeshTxId &operator=(const ScopedMeshTxId &) = delete;
+
+private:
+	string prev_;
+};
+
 /// RAII concurrency guard bounded by `mesh_max_inflight`.
 class MeshInflightGuard {
 public:

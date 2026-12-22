@@ -62,6 +62,17 @@ public:
 	~MeshTransaction() override;
 
 	vector<PendingMeshWrite> pending_writes;
+	string remote_tx_id;
+	string remote_tx_node;
+	bool remote_tx_open = false;
+	bool remote_tx_invalidates_catalog = false;
+	std::unordered_set<string> dirtied_tables;
+
+	// Saved session metadata for best-effort TX_ROLLBACK inside RollbackTransaction(Transaction &)
+	DatabaseInstance *db = nullptr;
+	string principal_token;
+	string session_tz;
+	int64_t query_timeout_ms = 60000;
 };
 
 class MeshTransactionManager : public TransactionManager {

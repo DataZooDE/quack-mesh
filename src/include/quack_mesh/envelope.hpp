@@ -17,6 +17,9 @@ enum class EnvelopeKind {
 	WRITE,
 	WRITE_STAGE,
 	WRITE_COMMIT,
+	TX_BEGIN,
+	TX_COMMIT,
+	TX_ROLLBACK,
 	CATALOG,
 	STATS,
 	LSDB_DELTA,
@@ -69,6 +72,9 @@ struct Envelope {
 	/// Optional coordinator session TimeZone (e.g., "America/New_York").
 	/// Omitted from canonical JSON & wire JSON when empty for full backward compatibility.
 	std::string tz;
+	/// Optional owner-side explicit transaction session ID (Wave 3 Feature C).
+	/// Omitted from canonical JSON & wire JSON when empty for full backward compatibility.
+	std::string tx_id;
 	std::string sig;
 };
 

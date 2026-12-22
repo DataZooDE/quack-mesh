@@ -21,6 +21,9 @@ constexpr KindMapping kKindMappings[] = {
     {EnvelopeKind::WRITE, "WRITE"},
     {EnvelopeKind::WRITE_STAGE, "WRITE_STAGE"},
     {EnvelopeKind::WRITE_COMMIT, "WRITE_COMMIT"},
+    {EnvelopeKind::TX_BEGIN, "TX_BEGIN"},
+    {EnvelopeKind::TX_COMMIT, "TX_COMMIT"},
+    {EnvelopeKind::TX_ROLLBACK, "TX_ROLLBACK"},
     {EnvelopeKind::CATALOG, "CATALOG"},
     {EnvelopeKind::STATS, "STATS"},
     {EnvelopeKind::LSDB_DELTA, "LSDB_DELTA"},
@@ -68,6 +71,9 @@ Json CanonicalJsonObject(const Envelope &env) {
 	}
 	if (!env.tz.empty()) {
 		j["tz"] = env.tz;
+	}
+	if (!env.tx_id.empty()) {
+		j["tx_id"] = env.tx_id;
 	}
 	return j;
 }
@@ -235,6 +241,15 @@ bool DecodeEnvelopeJson(const std::string &json_str, Envelope &out, std::string 
 			return false;
 		}
 		env.tz = tz_it->get<std::string>();
+	}
+
+	auto tx_it = j.find("tx_id");
+	if (tx_it != j.end()) {
+		if (!tx_it->is_string()) {
+			err = "non-string field: tx_id";
+			return false;
+		}
+		env.tx_id = tx_it->get<std::string>();
 	}
 
 	if (!RequireStringField(j, "sig", true, env.sig, err)) {

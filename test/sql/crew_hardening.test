@@ -40,13 +40,13 @@ BEGIN;
 statement ok
 INSERT INTO hub_remote.main.items VALUES (10, 50.0);
 
-statement ok
-INSERT INTO hub_remote.main.items VALUES (1, 99.0);
-
 statement error
-COMMIT;
+INSERT INTO hub_remote.main.items VALUES (1, 99.0);
 ----
 Constraint Error
+
+statement ok
+ROLLBACK;
 
 query I
 SELECT count(*)::BIGINT FROM main.items WHERE id = 10;

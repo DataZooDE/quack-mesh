@@ -34,6 +34,7 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
+#include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -60,6 +61,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <limits>
 #include <map>
 #include <memory>
 
@@ -340,7 +342,9 @@ bool IsStructuredMeshError(const string &msg) {
 	       msg.find("MESH_STREAM_ABORTED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
 	       msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_MISROUTED") != string::npos ||
 	       msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	       msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_NOT_READY") != string::npos;
+	       msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_NOT_READY") != string::npos ||
+	       msg.find("MESH_TX_NOT_FOUND") != string::npos || msg.find("MESH_TX_EXPIRED") != string::npos ||
+	       msg.find("MESH_MULTI_NODE_WRITE") != string::npos;
 }
 
 string ExtractCleanMeshError(const string &raw) {
@@ -412,10 +416,358 @@ bool TryPopulateStaticEnvelopeSchema(quack_mesh::EnvelopeKind kind, vector<Logic
 		return_types = {LogicalType::BIGINT};
 		names = {"rows"};
 		return true;
+	case quack_mesh::EnvelopeKind::TX_BEGIN:
+	case quack_mesh::EnvelopeKind::TX_COMMIT:
+	case quack_mesh::EnvelopeKind::TX_ROLLBACK:
+		return_types = {LogicalType::VARCHAR};
+		names = {"status"};
+		return true;
 	case quack_mesh::EnvelopeKind::QUERY:
 		return false;
 	}
 	return false;
+}
+
+// ---------------------------------------------------------------------------
+// Owner-Side Leased Multi-Statement Transaction Manager (Wave 3 Feature C)
+// ---------------------------------------------------------------------------
+
+string HexEncodeTxSha256(const std::array<uint8_t, quack_mesh::kSha256DigestBytes> &digest) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	string out;
+	out.reserve(digest.size() * 2);
+	for (uint8_t b : digest) {
+		out.push_back(kHex[(b >> 4) & 0x0F]);
+		out.push_back(kHex[b & 0x0F]);
+	}
+	return out;
+}
+
+string ComputeTxPrincipalKey(const MeshInstanceState &state, const quack_mesh::Envelope &env,
+                             const MeshAuthResult &auth) {
+	if (state.auth_mode != "quack_oauth") {
+		return "";
+	}
+	if (!auth.principal.empty()) {
+		return "sub:" + auth.principal;
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(env.principal.data()), env.principal.size(), digest);
+	return "tok:" + HexEncodeTxSha256(digest);
+}
+
+void RollbackAndCloseTxSession(const std::shared_ptr<MeshOwnerTxSession> &session) {
+	if (!session) {
+		return;
+	}
+	std::lock_guard<std::mutex> exec_guard(session->exec_mu);
+	if (!session->closed && session->tx_conn) {
+		session->closed = true;
+		try {
+			session->tx_conn->Query("ROLLBACK");
+		} catch (...) {
+		}
+		session->tx_conn.reset();
+	}
+}
+
+void ReapExpiredOwnerTxs(MeshInstanceState &state) {
+	const int64_t now_ms = NowEpochMs();
+	vector<std::shared_ptr<MeshOwnerTxSession>> expired;
+	{
+		std::lock_guard<std::mutex> guard(state.active_txs_mu);
+		for (auto it = state.active_txs.begin(); it != state.active_txs.end();) {
+			auto &sess = it->second;
+			if (!sess) {
+				it = state.active_txs.erase(it);
+				continue;
+			}
+			if ((now_ms - sess->last_activity_ms) >= sess->lease_timeout_ms) {
+				expired.push_back(std::move(sess));
+				it = state.active_txs.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+	for (auto &sess : expired) {
+		RollbackAndCloseTxSession(sess);
+	}
+}
+
+void TxReaperLoop(MeshInstanceState *state) {
+	while (true) {
+		{
+			std::unique_lock<std::mutex> lock(state->tx_reaper.mu);
+			if (state->tx_reaper.stop) {
+				break;
+			}
+			bool empty = false;
+			int64_t earliest_expiry = std::numeric_limits<int64_t>::max();
+			{
+				std::lock_guard<std::mutex> tx_lock(state->active_txs_mu);
+				empty = state->active_txs.empty();
+				for (const auto &kv : state->active_txs) {
+					if (kv.second) {
+						earliest_expiry =
+						    std::min(earliest_expiry, kv.second->last_activity_ms + kv.second->lease_timeout_ms);
+					}
+				}
+			}
+			if (empty) {
+				state->tx_reaper.cv.wait(lock, [&]() {
+					if (state->tx_reaper.stop) {
+						return true;
+					}
+					std::lock_guard<std::mutex> tx_lock(state->active_txs_mu);
+					return !state->active_txs.empty();
+				});
+				continue;
+			}
+			const int64_t now_ms = NowEpochMs();
+			if (earliest_expiry > now_ms) {
+				const int64_t wait_ms = std::clamp<int64_t>(earliest_expiry - now_ms, 10, 200);
+				state->tx_reaper.cv.wait_for(lock, std::chrono::milliseconds(wait_ms));
+				continue;
+			}
+		}
+		ReapExpiredOwnerTxs(*state);
+	}
+}
+
+void EnsureTxReaperStarted(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> lock(state.tx_reaper.mu);
+	if (state.tx_reaper.stop) {
+		return;
+	}
+	if (!state.tx_reaper.started) {
+		state.tx_reaper.thread = std::thread(TxReaperLoop, &state);
+		state.tx_reaper.started = true;
+	}
+	state.tx_reaper.cv.notify_one();
+}
+
+std::shared_ptr<MeshOwnerTxSession> LookupOwnerTxSession(MeshInstanceState &state, const string &tx_id,
+                                                         const string &origin, const string &principal_key) {
+	ReapExpiredOwnerTxs(state);
+	const int64_t now_ms = NowEpochMs();
+	std::shared_ptr<MeshOwnerTxSession> sess;
+	{
+		std::lock_guard<std::mutex> guard(state.active_txs_mu);
+		auto it = state.active_txs.find(tx_id);
+		if (it == state.active_txs.end() || !it->second) {
+			throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' not found or expired on '%s'", tx_id,
+			                            state.node_id);
+		}
+		sess = it->second;
+		if (sess->origin != origin || sess->principal_key != principal_key) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'", tx_id,
+			                            origin);
+		}
+		sess->last_activity_ms = now_ms;
+	}
+	return sess;
+}
+
+void RefreshOwnerTxActivity(MeshInstanceState &state, const string &tx_id) {
+	std::lock_guard<std::mutex> guard(state.active_txs_mu);
+	auto it = state.active_txs.find(tx_id);
+	if (it != state.active_txs.end() && it->second) {
+		it->second->last_activity_ms = NowEpochMs();
+	}
+}
+
+void VerifySchemaHashOnTxConn(Connection &tx_conn, MeshInstanceState &state, const string &schema_hash_spec) {
+	Json spec = Json::parse(schema_hash_spec, nullptr, false);
+	if (spec.is_discarded() || !spec.is_object()) {
+		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
+	}
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	for (auto it = spec.begin(); it != spec.end(); ++it) {
+		if (!it.value().is_string()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
+		}
+		const string &qualified = it.key();
+		const auto dot_pos = qualified.find('.');
+		if (dot_pos == string::npos) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid qualified table '%s'", qualified);
+		}
+		const string sname = qualified.substr(0, dot_pos);
+		const string tname = qualified.substr(dot_pos + 1);
+		const string expected = it.value().get<string>();
+
+		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
+		                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
+		auto prep = tx_conn.Prepare(q);
+		if (prep->HasError()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
+			                            state.node_id);
+		}
+		vector<std::pair<string, string>> cols;
+		const auto &vnames = prep->GetNames();
+		const auto &vtypes = prep->GetTypes();
+		cols.reserve(vnames.size());
+		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+			cols.emplace_back(vnames[i].GetIdentifierName(), vtypes[i].ToString());
+		}
+		if (cols.empty()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' has no columns on '%s'", sname, tname,
+			                            state.node_id);
+		}
+		const string live_hash = ComputeTableSchemaHash(sname, tname, cols);
+		if (live_hash != expected) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: schema mismatch for '%s.%s' on '%s' (expected %s, got %s)",
+			                            sname, tname, state.node_id, expected, live_hash);
+		}
+	}
+}
+
+string ComputeCatalogJsonOnTxConn(Connection &tx_conn, MeshInstanceState &state) {
+	struct ColMeta {
+		string name;
+		string type;
+		string default_expr;
+		bool not_null = false;
+	};
+	struct TableEntryMeta {
+		string table_type;
+		vector<ColMeta> columns;
+	};
+	std::map<string, std::map<string, TableEntryMeta>> schemas;
+	vector<std::pair<string, string>> views_to_prepare;
+
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	if (state_catalog.empty()) {
+		return R"({"catalog_digest":"","schemas":{}})";
+	}
+
+	auto &local_cat = Catalog::GetCatalog(*tx_conn.context, Identifier(state_catalog));
+	local_cat.ScanSchemas(*tx_conn.context, [&](SchemaCatalogEntry &schema_entry) {
+		const string sname = schema_entry.name.GetIdentifierName();
+		const string lsname = StringUtil::Lower(sname);
+		if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
+		    lsname == "pg_catalog") {
+			return;
+		}
+		schema_entry.Scan(*tx_conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (entry.internal) {
+				return;
+			}
+			if (entry.type == CatalogType::VIEW_ENTRY) {
+				auto &view = entry.Cast<ViewCatalogEntry>();
+				auto col_info = view.GetColumnInfo();
+				if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+					auto &meta = schemas[sname][view.name.GetIdentifierName()];
+					meta.table_type = "VIEW";
+					for (size_t i = 0; i < col_info->names.size(); ++i) {
+						ColMeta cm;
+						cm.name = col_info->names[i].GetIdentifierName();
+						cm.type = col_info->types[i].ToString();
+						meta.columns.push_back(std::move(cm));
+					}
+				} else {
+					views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
+				}
+				return;
+			}
+			if (entry.type != CatalogType::TABLE_ENTRY) {
+				return;
+			}
+			auto &tbl = entry.Cast<TableCatalogEntry>();
+			auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
+			meta.table_type = "BASE TABLE";
+			std::unordered_set<idx_t> not_null_logical_cols;
+			for (const auto &constraint : tbl.GetConstraints()) {
+				if (constraint && constraint->type == ConstraintType::NOT_NULL) {
+					auto &nn = constraint->Cast<NotNullConstraint>();
+					not_null_logical_cols.insert(nn.index.index);
+				}
+			}
+			for (const auto &col : tbl.GetColumns().Physical()) {
+				ColMeta cm;
+				cm.name = col.Name().GetIdentifierName();
+				cm.type = col.Type().ToString();
+				if (col.HasDefaultValue()) {
+					cm.default_expr = col.DefaultValue().ToString();
+				}
+				cm.not_null = not_null_logical_cols.count(col.Logical().index) > 0;
+				meta.columns.push_back(std::move(cm));
+			}
+		});
+	});
+	for (const auto &vp : views_to_prepare) {
+		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
+		                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
+		auto prep = tx_conn.Prepare(q);
+		if (prep->HasError()) {
+			continue;
+		}
+		auto &meta = schemas[vp.first][vp.second];
+		meta.table_type = "VIEW";
+		const auto &vnames = prep->GetNames();
+		const auto &vtypes = prep->GetTypes();
+		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+			ColMeta cm;
+			cm.name = vnames[i].GetIdentifierName();
+			cm.type = vtypes[i].ToString();
+			meta.columns.push_back(std::move(cm));
+		}
+	}
+
+	Json schemas_json = Json::object();
+	string digest_input;
+	for (const auto &sp : schemas) {
+		Json tables_json = Json::object();
+		for (const auto &tp : sp.second) {
+			vector<std::pair<string, string>> name_types;
+			name_types.reserve(tp.second.columns.size());
+			for (const auto &cp : tp.second.columns) {
+				name_types.emplace_back(cp.name, cp.type);
+			}
+			const string shash = ComputeTableSchemaHash(sp.first, tp.first, name_types);
+			digest_input += sp.first + "." + tp.first + "=" + shash;
+			for (const auto &cp : tp.second.columns) {
+				if (!cp.default_expr.empty() || cp.not_null) {
+					digest_input += ";" + cp.name + ":nn=" + (cp.not_null ? "1" : "0") + ":def=" + cp.default_expr;
+				}
+			}
+			digest_input += "\n";
+
+			Json tbl = Json::object();
+			tbl["table_type"] = tp.second.table_type;
+			tbl["schema_hash"] = shash;
+			Json cols = Json::array();
+			for (const auto &cp : tp.second.columns) {
+				Json c = Json::object();
+				c["name"] = cp.name;
+				c["type"] = cp.type;
+				if (!cp.default_expr.empty()) {
+					c["default_expr"] = cp.default_expr;
+				}
+				if (cp.not_null) {
+					c["not_null"] = true;
+				}
+				cols.push_back(std::move(c));
+			}
+			tbl["columns"] = std::move(cols);
+			tables_json[tp.first] = std::move(tbl);
+		}
+		schemas_json[sp.first] = std::move(tables_json);
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
+	Json root = Json::object();
+	root["catalog_digest"] = HexEncodeTxSha256(cat_digest);
+	root["schemas"] = std::move(schemas_json);
+	return root.dump();
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +800,7 @@ struct MeshExecBindData : public TableFunctionData {
 	MeshAuthResult auth_result;
 	bool has_auth_result = false;
 	std::shared_ptr<PendingRelayStream> pending_relay;
+	std::shared_ptr<MeshOwnerTxSession> tx_session;
 };
 
 struct MeshExecGlobalState : public GlobalTableFunctionState {
@@ -466,11 +819,13 @@ struct MeshExecGlobalState : public GlobalTableFunctionState {
 			}
 		}
 		stream.reset();
+		materialized_res.reset();
 		stream_conn.reset();
 	}
 
 	unique_ptr<Connection> stream_conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
+	unique_ptr<QueryResult> materialized_res;
 	unique_ptr<DataChunk> current_chunk;
 	ScopedDeadlineWatchdog deadline_watchdog;
 
@@ -978,8 +1333,13 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
 		if (state.auth_mode == "quack_oauth") {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			bind_data->has_auth_result = true;
 			maybe_pin_after_oauth();
+		}
+		if (!env.tx_id.empty()) {
+			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
+			bind_data->tx_session = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
 		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"catalog_json"};
@@ -996,12 +1356,81 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		return std::move(bind_data);
 	}
 
+	if (env.kind == quack_mesh::EnvelopeKind::TX_BEGIN || env.kind == quack_mesh::EnvelopeKind::TX_COMMIT ||
+	    env.kind == quack_mesh::EnvelopeKind::TX_ROLLBACK) {
+		if (env.tx_id.empty()) {
+			throw InvalidInputException("MESH_MALFORMED: %s envelope missing tx_id",
+			                            quack_mesh::EnvelopeKindToString(env.kind));
+		}
+		if (env.kind != quack_mesh::EnvelopeKind::TX_ROLLBACK) {
+			if (IsMeshRemoteWritesDisabled(*context.db)) {
+				throw InvalidInputException("MESH_WRITE_DENIED(%s): remote writes are disabled by host policy",
+				                            state.node_id);
+			}
+		}
+		if (state.auth_mode == "quack_oauth") {
+			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+			bind_data->has_auth_result = true;
+			maybe_pin_after_oauth();
+		} else if (env.kind != quack_mesh::EnvelopeKind::TX_ROLLBACK) {
+			Value aw_val;
+			bool allow_writes = false;
+			if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
+				allow_writes = aw_val.GetValue<bool>();
+			}
+			const auto dec = quack_mesh::EvaluateMeshKeyFallback(true, allow_writes, true);
+			if (!dec.allowed) {
+				throw InvalidInputException(
+				    "MESH_WRITE_DENIED(%s): remote writes are disabled by default in mesh_key mode; "
+				    "run SET GLOBAL mesh_allow_writes = true on owner '%s' to enable",
+				    state.node_id, state.node_id);
+			}
+		}
+		return_types = {LogicalType::VARCHAR};
+		names = {"status"};
+		return std::move(bind_data);
+	}
+
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
 		ValidateRemoteQuerySql(env.sql);
 		if (state.auth_mode == "quack_oauth") {
 			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 			bind_data->has_auth_result = true;
 			maybe_pin_after_oauth();
+		}
+
+		// Wave 3 Feature C: Execute QUERY inside the owner's leased explicit DuckDB transaction
+		// session (bypassing bind_schema_cache so uncommitted DDL/DML in the tx is immediately visible).
+		if (!env.tx_id.empty()) {
+			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
+			auto sess = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
+			{
+				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+				if (sess->closed || !sess->tx_conn) {
+					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", env.tx_id,
+					                            state.node_id);
+				}
+				if (!env.schema_hash.empty()) {
+					VerifySchemaHashOnTxConn(*sess->tx_conn, state, env.schema_hash);
+				}
+				ApplyPerConnectionTimeZone(*sess->tx_conn, env.tz);
+				InvokeMeshExecutionBinder(state, *sess->tx_conn, env, bind_data->auth_result);
+				auto prep = sess->tx_conn->Prepare(env.sql);
+				if (prep->HasError()) {
+					throw InvalidInputException("MESH_QUERY_ERROR: %s", prep->GetError());
+				}
+				return_types = prep->GetTypes();
+				const auto &prep_names = prep->GetNames();
+				names.clear();
+				names.reserve(prep_names.size());
+				for (const auto &col_name : prep_names) {
+					names.emplace_back(col_name);
+				}
+			}
+			RefreshOwnerTxActivity(state, env.tx_id);
+			bind_data->downstream_sql = env.sql;
+			bind_data->tx_session = std::move(sess);
+			return std::move(bind_data);
 		}
 
 		// W3: Resolve current local catalog version + digest in O(1) without spawning a Connection.
@@ -1144,7 +1573,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		ValidateRemoteWriteSql(env.sql, env.kind, env.qid);
 		if (state.auth_mode == "quack_oauth") {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
+			bind_data->has_auth_result = true;
 			maybe_pin_after_oauth();
 		} else {
 			Value aw_val;
@@ -1160,8 +1590,21 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 				    state.node_id, state.node_id);
 			}
 		}
-		if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
-		    !env.schema_hash.empty()) {
+		if (!env.tx_id.empty()) {
+			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
+			auto sess = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
+			if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
+			    !env.schema_hash.empty()) {
+				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+				if (sess->closed || !sess->tx_conn) {
+					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", env.tx_id,
+					                            state.node_id);
+				}
+				VerifySchemaHashOnTxConn(*sess->tx_conn, state, env.schema_hash);
+			}
+			bind_data->tx_session = std::move(sess);
+		} else if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
+		           !env.schema_hash.empty()) {
 			VerifySchemaHashOnOwner(*context.db, state, env.schema_hash);
 		}
 		return_types = {LogicalType::BIGINT};
@@ -1389,6 +1832,22 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
+			if (!bind.env.tx_id.empty()) {
+				const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+				auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
+				string cat_json;
+				{
+					std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+					if (sess->closed || !sess->tx_conn) {
+						throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
+						                            bind.env.tx_id, state.node_id);
+					}
+					cat_json = ComputeCatalogJsonOnTxConn(*sess->tx_conn, state);
+				}
+				RefreshOwnerTxActivity(state, bind.env.tx_id);
+				gs->static_rows.push_back({Value(std::move(cat_json))});
+				return std::move(gs);
+			}
 			gs->static_rows.push_back({Value(ComputeCatalogJsonAndDigest(*context.db, state))});
 			return std::move(gs);
 		}
@@ -1396,10 +1855,284 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			gs->static_rows.push_back({Value(ComputeStatsJsonAndDigest(*context.db, state))});
 			return std::move(gs);
 		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_BEGIN) {
+			ReapExpiredOwnerTxs(state);
+			const uint64_t max_active = std::max<uint64_t>(1, GetMeshConfigUInt64(context, "mesh_max_active_txs", 32));
+			int64_t lease_timeout_ms =
+			    std::clamp<int64_t>(GetMeshConfigInt64(context, "mesh_tx_timeout_ms", 60000), 1000, 600000);
+			if (!bind.env.sql.empty()) {
+				Json opts = Json::parse(bind.env.sql, nullptr, false);
+				if (opts.is_object() && opts.contains("lease_timeout_ms") &&
+				    opts["lease_timeout_ms"].is_number_integer()) {
+					const int64_t req_ms =
+					    std::clamp<int64_t>(opts["lease_timeout_ms"].get<int64_t>(), 1000, 600000);
+					lease_timeout_ms = std::min(lease_timeout_ms, req_ms);
+				}
+			}
+			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+			const int64_t now_ms = NowEpochMs();
+			{
+				std::lock_guard<std::mutex> guard(state.active_txs_mu);
+				auto existing = state.active_txs.find(bind.env.tx_id);
+				if (existing != state.active_txs.end() && existing->second) {
+					if (existing->second->origin != bind.env.origin || existing->second->principal_key != pkey) {
+						throw InvalidInputException(
+						    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
+					}
+					existing->second->last_activity_ms = now_ms;
+					gs->static_rows.push_back({Value("OK")});
+					return std::move(gs);
+				}
+				if (state.active_txs.size() >= max_active) {
+					throw InvalidInputException("MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
+					                            static_cast<unsigned long long>(max_active), state.node_id);
+				}
+			}
+
+			// Ensure mesh_tmp schema exists before tx_conn starts its MVCC snapshot so >4 MiB staged writes
+			// inside the transaction can create and drop mesh_tmp.q_* tables cleanly within tx_conn.
+			{
+				string state_catalog;
+				{
+					std::lock_guard<std::mutex> sguard(state.mu);
+					state_catalog = state.state_catalog;
+				}
+				if (!state_catalog.empty()) {
+					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+					Connection tmp_conn(*context.db);
+					InvokeMeshHostConnectionMarker(state, tmp_conn);
+					tmp_conn.Query("CREATE SCHEMA IF NOT EXISTS " + QuoteMeshSqlIdentifier(state_catalog) +
+					               ".mesh_tmp");
+				}
+			}
+
+			auto sess = std::make_shared<MeshOwnerTxSession>();
+			sess->tx_id = bind.env.tx_id;
+			sess->origin = bind.env.origin;
+			sess->principal_key = pkey;
+			sess->created_ms = NowEpochMs();
+			sess->last_activity_ms = sess->created_ms;
+			sess->lease_timeout_ms = lease_timeout_ms;
+			sess->tx_conn = make_uniq<Connection>(*context.db);
+			InvokeMeshHostConnectionMarker(state, *sess->tx_conn);
+			ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+			auto beg = sess->tx_conn->Query("BEGIN TRANSACTION");
+			if (beg->HasError()) {
+				throw InvalidInputException("MESH_WRITE_ERROR: TX_BEGIN failed: %s", beg->GetError());
+			}
+
+			bool inserted = false;
+			{
+				std::lock_guard<std::mutex> guard(state.active_txs_mu);
+				auto existing = state.active_txs.find(bind.env.tx_id);
+				if (existing != state.active_txs.end() && existing->second) {
+					if (existing->second->origin != bind.env.origin || existing->second->principal_key != pkey) {
+						throw InvalidInputException(
+						    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
+					}
+					existing->second->last_activity_ms = NowEpochMs();
+				} else if (state.active_txs.size() >= max_active) {
+					throw InvalidInputException("MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
+					                            static_cast<unsigned long long>(max_active), state.node_id);
+				} else {
+					state.active_txs.emplace(bind.env.tx_id, sess);
+					inserted = true;
+				}
+			}
+			if (!inserted) {
+				RollbackAndCloseTxSession(sess);
+			} else {
+				EnsureTxReaperStarted(state);
+			}
+			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+			                 NowEpochMs(), 1, 0, "");
+			gs->static_rows.push_back({Value("OK")});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+			ReapExpiredOwnerTxs(state);
+			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+			std::shared_ptr<MeshOwnerTxSession> sess;
+			{
+				std::lock_guard<std::mutex> guard(state.active_txs_mu);
+				auto it = state.active_txs.find(bind.env.tx_id);
+				if (it != state.active_txs.end() && it->second) {
+					if (it->second->origin != bind.env.origin || it->second->principal_key != pkey) {
+						throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
+						                            bind.env.tx_id, bind.env.origin);
+					}
+					sess = std::move(it->second);
+					state.active_txs.erase(it);
+				}
+			}
+			const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
+			if (!sess) {
+				// Idempotent replay check: if (tx_id, -99) is already in write_log, succeed cleanly.
+				bool already_committed = false;
+				{
+					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+					Connection check_conn(*context.db);
+					InvokeMeshHostConnectionMarker(state, check_conn);
+					auto dup_res = check_conn.Query(StringUtil::Format(
+					    "SELECT 1 FROM %s WHERE qid = %s AND batch = -99 LIMIT 1", wl_tbl, SqlQuote(bind.env.tx_id)));
+					if (dup_res && !dup_res->HasError()) {
+						if (auto dchunk = dup_res->Fetch(); dchunk && dchunk->size() > 0) {
+							already_committed = true;
+						}
+					}
+				}
+				if (already_committed) {
+					RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+					                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms,
+					                 NowEpochMs(), NowEpochMs(), 1, 0, "idempotent_replay");
+					gs->static_rows.push_back({Value("OK")});
+					return std::move(gs);
+				}
+				throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' not found or expired on '%s'",
+				                            bind.env.tx_id, state.node_id);
+			}
+
+			string commit_err;
+			{
+				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+				if (sess->closed || !sess->tx_conn) {
+					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
+					                            bind.env.tx_id, state.node_id);
+				}
+				for (const auto &stbl : sess->stage_tables) {
+					sess->tx_conn->Query("DROP TABLE IF EXISTS " + QualifiedMeshTmpTable(state, stbl));
+				}
+				auto log_res = sess->tx_conn->Query(StringUtil::Format(
+				    "INSERT INTO %s (qid, batch, applied_at, rows) VALUES (%s, -99, TIMESTAMP %s, 0)", wl_tbl,
+				    SqlQuote(bind.env.tx_id), SqlQuote(FormatEpochMsUtc(NowEpochMs()))));
+				if (log_res->HasError()) {
+					commit_err = "write_log insert failed: " + log_res->GetError();
+					try {
+						sess->tx_conn->Query("ROLLBACK");
+					} catch (...) {
+					}
+				} else {
+					auto com = sess->tx_conn->Query("COMMIT");
+					if (com->HasError()) {
+						commit_err = "COMMIT failed: " + com->GetError();
+						try {
+							sess->tx_conn->Query("ROLLBACK");
+						} catch (...) {
+						}
+					}
+				}
+				sess->closed = true;
+				sess->tx_conn.reset();
+			}
+			if (!commit_err.empty()) {
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
+				                 NowEpochMs(), 0, 0, commit_err);
+				throw InvalidInputException("MESH_WRITE_ERROR: %s", commit_err);
+			}
+			InvalidateBindSchemaCache(state);
+			try {
+				PublishSelfLsa(*context.db, state);
+			} catch (...) {
+			}
+			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+			                 NowEpochMs(), 1, 0, "");
+			gs->static_rows.push_back({Value("OK")});
+			return std::move(gs);
+		}
+		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_ROLLBACK) {
+			ReapExpiredOwnerTxs(state);
+			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+			std::shared_ptr<MeshOwnerTxSession> sess;
+			{
+				std::lock_guard<std::mutex> guard(state.active_txs_mu);
+				auto it = state.active_txs.find(bind.env.tx_id);
+				if (it != state.active_txs.end() && it->second) {
+					if (it->second->origin != bind.env.origin || it->second->principal_key != pkey) {
+						throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
+						                            bind.env.tx_id, bind.env.origin);
+					}
+					sess = std::move(it->second);
+					state.active_txs.erase(it);
+				}
+			}
+			if (sess) {
+				RollbackAndCloseTxSession(sess);
+			}
+			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+			                 NowEpochMs(), 1, 0, sess ? "" : "idempotent_noop");
+			gs->static_rows.push_back({Value("OK")});
+			return std::move(gs);
+		}
 		// OPT-3: Schema hash for QUERY was already verified in MeshExecBind; avoid duplicate catalog scan/SHA-256 here.
 		if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+			if (!bind.env.tx_id.empty()) {
+				const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+				auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
+				int64_t affected_rows = 0;
+				bool was_replay = false;
+				string write_err;
+				{
+					std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+					if (sess->closed || !sess->tx_conn) {
+						throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
+						                            bind.env.tx_id, state.node_id);
+					}
+					const string write_key = bind.env.qid + ":" + std::to_string(bind.env.batch);
+					auto rit = sess->applied_write_rows.find(write_key);
+					if (rit != sess->applied_write_rows.end()) {
+						affected_rows = rit->second;
+						was_replay = true;
+					} else {
+						if ((bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
+						     bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
+						    !bind.env.schema_hash.empty()) {
+							VerifySchemaHashOnTxConn(*sess->tx_conn, state, bind.env.schema_hash);
+						}
+						ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
+							const string stage_base = "q_" + SanitizeIdentifierSuffix(bind.env.qid);
+							if (std::find(sess->stage_tables.begin(), sess->stage_tables.end(), stage_base) ==
+							    sess->stage_tables.end()) {
+								sess->stage_tables.push_back(stage_base);
+							}
+						}
+						auto exec_res = sess->tx_conn->Query(bind.env.sql);
+						if (exec_res->HasError()) {
+							write_err = exec_res->GetError();
+						} else {
+							if (auto res_chunk = exec_res->Fetch();
+							    res_chunk && res_chunk->size() > 0 && res_chunk->ColumnCount() > 0 &&
+							    res_chunk->data[0].GetType().IsIntegral()) {
+								affected_rows = res_chunk->GetValue(0, 0).GetValue<int64_t>();
+							}
+							sess->applied_write_rows[write_key] = affected_rows;
+							if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+								const string stage_base = "q_" + SanitizeIdentifierSuffix(bind.env.qid);
+								sess->tx_conn->Query("DROP TABLE IF EXISTS " +
+								                     QualifiedMeshTmpTable(state, stage_base));
+							}
+						}
+					}
+				}
+				RefreshOwnerTxActivity(state, bind.env.tx_id);
+				if (!write_err.empty()) {
+					RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+					                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
+					                 NowEpochMs(), 0, 0, write_err);
+					throw InvalidInputException("MESH_WRITE_ERROR: %s", write_err);
+				}
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+				                 NowEpochMs(), affected_rows, 0, was_replay ? "idempotent_replay" : "");
+				gs->static_rows.push_back({Value::BIGINT(affected_rows)});
+				return std::move(gs);
+			}
 			RunWriteTmpTtlGc(*context.db, state);
 			if ((bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 			     bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
@@ -1549,6 +2282,44 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		                 NowEpochMs(), 0, 0, "MESH_DEADLINE", 1, static_cast<int32_t>(bind.env.hop));
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 	}
+
+	// Wave 3 Feature C: Owner-side QUERY inside an active leased transaction session.
+	// Execute on session->tx_conn under exec_mu, materialize result into QueryResultStream,
+	// and release exec_mu immediately before returning so a slow/aborted consumer can never
+	// hold tx_conn's lock or leave a dangling open stream on tx_conn.
+	if (!bind.is_relay && !bind.env.tx_id.empty()) {
+		const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
+		auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
+		unique_ptr<QueryResult> res;
+		bool hit_deadline = false;
+		{
+			std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
+			if (sess->closed || !sess->tx_conn) {
+				throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", bind.env.tx_id,
+				                            state.node_id);
+			}
+			ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+			InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
+			ScopedDeadlineWatchdog tx_wd(state, sess->tx_conn.get(), bind.env.deadline_ms);
+			res = sess->tx_conn->Query(bind.downstream_sql);
+			hit_deadline = tx_wd.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
+			tx_wd.Reset();
+		}
+		RefreshOwnerTxActivity(state, bind.env.tx_id);
+		if (res->HasError() || hit_deadline) {
+			const string err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : res->GetError();
+			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0, NowEpochMs(),
+			                 0, 0, ExtractCleanMeshError(err_msg), 1, static_cast<int32_t>(bind.env.hop));
+			if (hit_deadline) {
+				throw InvalidInputException("%s", err_msg);
+			}
+			throw InvalidInputException("MESH_QUERY_ERROR: %s", err_msg);
+		}
+		gs->materialized_res = std::move(res);
+		return std::move(gs);
+	}
+
 	gs->stream_conn = make_uniq<Connection>(*context.db);
 	if (bind.is_relay) {
 		InvokeMeshHostConnectionMarker(state, *gs->stream_conn);
@@ -1586,7 +2357,7 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	auto &gs = data.global_state->Cast<MeshExecGlobalState>();
 	auto &state = GetMeshState(context);
 
-	if (!gs.stream) {
+	if (!gs.stream && !gs.materialized_res) {
 		idx_t count = 0;
 		while (gs.static_offset < gs.static_rows.size() && count < STANDARD_VECTOR_SIZE) {
 			const auto &row = gs.static_rows[gs.static_offset++];
@@ -1596,6 +2367,38 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			++count;
 		}
 		output.SetCardinalityUnsafe(count);
+		return;
+	}
+
+	if (gs.materialized_res) {
+		if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
+			if (!gs.trace_recorded) {
+				gs.trace_recorded = true;
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs.t0_ms,
+				                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE", 1,
+				                 static_cast<int32_t>(bind.env.hop));
+			}
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded during stream");
+		}
+		gs.current_chunk = gs.materialized_res->Fetch();
+		if (!gs.current_chunk || gs.current_chunk->size() == 0) {
+			output.SetCardinalityUnsafe(0);
+			if (!gs.trace_recorded) {
+				gs.trace_recorded = true;
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs.t0_ms,
+				                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "", 1,
+				                 static_cast<int32_t>(bind.env.hop));
+			}
+			return;
+		}
+		if (gs.t_first_ms == 0) {
+			gs.t_first_ms = NowEpochMs();
+		}
+		gs.total_rows += static_cast<int64_t>(gs.current_chunk->size());
+		gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
+		output.Reference(*gs.current_chunk);
 		return;
 	}
 
@@ -1838,6 +2641,33 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 
 } // namespace
 
+MeshOwnerTxSession::~MeshOwnerTxSession() {
+	std::lock_guard<std::mutex> guard(exec_mu);
+	if (!closed && tx_conn) {
+		closed = true;
+		try {
+			tx_conn->Query("ROLLBACK");
+		} catch (...) {
+		}
+	}
+	tx_conn.reset();
+}
+
+MeshTxReaper::~MeshTxReaper() {
+	std::thread to_join;
+	{
+		std::lock_guard<std::mutex> lock(mu);
+		stop = true;
+		if (thread.joinable()) {
+			to_join = std::move(thread);
+		}
+	}
+	cv.notify_all();
+	if (to_join.joinable()) {
+		to_join.join();
+	}
+}
+
 string QuoteMeshSqlIdentifier(const string &ident) {
 	string out = "\"";
 	for (char c : ident) {
@@ -1934,6 +2764,7 @@ namespace {
 
 thread_local string g_tls_principal_token;
 thread_local string g_tls_session_tz;
+thread_local string g_tls_tx_id;
 
 string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<string> &route,
                                     quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
@@ -1965,8 +2796,16 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	env.principal = g_tls_principal_token;
 	if (!g_tls_session_tz.empty() &&
 	    (kind == quack_mesh::EnvelopeKind::QUERY || kind == quack_mesh::EnvelopeKind::WRITE ||
-	     kind == quack_mesh::EnvelopeKind::WRITE_STAGE || kind == quack_mesh::EnvelopeKind::WRITE_COMMIT)) {
+	     kind == quack_mesh::EnvelopeKind::WRITE_STAGE || kind == quack_mesh::EnvelopeKind::WRITE_COMMIT ||
+	     kind == quack_mesh::EnvelopeKind::TX_BEGIN)) {
 		env.tz = g_tls_session_tz;
+	}
+	if (!g_tls_tx_id.empty() &&
+	    (kind == quack_mesh::EnvelopeKind::QUERY || kind == quack_mesh::EnvelopeKind::WRITE ||
+	     kind == quack_mesh::EnvelopeKind::WRITE_STAGE || kind == quack_mesh::EnvelopeKind::WRITE_COMMIT ||
+	     kind == quack_mesh::EnvelopeKind::TX_BEGIN || kind == quack_mesh::EnvelopeKind::TX_COMMIT ||
+	     kind == quack_mesh::EnvelopeKind::TX_ROLLBACK || kind == quack_mesh::EnvelopeKind::CATALOG)) {
+		env.tx_id = g_tls_tx_id;
 	}
 
 	string err;
@@ -2157,6 +2996,33 @@ void ApplyPerConnectionHttpSettings(Connection &conn, int64_t timeout_ms) {
 	set_local("http_retries", Value::UBIGINT(0));
 	set_local("http_timeout", Value::UBIGINT(http_timeout_s));
 	set_local("http_keep_alive", Value::BOOLEAN(true));
+
+	// Wave 3: Set per-connection quack_fetch_read_ahead = 2 when quack is loaded,
+	// lock_configuration is false, mesh_tune_quack_streaming is enabled, and current value is 0.
+	if (conn.context->db && !Settings::Get<LockConfigurationSetting>(*conn.context->db) &&
+	    GetMeshConfigBool(*conn.context, "mesh_tune_quack_streaming", true)) {
+		try {
+			ExtensionOption ra_opt;
+			if (db_config.TryGetExtensionOption(Identifier("quack_fetch_read_ahead"), ra_opt) &&
+			    ra_opt.setting_index.IsValid()) {
+				Value cur_val;
+				int64_t cur_ra = 0;
+				if (conn.context->TryGetCurrentSetting(Identifier("quack_fetch_read_ahead"), cur_val) &&
+				    !cur_val.IsNull()) {
+					cur_ra = cur_val.GetValue<int64_t>();
+				}
+				if (cur_ra == 0) {
+					Value v = Value::BIGINT(2).DefaultCastAs(ra_opt.type);
+					if (ra_opt.set_function) {
+						ra_opt.set_function(*conn.context, SetScope::LOCAL, v);
+					}
+					conn.context->config.user_settings.SetUserSetting(ra_opt.setting_index.GetIndex(), std::move(v));
+				}
+			}
+		} catch (...) {
+			// Best-effort tuning must never fail query execution.
+		}
+	}
 }
 
 void ApplyPerConnectionTimeZone(Connection &conn, const string &tz) {
@@ -2356,6 +3222,14 @@ ScopedMeshSessionTimeZone::~ScopedMeshSessionTimeZone() {
 	g_tls_session_tz = prev_;
 }
 
+ScopedMeshTxId::ScopedMeshTxId(const string &tx_id) : prev_(g_tls_tx_id) {
+	g_tls_tx_id = tx_id;
+}
+
+ScopedMeshTxId::~ScopedMeshTxId() {
+	g_tls_tx_id = prev_;
+}
+
 MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight, ClientContext *context,
                                      int64_t deadline_ms) {
 	const uint64_t cap = std::max<uint64_t>(max_inflight, 1);
@@ -2490,6 +3364,21 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 	add_global_opt("mesh_parallel_union",
 	               "Execute multi-shard UNION ALL scans in parallel via MeshParallelUnionScan (default true)",
 	               LogicalType::BOOLEAN, Value::BOOLEAN(true));
+	add_global_opt("mesh_parallel_union_max_concurrency",
+	               "Maximum concurrent shard worker threads in MeshParallelUnionScan (default 8)",
+	               LogicalType::UBIGINT, Value::UBIGINT(8), SetScope::AUTOMATIC);
+	add_global_opt("mesh_pool_size_per_peer",
+	               "Maximum pooled outbound transport connections per peer (default 4)",
+	               LogicalType::UBIGINT, Value::UBIGINT(4), SetScope::AUTOMATIC);
+	add_global_opt("mesh_tune_quack_streaming",
+	               "Auto-tune Quack transport streaming parameters such as quack_fetch_read_ahead (default true)",
+	               LogicalType::BOOLEAN, Value::BOOLEAN(true), SetScope::AUTOMATIC);
+	add_global_opt("mesh_tx_timeout_ms",
+	               "Idle lease timeout in milliseconds for owner-side explicit transactions (default 60000, clamped [1000, 600000])",
+	               LogicalType::BIGINT, Value::BIGINT(60000), SetScope::AUTOMATIC);
+	add_global_opt("mesh_max_active_txs",
+	               "Maximum concurrent owner-side active explicit transactions (default 32)",
+	               LogicalType::UBIGINT, Value::UBIGINT(32), SetScope::GLOBAL);
 	add_global_opt("mesh_partial_results",
 	               "Opt-in degraded mode: skip unreachable shards in MeshParallelUnionScan instead of aborting (default false)",
 	               LogicalType::BOOLEAN, Value::BOOLEAN(false));
