@@ -5,6 +5,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "quack_mesh/envelope.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/transport_pool.hpp"
 
 #include <utility>
 #include <vector>
@@ -69,6 +70,31 @@ private:
 	string prev_;
 };
 
+/// RAII thread-local scope for forwarding active explicit-transaction `tx_id` into envelope builders.
+class ScopedMeshTxId {
+public:
+	explicit ScopedMeshTxId(const string &tx_id);
+	~ScopedMeshTxId();
+	ScopedMeshTxId(const ScopedMeshTxId &) = delete;
+	ScopedMeshTxId &operator=(const ScopedMeshTxId &) = delete;
+
+private:
+	string prev_;
+};
+
+/// RAII thread-local scope for forwarding `mesh_pool_size_per_peer` into transport dispatchers.
+class ScopedMeshPoolSize {
+public:
+	explicit ScopedMeshPoolSize(uint64_t pool_size);
+	~ScopedMeshPoolSize();
+	ScopedMeshPoolSize(const ScopedMeshPoolSize &) = delete;
+	ScopedMeshPoolSize &operator=(const ScopedMeshPoolSize &) = delete;
+
+private:
+	bool prev_has_ = false;
+	uint64_t prev_val_ = 4;
+};
+
 /// RAII concurrency guard bounded by `mesh_max_inflight`.
 class MeshInflightGuard {
 public:
@@ -88,14 +114,27 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
 void InvalidateBindSchemaCache(MeshInstanceState &state);
 
+/// Closes and rolls back all active owner-side explicit transactions and joins the tx reaper (C1).
+/// Must be called on `mesh_down()` / host shutdown to break the `DatabaseInstance <-> tx_conn` cycle.
+/// Hosts closing a file-backed database should always invoke `mesh_down()` (or `CloseAllOwnerTxs`)
+/// before dropping the `DatabaseInstance` handle to avoid async teardown on the detached reaper thread (L12).
+void CloseAllOwnerTxs(MeshInstanceState &state);
+
+/// Re-enables owner-side explicit transaction acceptance on `mesh_up()` after `CloseAllOwnerTxs` (C1).
+void ResetOwnerTxManager(MeshInstanceState &state);
+
+/// Computes canonical signed write-set manifest for `TX_COMMIT` (`manifest_sha256=<hex>;count=<N>`) (M11).
+string ComputeTxWriteSetManifest(const vector<string> &ordered_write_keys);
+
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);
 
 /// Submits an envelope along an explicit route (used by fail-fast reroute-once in MeshFragmentScan).
-std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
-SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const vector<string> &route,
-                           quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash = "",
-                           const string &qid = "", int64_t batch = 0, int64_t timeout_ms = 60000);
+/// Uses persistent TCP keep-alive `MeshTransportPool` when eligible, falling back seamlessly to ephemeral `quack_query`.
+PooledTransportResult SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state,
+                                                 const vector<string> &route, quack_mesh::EnvelopeKind kind,
+                                                 const string &sql, const string &schema_hash = "",
+                                                 const string &qid = "", int64_t batch = 0, int64_t timeout_ms = 60000);
 
 /// Marks a direct link as SUSPECT for 15s and recomputes the routing table.
 void MarkLinkSuspect(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
@@ -105,11 +144,11 @@ vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest
                                     const vector<string> &failed_route);
 
 /// Submits an envelope to `dest_node` (supports self-route `{self}` and multi-hop `quack_query` relay).
-/// Returns live `(Connection, QueryResult)` ready for streaming via `QueryResultStream`.
-std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
-SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node, quack_mesh::EnvelopeKind kind,
-                   const string &sql, const string &schema_hash = "", const string &qid = "", int64_t batch = 0,
-                   int64_t timeout_ms = 60000);
+/// Returns live `PooledTransportResult` ready for streaming via `QueryResultStream`.
+PooledTransportResult SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
+                                         quack_mesh::EnvelopeKind kind, const string &sql,
+                                         const string &schema_hash = "", const string &qid = "", int64_t batch = 0,
+                                         int64_t timeout_ms = 60000);
 
 /// Executes an envelope to completion and materializes all rows (for CATALOG, WRITE, WRITE_STAGE, WRITE_COMMIT).
 unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,

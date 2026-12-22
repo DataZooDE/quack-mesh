@@ -5,6 +5,7 @@
 #include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/transport_pool.hpp"
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
@@ -24,11 +25,14 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/parallel/meta_pipeline.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
@@ -107,7 +111,11 @@ bool IsPartialResultsSkippableError(const string &err_msg) {
 	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
 	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
 	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	    err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
+	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_TX_NOT_FOUND") != string::npos ||
+	    err_msg.find("MESH_TX_EXPIRED") != string::npos || err_msg.find("MESH_TX_ABORTED") != string::npos ||
+	    err_msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
+	    err_msg.find("MESH_TX_BUSY") != string::npos ||
+	    err_msg.find("MESH_COMMIT_UNKNOWN") != string::npos ||
 	    err_msg.find("Transferred a partial file") != string::npos ||
 	    err_msg.find("Constraint Error") != string::npos || err_msg.find("Interrupt") != string::npos) {
 		return false;
@@ -116,6 +124,41 @@ bool IsPartialResultsSkippableError(const string &err_msg) {
 	       err_msg.find("MESH_NO_LINK") != string::npos || err_msg.find("IO Error") != string::npos ||
 	       err_msg.find("Could not connect") != string::npos || err_msg.find("Connection refused") != string::npos ||
 	       err_msg.find("timed out") != string::npos || err_msg.find("Timeout") != string::npos;
+}
+
+// ---------------------------------------------------------------------------
+// M1: Per-connection active-query tracker so MeshCatalog::ScanSchemas never
+// calls ClientContext::GetCurrentQuery() when no query is active (e.g.
+// Connection::RelationFromQuery).
+// ---------------------------------------------------------------------------
+
+struct MeshActiveQueryState : public ClientContextState {
+	bool active = false;
+
+	void QueryBegin(ClientContext &) override {
+		active = true;
+	}
+	void QueryEnd() override {
+		active = false;
+	}
+};
+
+class MeshActiveQueryCallback final : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		context.registered_state->GetOrCreate<MeshActiveQueryState>("quack_mesh_active_query");
+	}
+};
+
+void EnsureActiveQueryStateRegistered(ClientContext &context) {
+	context.registered_state->GetOrCreate<MeshActiveQueryState>("quack_mesh_active_query");
+}
+
+bool HasActiveClientQuery(ClientContext &context) {
+	// L11: Lazily register MeshActiveQueryState on connections opened before LOAD quack_mesh
+	// so subsequent queries (including mutual A <-> B ATTACH introspection) track active state safely.
+	auto st = context.registered_state->GetOrCreate<MeshActiveQueryState>("quack_mesh_active_query");
+	return st && st->active;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +224,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 		}
 		stream.reset();
 		conn.reset();
+		pool_lease.reset();
 		inflight_guard.reset();
 		if (started && !trace_recorded && db && mesh_state) {
 			trace_recorded = true;
@@ -204,6 +248,8 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	string schema_hash_spec;
 	string principal_token;
 	string session_tz;
+	string remote_tx_id;
+	uint64_t pool_size = 4;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -213,6 +259,8 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	bool first_chunk_consumed = false;
 	bool trace_recorded = false;
 
+	// L1: Declare pool_lease before conn/stream so C++ reverse destruction destroys stream -> conn -> pool_lease.
+	std::shared_ptr<void> pool_lease;
 	unique_ptr<Connection> conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
@@ -345,8 +393,73 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 	                                            probe_col_sql + ")"));
 }
 
+/// Returns the active MeshTransaction for `remote_node_id` in the current explicit transaction
+/// when that tx has performed uncommitted DDL and therefore requires a private catalog overlay (H6).
+MeshTransaction *TryGetActiveTxWithCatalogOverlay(ClientContext &context, const string &remote_node_id) {
+	if (context.transaction.IsAutoCommit() || !context.transaction.HasActiveTransaction() || remote_node_id.empty()) {
+		return nullptr;
+	}
+	auto &meta = MetaTransaction::Get(context);
+	auto mod_db = meta.ModifiedDatabase();
+	if (mod_db && mod_db->GetCatalog().GetCatalogType() == "mesh") {
+		auto tx_opt = meta.TryGetTransaction(*mod_db);
+		if (tx_opt) {
+			auto &mtx = tx_opt->Cast<MeshTransaction>();
+			if (mtx.remote_tx_open && mtx.remote_tx_invalidates_catalog && mtx.remote_tx_node == remote_node_id) {
+				return &mtx;
+			}
+		}
+	}
+	for (auto &db_ref : meta.OpenedTransactions()) {
+		auto &adb = db_ref.get();
+		if (adb.GetCatalog().GetCatalogType() == "mesh") {
+			auto tx_opt = meta.TryGetTransaction(adb);
+			if (tx_opt) {
+				auto &mtx = tx_opt->Cast<MeshTransaction>();
+				if (mtx.remote_tx_open && mtx.remote_tx_invalidates_catalog && mtx.remote_tx_node == remote_node_id) {
+					return &mtx;
+				}
+			}
+		}
+	}
+	return nullptr;
+}
+
+/// Returns the active owner-side explicit transaction ID for `remote_node_id` in the current
+/// non-autocommit session, or an empty string if no remote tx is open on that node.
+string GetActiveRemoteTxIdForNode(ClientContext &context, const string &remote_node_id) {
+	if (context.transaction.IsAutoCommit() || !context.transaction.HasActiveTransaction() || remote_node_id.empty()) {
+		return "";
+	}
+	auto &meta = MetaTransaction::Get(context);
+	auto mod_db = meta.ModifiedDatabase();
+	if (mod_db && mod_db->GetCatalog().GetCatalogType() == "mesh") {
+		auto tx_opt = meta.TryGetTransaction(*mod_db);
+		if (tx_opt) {
+			auto &mtx = tx_opt->Cast<MeshTransaction>();
+			if (mtx.remote_tx_open && mtx.remote_tx_node == remote_node_id) {
+				return mtx.remote_tx_id;
+			}
+		}
+	}
+	for (auto &db_ref : meta.OpenedTransactions()) {
+		auto &adb = db_ref.get();
+		if (adb.GetCatalog().GetCatalogType() == "mesh") {
+			auto tx_opt = meta.TryGetTransaction(adb);
+			if (tx_opt) {
+				auto &mtx = tx_opt->Cast<MeshTransaction>();
+				if (mtx.remote_tx_open && mtx.remote_tx_node == remote_node_id) {
+					return mtx.remote_tx_id;
+				}
+			}
+		}
+	}
+	return "";
+}
+
 void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, MeshInstanceState &state) {
 	gs.deadline_watchdog.Reset();
+	MarkPooledLeaseUnhealthy(gs.pool_lease);
 	if (gs.stream) {
 		try {
 			gs.stream->Close();
@@ -361,6 +474,7 @@ void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, Me
 	}
 	gs.stream.reset();
 	gs.conn.reset();
+	gs.pool_lease.reset();
 	gs.closed = true;
 	gs.inflight_guard.reset();
 	if (!gs.trace_recorded) {
@@ -425,6 +539,8 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 
 	ScopedMeshPrincipalToken principal_scope(gs.principal_token);
 	ScopedMeshSessionTimeZone tz_scope(gs.session_tz);
+	ScopedMeshTxId tx_scope(gs.remote_tx_id);
+	ScopedMeshPoolSize pool_scope(gs.pool_size);
 	gs.inflight_guard = std::make_unique<MeshInflightGuard>(state, gs.max_inflight, &context, gs.deadline_ms);
 
 	const int64_t dispatch_ms = NowEpochMs();
@@ -442,25 +558,38 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 		const int64_t rem_timeout_ms =
 		    gs.deadline_ms > 0 ? std::max<int64_t>(50, gs.deadline_ms - now_ms) : gs.query_timeout_ms;
 		try {
-			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, schema_hash_spec, gs.qid, 0, rem_timeout_ms);
-			gs.conn = std::move(pair.first);
-			gs.stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
+			auto submitted = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try,
+			                                            quack_mesh::EnvelopeKind::QUERY, sql, schema_hash_spec, gs.qid,
+			                                            0, rem_timeout_ms);
+			// L1: Move pool_lease BEFORE conn and stream so if QueryResultStream ctor throws,
+			// gs owns pool_lease and destroys stream -> conn -> pool_lease cleanly.
+			gs.pool_lease = std::move(submitted.lease);
+			gs.conn = std::move(submitted.conn);
+			gs.stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(submitted.res));
 			gs.route = route_to_try;
 			gs.attempt = attempt_no;
 			gs.deadline_watchdog.Arm(state, gs.conn.get(), gs.deadline_ms);
 			gs.prefetched_first_chunk = gs.stream->Fetch();
 			if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
 				gs.deadline_watchdog.Reset();
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
 				gs.stream.reset();
 				gs.conn.reset();
+				gs.pool_lease.reset();
 				return "MESH_DEADLINE: query deadline exceeded";
 			}
 			if (gs.stream->HasError()) {
 				const string stream_err = gs.stream->GetError();
 				gs.deadline_watchdog.Reset();
+				if (!quack_mesh::IsSlotPreservingRemoteMeshError(stream_err) &&
+				    (IsRetryableMeshTransportError(stream_err) ||
+				     stream_err.find("Transferred a partial file") != string::npos ||
+				     stream_err.find("IO Error") != string::npos)) {
+					MarkPooledLeaseUnhealthy(gs.pool_lease);
+				}
 				gs.stream.reset();
 				gs.conn.reset();
+				gs.pool_lease.reset();
 				return stream_err;
 			}
 			gs.t_first_ms = NowEpochMs();
@@ -469,12 +598,20 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 			const bool hit_deadline =
 			    gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms);
 			gs.deadline_watchdog.Reset();
+			const string ex_msg = ex.what();
+			if (hit_deadline || (!quack_mesh::IsSlotPreservingRemoteMeshError(ex_msg) &&
+			                     (IsRetryableMeshTransportError(ex_msg) ||
+			                      ex_msg.find("Transferred a partial file") != string::npos ||
+			                      ex_msg.find("IO Error") != string::npos))) {
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
+			}
 			gs.stream.reset();
 			gs.conn.reset();
+			gs.pool_lease.reset();
 			if (hit_deadline) {
 				return "MESH_DEADLINE: query deadline exceeded";
 			}
-			return ex.what();
+			return ex_msg;
 		}
 	};
 
@@ -604,6 +741,7 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 	}
 	if (context.IsInterrupted()) {
 		gs.deadline_watchdog.Reset();
+		MarkPooledLeaseUnhealthy(gs.pool_lease);
 		if (gs.stream) {
 			try {
 				gs.stream->Close();
@@ -616,6 +754,9 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 			} catch (...) {
 			}
 		}
+		gs.stream.reset();
+		gs.conn.reset();
+		gs.pool_lease.reset();
 		gs.closed = true;
 		gs.inflight_guard.reset();
 		throw InterruptException();
@@ -639,9 +780,17 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 				AbortMeshScanOnDeadline(context, gs, state);
 			}
 			gs.deadline_watchdog.Reset();
+			const string msg = SanitizeMeshError(ex.what());
+			if (!quack_mesh::IsSlotPreservingRemoteMeshError(msg) &&
+			    (IsRetryableMeshTransportError(msg) || msg.find("Transferred a partial file") != string::npos ||
+			     msg.find("IO Error") != string::npos)) {
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
+			}
+			gs.stream.reset();
+			gs.conn.reset();
+			gs.pool_lease.reset();
 			gs.closed = true;
 			gs.inflight_guard.reset();
-			const string msg = SanitizeMeshError(ex.what());
 			if (msg.find("MESH_DEADLINE") != string::npos) {
 				AbortMeshScanOnDeadline(context, gs, state);
 			}
@@ -676,6 +825,9 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
 		gs.deadline_watchdog.Reset();
+		gs.stream.reset();
+		gs.conn.reset();
+		gs.pool_lease.reset();
 		gs.closed = true;
 		gs.inflight_guard.reset();
 		output.SetCardinalityUnsafe(0);
@@ -773,6 +925,8 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	gs->schema_hash_spec = sh_spec.dump();
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -802,6 +956,8 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	gs->expected_types = bind.column_types;
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -861,6 +1017,8 @@ struct MeshParallelUnionGlobalState : public GlobalTableFunctionState {
 	MeshInstanceState *mesh_state = nullptr;
 	string principal_token;
 	string session_tz;
+	std::unordered_map<string, string> node_tx_ids;
+	uint64_t pool_size = 4;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -892,6 +1050,7 @@ unique_ptr<GlobalTableFunctionState> MeshParallelUnionScanInitGlobal(ClientConte
 	gs->mesh_state = &state;
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->deadline_ms = NowEpochMs() + gs->query_timeout_ms;
@@ -902,7 +1061,20 @@ unique_ptr<GlobalTableFunctionState> MeshParallelUnionScanInitGlobal(ClientConte
 	}
 
 	const idx_t db_threads = std::max<idx_t>(1, NumericCast<idx_t>(TaskScheduler::GetScheduler(*context.db).NumberOfThreads()));
-	gs->max_threads = bind.branches.empty() ? 1 : std::max<idx_t>(1, std::min<idx_t>(bind.branches.size(), db_threads));
+	const idx_t max_concurrency =
+	    std::max<idx_t>(1, NumericCast<idx_t>(GetMeshConfigUInt64(context, "mesh_parallel_union_max_concurrency", 8)));
+	gs->max_threads =
+	    bind.branches.empty() ? 1 : std::max<idx_t>(1, std::min<idx_t>({bind.branches.size(), max_concurrency, db_threads}));
+
+	// Snapshot active remote tx IDs per branch owner on the main thread before parallel execution.
+	for (const auto &br : bind.branches) {
+		if (!br.remote_node_id.empty() && gs->node_tx_ids.find(br.remote_node_id) == gs->node_tx_ids.end()) {
+			const string tx_id = GetActiveRemoteTxIdForNode(context, br.remote_node_id);
+			if (!tx_id.empty()) {
+				gs->node_tx_ids[br.remote_node_id] = tx_id;
+			}
+		}
+	}
 
 	std::unordered_set<const MeshSemiJoinState *> registered_sjs;
 	for (const auto &br : bind.branches) {
@@ -954,6 +1126,10 @@ void MeshParallelUnionScanExecute(ClientContext &context, TableFunctionInput &da
 			scan->expected_types = bind.column_types;
 			scan->principal_token = gs.principal_token;
 			scan->session_tz = gs.session_tz;
+			if (auto tx_it = gs.node_tx_ids.find(branch.remote_node_id); tx_it != gs.node_tx_ids.end()) {
+				scan->remote_tx_id = tx_it->second;
+			}
+			scan->pool_size = gs.pool_size;
 			scan->max_inflight = gs.max_inflight;
 			scan->query_timeout_ms = gs.query_timeout_ms;
 			scan->qid = GenerateQid();
@@ -1149,6 +1325,9 @@ TableFunction CreateMeshFragmentScanFunction() {
 		if (!bind.table_entry) {
 			return nullptr;
 		}
+		if (!GetActiveRemoteTxIdForNode(context, bind.remote_node_id).empty()) {
+			return nullptr;
+		}
 		return const_cast<TableCatalogEntry *>(bind.table_entry.get())->GetStatistics(context, column_index);
 	};
 	fn.cardinality = [](ClientContext &context, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
@@ -1157,6 +1336,9 @@ TableFunction CreateMeshFragmentScanFunction() {
 		}
 		const auto &bind = bind_data_p->Cast<MeshScanBindData>();
 		if (!bind.table_entry) {
+			return nullptr;
+		}
+		if (!GetActiveRemoteTxIdForNode(context, bind.remote_node_id).empty()) {
 			return nullptr;
 		}
 		auto &mcat = const_cast<Catalog &>(bind.table_entry->catalog).Cast<MeshCatalog>();
@@ -1300,21 +1482,188 @@ void ExecuteAtomicMeshWrites(DatabaseInstance &db, MeshInstanceState &state, con
 	}
 }
 
+bool IsDeterministicTxBeginRejection(const string &msg) {
+	return msg.find("MESH_WRITE_DENIED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+	       msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_OVERLOADED") != string::npos ||
+	       msg.find("MESH_REVOKED") != string::npos || msg.find("MESH_MULTI_NODE_WRITE") != string::npos ||
+	       msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos;
+}
+
+bool IsAmbiguousCommitError(const string &msg) {
+	// R3-3: Explicit MESH_COMMIT_UNKNOWN always takes precedence over any wrapped tags.
+	if (msg.find("MESH_COMMIT_UNKNOWN") != string::npos) {
+		return true;
+	}
+	// L10 + F1: Fail closed to MESH_COMMIT_UNKNOWN unless the error is a deterministic,
+	// owner-level transaction rejection proving COMMIT did not apply. Excludes MESH_NOT_READY /
+	// MESH_REVOKED / MESH_AUTHN_FAILED so a pooled resend or ephemeral fallback after a dropped
+	// connection cannot mask ambiguity from attempt 1.
+	if (msg.find("MESH_WRITE_ERROR") != string::npos || msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
+	    msg.find("MESH_TX_NOT_FOUND") != string::npos || msg.find("MESH_TX_EXPIRED") != string::npos ||
+	    msg.find("MESH_TX_ABORTED") != string::npos || msg.find("MESH_TX_BUSY") != string::npos ||
+	    msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_WRITE_DENIED") != string::npos ||
+	    msg.find("MESH_SCHEMA_CHANGED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
+	    msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_MISROUTED") != string::npos ||
+	    msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
+	    msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_MULTI_NODE_WRITE") != string::npos) {
+		return false;
+	}
+	return true;
+}
+
+/// H5 + M5 + M9 + M12: Lazily opens the owner-side leased DuckDB transaction at EXECUTION start
+/// (NEVER during EXPLAIN / PREPARE planning!) BEFORE a DML statement's child scan executes so both
+/// read and write share one MVCC snapshot, sends the actual target write operation/table intent in
+/// TX_BEGIN for OAuth policy checks (M9), and sends best-effort TX_ROLLBACK on ambiguous TX_BEGIN failure.
+MeshTransaction *EnsureRemoteTxOpen(ClientContext &context, MeshCatalog &catalog, const string &write_intent_sql = "") {
+	if (context.transaction.IsAutoCommit()) {
+		return nullptr;
+	}
+	const string &target_node = catalog.remote_node_id;
+	auto &meta = MetaTransaction::Get(context);
+	for (auto &db_ref : meta.OpenedTransactions()) {
+		auto &adb = db_ref.get();
+		if (adb.GetCatalog().GetCatalogType() == "mesh") {
+			auto other_opt = meta.TryGetTransaction(adb);
+			if (other_opt) {
+				auto &other_tx = other_opt->Cast<MeshTransaction>();
+				if (other_tx.remote_tx_open && other_tx.remote_tx_node != target_node) {
+					throw InvalidInputException(
+					    "MESH_MULTI_NODE_WRITE: transaction already opened remote write transaction on '%s', "
+					    "cannot also write to '%s'",
+					    other_tx.remote_tx_node, target_node);
+				}
+			}
+		}
+	}
+
+	auto &tx = Transaction::Get(context, catalog).Cast<MeshTransaction>();
+	if (tx.remote_tx_open && tx.remote_tx_node != target_node) {
+		throw InvalidInputException(
+		    "MESH_MULTI_NODE_WRITE: transaction already opened remote write transaction on '%s', "
+		    "cannot also write to '%s'",
+		    tx.remote_tx_node, target_node);
+	}
+
+	const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
+	const string principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	const string session_tz = GetMeshConfigString(context, "TimeZone", "");
+	tx.db = context.db.get();
+	tx.principal_token = principal_token;
+	tx.session_tz = session_tz;
+	tx.query_timeout_ms = timeout_ms;
+
+	if (tx.remote_tx_open) {
+		return &tx;
+	}
+
+	auto &state = GetMeshState(context);
+	const string new_tx_id = GenerateQid();
+	const int64_t tx_timeout_ms =
+	    std::clamp<int64_t>(GetMeshConfigInt64(context, "mesh_tx_timeout_ms", 60000), 1000, 600000);
+	Json tx_opts = Json::object();
+	tx_opts["lease_timeout_ms"] = tx_timeout_ms;
+	if (!write_intent_sql.empty()) {
+		tx_opts["write_intent_sql"] = write_intent_sql;
+	}
+
+	ScopedMeshPrincipalToken principal_scope(principal_token);
+	ScopedMeshSessionTimeZone tz_scope(session_tz);
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
+	ScopedMeshTxId begin_scope(new_tx_id);
+	try {
+		ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_BEGIN, tx_opts.dump(), "",
+		                    GenerateQid(), 0, timeout_ms);
+	} catch (std::exception &ex) {
+		const string err_msg = ex.what();
+		// M12: If TX_BEGIN failed with an ambiguous timeout/transport error, send best-effort
+		// TX_ROLLBACK so any late-arriving TX_BEGIN is rolled back or tombstoned on the owner.
+		if (!IsDeterministicTxBeginRejection(err_msg)) {
+			try {
+				ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "",
+				                    GenerateQid(), 0, std::min<int64_t>(timeout_ms, 5000));
+			} catch (...) {
+			}
+		}
+		throw;
+	}
+	tx.remote_tx_id = new_tx_id;
+	tx.remote_tx_node = target_node;
+	tx.remote_tx_open = true;
+	return &tx;
+}
+
 void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vector<PendingMeshWrite> &writes) {
 	if (writes.empty()) {
 		return;
 	}
+	auto &state = GetMeshState(context);
+	const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
+	const string principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	const string session_tz = GetMeshConfigString(context, "TimeZone", "");
+	ScopedMeshPrincipalToken principal_scope(principal_token);
+	ScopedMeshSessionTimeZone tz_scope(session_tz);
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
+
 	if (!context.transaction.IsAutoCommit()) {
-		auto &tx = Transaction::Get(context, catalog).Cast<MeshTransaction>();
-		for (auto &w : writes) {
-			tx.pending_writes.push_back(std::move(w));
+		const string &target_node = writes[0].target_node;
+		auto *tx_ptr = EnsureRemoteTxOpen(context, catalog);
+		D_ASSERT(tx_ptr);
+		auto &tx = *tx_ptr;
+		if (tx.remote_tx_node != target_node) {
+			throw InvalidInputException(
+			    "MESH_MULTI_NODE_WRITE: transaction already opened remote write transaction on '%s', "
+			    "cannot also write to '%s'",
+			    tx.remote_tx_node, target_node);
+		}
+
+		bool invalidate_catalog = false;
+		ScopedMeshTxId tx_scope(tx.remote_tx_id);
+		try {
+			for (const auto &w : writes) {
+				if (w.target_node != tx.remote_tx_node) {
+					throw InvalidInputException(
+					    "MESH_MULTI_NODE_WRITE: transaction already modified '%s', cannot also write to '%s'",
+					    tx.remote_tx_node, w.target_node);
+				}
+				ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch,
+				                    timeout_ms);
+				// M11: Record ordered applied write key for signed TX_COMMIT manifest verification.
+				const string write_key = w.qid + ":" + std::to_string(w.batch);
+				if (tx.applied_write_key_set.insert(write_key).second) {
+					tx.applied_write_keys.push_back(write_key);
+				}
+				if (w.invalidates_catalog) {
+					invalidate_catalog = true;
+					tx.remote_tx_invalidates_catalog = true;
+				}
+				if (!w.schema_hash.empty()) {
+					Json sh = Json::parse(w.schema_hash, nullptr, false);
+					if (sh.is_object()) {
+						for (auto it = sh.begin(); it != sh.end(); ++it) {
+							tx.dirtied_tables.insert(it.key());
+						}
+					}
+				}
+			}
+			// H6: Invalidate ONLY this transaction's private catalog overlay while uncommitted.
+			// Shared MeshCatalog::schemas is never polluted with uncommitted DDL.
+			if (invalidate_catalog) {
+				tx.tx_catalog_overlays.erase(target_node);
+			}
+		} catch (std::exception &ex) {
+			if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
+				if (tx.remote_tx_invalidates_catalog) {
+					tx.tx_catalog_overlays.erase(target_node);
+				} else {
+					InvalidatePeerCatalogCache(*context.db, target_node);
+				}
+			}
+			throw;
 		}
 		return;
 	}
-	auto &state = GetMeshState(context);
-	const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
-	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	ScopedMeshSessionTimeZone tz_scope(GetMeshConfigString(context, "TimeZone", ""));
+
 	bool invalidate_catalog = false;
 	for (const auto &w : writes) {
 		if (w.invalidates_catalog) {
@@ -1386,7 +1735,38 @@ public:
 		return true;
 	}
 
+	string MakeTxBeginIntentSql() const {
+		const string target = QuoteMeshSqlIdentifier(schema_name) + "." + QuoteMeshSqlIdentifier(table_name);
+		switch (op_kind) {
+		case MeshWriteOpKind::INSERT:
+			return "INSERT INTO " + target + " VALUES (NULL)";
+		case MeshWriteOpKind::UPDATE: {
+			const string col = (!update_cols.empty() && update_cols[0].index < target_col_names.size())
+			                       ? QuoteMeshSqlIdentifier(target_col_names[update_cols[0].index])
+			                       : (!target_col_names.empty() ? QuoteMeshSqlIdentifier(target_col_names[0]) : "\"_\"");
+			return "UPDATE " + target + " SET " + col + " = " + col + " WHERE FALSE";
+		}
+		case MeshWriteOpKind::DELETE:
+			return "DELETE FROM " + target + " WHERE FALSE";
+		case MeshWriteOpKind::CTAS:
+			return "CREATE TABLE " + target + " (_ INTEGER)";
+		}
+		return "";
+	}
+
+	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override {
+		// M5 + H5: Open remote tx at EXECUTION start (never during EXPLAIN/PREPARE planning!)
+		// BEFORE any child pipelines (even multi-pipeline aggregations/joins) or MeshScanInitGlobal run!
+		if (!skip_noop) {
+			EnsureRemoteTxOpen(current.GetClientContext(), catalog, MakeTxBeginIntentSql());
+		}
+		PhysicalOperator::BuildPipelines(current, meta_pipeline);
+	}
+
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		if (!skip_noop) {
+			EnsureRemoteTxOpen(context, catalog, MakeTxBeginIntentSql());
+		}
 		return make_uniq<MeshWriteGlobalState>(context, input_types);
 	}
 
@@ -1765,7 +2145,7 @@ unique_ptr<Catalog> MeshAttach(optional_ptr<StorageExtensionInfo>, ClientContext
 	if (target_node.empty()) {
 		throw InvalidInputException("MESH_MALFORMED: ATTACH TYPE mesh requires a target node id (mesh:<node_id>)");
 	}
-	(void)context;
+	EnsureActiveQueryStateRegistered(context);
 	return make_uniq<MeshCatalog>(db, std::move(target_node));
 }
 
@@ -1780,11 +2160,39 @@ unique_ptr<TransactionManager> MeshCreateTransactionManager(optional_ptr<Storage
 // MeshTransaction & MeshTransactionManager
 // ---------------------------------------------------------------------------
 
-MeshTransaction::MeshTransaction(TransactionManager &manager, ClientContext &context)
-    : Transaction(manager, context) {
+void SendBestEffortRemoteRollback(MeshTransaction &tx) {
+	if (!tx.remote_tx_open) {
+		return;
+	}
+	tx.remote_tx_open = false;
+	const string tx_id = tx.remote_tx_id;
+	const string target_node = tx.remote_tx_node;
+	DatabaseInstance *db = tx.db;
+	if (!db || tx_id.empty() || target_node.empty()) {
+		return;
+	}
+	try {
+		auto &state = GetMeshState(*db);
+		if (state.initialized) {
+			ScopedMeshPrincipalToken principal_scope(tx.principal_token);
+			ScopedMeshSessionTimeZone tz_scope(tx.session_tz);
+			ScopedMeshTxId tx_scope(tx_id);
+			ExecuteMeshEnvelope(*db, state, target_node, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", GenerateQid(),
+			                    0, std::min<int64_t>(tx.query_timeout_ms, 10000));
+		}
+	} catch (...) {
+		// Best-effort rollback must never throw during transaction abort/teardown.
+	}
+	// H6: Shared catalog was never polluted by uncommitted tx DDL, so no shared invalidation needed on rollback.
 }
 
-MeshTransaction::~MeshTransaction() = default;
+MeshTransaction::MeshTransaction(TransactionManager &manager, ClientContext &context)
+    : Transaction(manager, context), db(context.db.get()) {
+}
+
+MeshTransaction::~MeshTransaction() {
+	SendBestEffortRemoteRollback(*this);
+}
 
 MeshTransactionManager::MeshTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
 }
@@ -1808,6 +2216,42 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 			owned = std::move(it->second);
 			transactions.erase(it);
 		}
+	}
+	if (owned && owned->remote_tx_open) {
+		const string tx_id = owned->remote_tx_id;
+		const string target_node = owned->remote_tx_node;
+		const bool invalidates_catalog = owned->remote_tx_invalidates_catalog;
+		// M11: Send signed write-set manifest in TX_COMMIT payload.
+		const string manifest = ComputeTxWriteSetManifest(owned->applied_write_keys);
+		owned->remote_tx_open = false;
+		try {
+			auto &state = GetMeshState(context);
+			const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
+			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+			ScopedMeshSessionTimeZone tz_scope(GetMeshConfigString(context, "TimeZone", ""));
+			ScopedMeshTxId tx_scope(tx_id);
+			ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
+			ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "",
+			                    GenerateQid(), 0, timeout_ms);
+			if (invalidates_catalog) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			} else {
+				InvalidatePeerStatsCache(*context.db, target_node);
+			}
+		} catch (std::exception &ex) {
+			const string err_msg = ex.what();
+			if (invalidates_catalog || err_msg.find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			}
+			// M4: Distinguish ambiguous transport/deadline failure from deterministic owner abort.
+			if (IsAmbiguousCommitError(err_msg)) {
+				return ErrorData(InvalidInputException(
+				    "MESH_COMMIT_UNKNOWN(tx_id=%s): commit outcome uncertain on '%s': %s", tx_id, target_node,
+				    err_msg));
+			}
+			return ErrorData(ex);
+		}
+		return ErrorData();
 	}
 	if (owned && !owned->pending_writes.empty()) {
 		try {
@@ -1839,8 +2283,18 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 }
 
 void MeshTransactionManager::RollbackTransaction(Transaction &transaction) {
-	lock_guard<mutex> guard(lock);
-	transactions.erase(transaction);
+	unique_ptr<MeshTransaction> owned;
+	{
+		lock_guard<mutex> guard(lock);
+		auto it = transactions.find(transaction);
+		if (it != transactions.end()) {
+			owned = std::move(it->second);
+			transactions.erase(it);
+		}
+	}
+	if (owned) {
+		SendBestEffortRemoteRollback(*owned);
+	}
 }
 
 void MeshTransactionManager::Checkpoint(ClientContext &, bool) {
@@ -1875,6 +2329,11 @@ unique_ptr<BaseStatistics> MeshTableEntry::GetStatistics(ClientContext &context,
 	const auto &col = columns.GetColumn(PhysicalIndex(column_id));
 	const auto &col_type = col.Type();
 	auto &mcat = catalog.Cast<MeshCatalog>();
+	// Wave 3 Feature C: Never prune via pre-transaction zone-map bounds when the current
+	// explicit transaction has an open live write session on this owner!
+	if (!GetActiveRemoteTxIdForNode(context, mcat.remote_node_id).empty()) {
+		return nullptr;
+	}
 	uint64_t row_count = 0;
 	MeshColumnStats cstats;
 	if (!mcat.GetColumnStats(context, schema.name.GetIdentifierName(), name.GetIdentifierName(),
@@ -1990,7 +2449,8 @@ TableStorageInfo MeshTableEntry::GetStorageInfo(ClientContext &) {
 // MeshSchemaEntry
 // ---------------------------------------------------------------------------
 
-MeshSchemaEntry::MeshSchemaEntry(Catalog &catalog, CreateSchemaInfo &info) : SchemaCatalogEntry(catalog, info) {
+MeshSchemaEntry::MeshSchemaEntry(Catalog &catalog, CreateSchemaInfo &info, bool is_tx_overlay_p)
+    : SchemaCatalogEntry(catalog, info), is_tx_overlay(is_tx_overlay_p) {
 }
 
 void MeshSchemaEntry::ClearTables() {
@@ -2068,7 +2528,16 @@ optional_ptr<CatalogEntry> MeshSchemaEntry::CreateTable(CatalogTransaction trans
 			}
 		}
 		if (transaction.HasContext()) {
-			catalog.Cast<MeshCatalog>().EnsureCatalogLoaded(transaction.GetContext(), name.GetIdentifierName(), tname);
+			auto &mcat = catalog.Cast<MeshCatalog>();
+			if (is_tx_overlay) {
+				if (auto *overlay_tx =
+				        TryGetActiveTxWithCatalogOverlay(transaction.GetContext(), mcat.remote_node_id)) {
+					mcat.EnsureTxCatalogOverlayLoaded(transaction.GetContext(), *overlay_tx, name.GetIdentifierName(),
+					                                  tname);
+				}
+			} else {
+				mcat.EnsureCatalogLoaded(transaction.GetContext(), name.GetIdentifierName(), tname);
+			}
 			std::lock_guard<std::mutex> guard(tables_mu);
 			auto it = tables.find(tname);
 			if (it != tables.end()) {
@@ -2101,8 +2570,15 @@ optional_ptr<CatalogEntry> MeshSchemaEntry::LookupEntry(CatalogTransaction trans
 		}
 	}
 	if (transaction.HasContext()) {
-		catalog.Cast<MeshCatalog>().EnsureCatalogLoaded(transaction.GetContext(), name.GetIdentifierName(),
-		                                                lookup_info.GetEntryName());
+		auto &mcat = catalog.Cast<MeshCatalog>();
+		if (is_tx_overlay) {
+			if (auto *overlay_tx = TryGetActiveTxWithCatalogOverlay(transaction.GetContext(), mcat.remote_node_id)) {
+				mcat.EnsureTxCatalogOverlayLoaded(transaction.GetContext(), *overlay_tx, name.GetIdentifierName(),
+				                                  lookup_info.GetEntryName());
+			}
+		} else {
+			mcat.EnsureCatalogLoaded(transaction.GetContext(), name.GetIdentifierName(), lookup_info.GetEntryName());
+		}
 		std::lock_guard<std::mutex> guard(tables_mu);
 		auto it = tables.find(lookup_info.GetEntryName());
 		if (it != tables.end()) {
@@ -2250,6 +2726,7 @@ void MeshCatalog::EnsureStatsLoaded(ClientContext &context) {
 	g_tls_refreshing_catalogs.insert(this);
 
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::STATS, "");
 	auto chunk = res->Fetch();
 	if (!chunk || chunk->size() == 0) {
@@ -2335,6 +2812,9 @@ bool MeshCatalog::GetTableStats(ClientContext &context, const string &schema, co
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return false;
 	}
+	if (!GetActiveRemoteTxIdForNode(context, remote_node_id).empty()) {
+		return false;
+	}
 	try {
 		EnsureStatsLoaded(context);
 	} catch (...) {
@@ -2386,6 +2866,144 @@ bool MeshCatalog::GetColumnStats(ClientContext &context, const string &schema, c
 	}
 	out = ncol->second;
 	return true;
+}
+
+namespace {
+
+void PopulateMeshSchemasFromJson(MeshCatalog &catalog, ClientContext &context, const Json &schemas_json,
+                                 case_insensitive_map_t<unique_ptr<MeshSchemaEntry>> &target_schemas,
+                                 bool is_tx_overlay) {
+	// Track present tables per schema so unchanged tables stay in place without retiring.
+	for (auto sit = schemas_json.begin(); sit != schemas_json.end(); ++sit) {
+		const string sname = sit.key();
+		auto existing_schema = target_schemas.find(sname);
+		if (existing_schema == target_schemas.end()) {
+			CreateSchemaInfo sinfo;
+			sinfo.SetSchema(Identifier(sname));
+			auto s_entry = make_uniq<MeshSchemaEntry>(catalog, sinfo, is_tx_overlay);
+			existing_schema = target_schemas.emplace(sname, std::move(s_entry)).first;
+		}
+		auto &schema_entry = *existing_schema->second;
+		const auto &tables_json = sit.value();
+		if (!tables_json.is_object()) {
+			schema_entry.ClearTables();
+			continue;
+		}
+		// Check if any previously cached table disappeared; if so clear and rebuild cleanly.
+		bool dropped_any = false;
+		schema_entry.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (!tables_json.contains(entry.name.GetIdentifierName())) {
+				dropped_any = true;
+			}
+		});
+		if (dropped_any) {
+			schema_entry.ClearTables();
+		}
+		for (auto tit = tables_json.begin(); tit != tables_json.end(); ++tit) {
+			const string tname = tit.key();
+			const auto &tmeta = tit.value();
+			const string shash = tmeta.value("schema_hash", string());
+			const string ttype = tmeta.value("table_type", string("BASE TABLE"));
+			CreateTableInfo tinfo(schema_entry, Identifier(tname));
+			if (tmeta.contains("columns") && tmeta["columns"].is_array()) {
+				idx_t col_idx = 0;
+				for (const auto &cjson : tmeta["columns"]) {
+					const string cname = cjson.value("name", string());
+					const string ctype_str = cjson.value("type", string("VARCHAR"));
+					LogicalType ltype = TransformStringToLogicalType(ctype_str, context);
+					ColumnDefinition col_def(Identifier(cname), std::move(ltype));
+					if (cjson.contains("default_expr") && cjson["default_expr"].is_string()) {
+						const string def_str = cjson["default_expr"].get<string>();
+						if (!def_str.empty()) {
+							try {
+								Parser def_parser(Parser::GetBuiltinParser());
+								auto parsed_exprs = def_parser.ParseExpressionList(def_str);
+								if (parsed_exprs.size() == 1 && parsed_exprs[0]) {
+									col_def.SetDefaultValue(std::move(parsed_exprs[0]));
+								}
+							} catch (...) {
+								// Ignore unparseable/remote-only default expressions safely.
+							}
+						}
+					}
+					tinfo.columns.AddColumn(std::move(col_def));
+					if (cjson.value("not_null", false)) {
+						tinfo.constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(col_idx)));
+					}
+					++col_idx;
+				}
+			}
+			auto tbl_entry = make_uniq<MeshTableEntry>(catalog, schema_entry, tinfo, shash, ttype);
+			schema_entry.AddOrReplaceTable(std::move(tbl_entry));
+		}
+	}
+	for (auto &sp : target_schemas) {
+		if (!schemas_json.contains(sp.first)) {
+			sp.second->ClearTables();
+		}
+	}
+}
+
+} // namespace
+
+MeshTxCatalogOverlay &MeshCatalog::EnsureTxCatalogOverlayLoaded(ClientContext &context, MeshTransaction &tx,
+                                                                const string &requested_schema,
+                                                                const string &requested_table) {
+	auto &overlay_ptr = tx.tx_catalog_overlays[remote_node_id];
+	if (!overlay_ptr) {
+		overlay_ptr = make_uniq<MeshTxCatalogOverlay>();
+	}
+	auto &overlay = *overlay_ptr;
+	if (g_tls_refreshing_catalogs.count(this) > 0) {
+		return overlay;
+	}
+
+	bool need_refresh = !overlay.loaded;
+	if (!need_refresh && !requested_schema.empty()) {
+		auto sit = overlay.schemas.find(requested_schema);
+		if (sit == overlay.schemas.end() || !sit->second) {
+			need_refresh = true;
+		} else if (!requested_table.empty()) {
+			bool found = false;
+			sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+				if (StringUtil::CIEquals(entry.name.GetIdentifierName(), requested_table)) {
+					found = true;
+				}
+			});
+			if (!found) {
+				need_refresh = true;
+			}
+		}
+	}
+	if (!need_refresh) {
+		return overlay;
+	}
+
+	auto &state = GetMeshState(context);
+	struct TlsRefreshGuard {
+		const MeshCatalog *self;
+		~TlsRefreshGuard() {
+			g_tls_refreshing_catalogs.erase(self);
+		}
+	} tls_guard{this};
+	g_tls_refreshing_catalogs.insert(this);
+
+	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+	ScopedMeshTxId tx_scope(tx.remote_tx_id);
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
+	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
+	auto chunk = res->Fetch();
+	if (!chunk || chunk->size() == 0) {
+		throw InvalidInputException("MESH_QUERY_ERROR: empty CATALOG reply from '%s'", remote_node_id);
+	}
+	const string cat_json_str = chunk->GetValue(0, 0).ToString();
+	Json root = Json::parse(cat_json_str, nullptr, false);
+	if (root.is_discarded() || !root.is_object() || !root.contains("schemas") || !root["schemas"].is_object()) {
+		throw InvalidInputException("MESH_MALFORMED: invalid CATALOG JSON from '%s'", remote_node_id);
+	}
+	PopulateMeshSchemasFromJson(*this, context, root["schemas"], overlay.schemas, true);
+	overlay.loaded = true;
+	return overlay;
 }
 
 void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requested_schema,
@@ -2476,6 +3094,9 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 
 	try {
 		ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+		// H6: Shared EnsureCatalogLoaded NEVER attaches tx_id; committed catalog only!
+		ScopedMeshTxId tx_scope("");
+		ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 		auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
 		auto chunk = res->Fetch();
 		if (!chunk || chunk->size() == 0) {
@@ -2493,77 +3114,7 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 		// Catalog changed (e.g. new/altered table discovered); invalidate cached stats so zone maps refresh immediately.
 		has_stats = false;
 		stats_fetched_at_ms = 0;
-		const auto &schemas_json = root["schemas"];
-
-		// Track present tables per schema so unchanged tables stay in place without retiring.
-		for (auto sit = schemas_json.begin(); sit != schemas_json.end(); ++sit) {
-			const string sname = sit.key();
-			auto existing_schema = schemas.find(sname);
-			if (existing_schema == schemas.end()) {
-				CreateSchemaInfo sinfo;
-				sinfo.SetSchema(Identifier(sname));
-				auto s_entry = make_uniq<MeshSchemaEntry>(*this, sinfo);
-				existing_schema = schemas.emplace(sname, std::move(s_entry)).first;
-			}
-			auto &schema_entry = *existing_schema->second;
-			const auto &tables_json = sit.value();
-			if (!tables_json.is_object()) {
-				schema_entry.ClearTables();
-				continue;
-			}
-			// Check if any previously cached table disappeared; if so clear and rebuild cleanly.
-			bool dropped_any = false;
-			schema_entry.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-				if (!tables_json.contains(entry.name.GetIdentifierName())) {
-					dropped_any = true;
-				}
-			});
-			if (dropped_any) {
-				schema_entry.ClearTables();
-			}
-			for (auto tit = tables_json.begin(); tit != tables_json.end(); ++tit) {
-				const string tname = tit.key();
-				const auto &tmeta = tit.value();
-				const string shash = tmeta.value("schema_hash", string());
-				const string ttype = tmeta.value("table_type", string("BASE TABLE"));
-				CreateTableInfo tinfo(schema_entry, Identifier(tname));
-				if (tmeta.contains("columns") && tmeta["columns"].is_array()) {
-					idx_t col_idx = 0;
-					for (const auto &cjson : tmeta["columns"]) {
-						const string cname = cjson.value("name", string());
-						const string ctype_str = cjson.value("type", string("VARCHAR"));
-						LogicalType ltype = TransformStringToLogicalType(ctype_str, context);
-						ColumnDefinition col_def(Identifier(cname), std::move(ltype));
-						if (cjson.contains("default_expr") && cjson["default_expr"].is_string()) {
-							const string def_str = cjson["default_expr"].get<string>();
-							if (!def_str.empty()) {
-								try {
-									Parser def_parser(Parser::GetBuiltinParser());
-									auto parsed_exprs = def_parser.ParseExpressionList(def_str);
-									if (parsed_exprs.size() == 1 && parsed_exprs[0]) {
-										col_def.SetDefaultValue(std::move(parsed_exprs[0]));
-									}
-								} catch (...) {
-									// Ignore unparseable/remote-only default expressions safely.
-								}
-							}
-						}
-						tinfo.columns.AddColumn(std::move(col_def));
-						if (cjson.value("not_null", false)) {
-							tinfo.constraints.push_back(make_uniq<NotNullConstraint>(LogicalIndex(col_idx)));
-						}
-						++col_idx;
-					}
-				}
-				auto tbl_entry = make_uniq<MeshTableEntry>(*this, schema_entry, tinfo, shash, ttype);
-				schema_entry.AddOrReplaceTable(std::move(tbl_entry));
-			}
-		}
-		for (auto &sp : schemas) {
-			if (!schemas_json.contains(sp.first)) {
-				sp.second->ClearTables();
-			}
-		}
+		PopulateMeshSchemasFromJson(*this, context, root["schemas"], schemas, false);
 		has_catalog = true;
 	} catch (std::exception &ex) {
 		refresh_err = ex.what();
@@ -2586,14 +3137,27 @@ optional_ptr<SchemaCatalogEntry> MeshCatalog::LookupSchema(CatalogTransaction tr
 		return nullptr;
 	}
 	if (transaction.HasContext()) {
-		auto &state = GetMeshState(transaction.GetContext());
+		auto &ctx = transaction.GetContext();
+		auto &state = GetMeshState(ctx);
 		{
 			std::lock_guard<std::mutex> sguard(state.mu);
 			if (state.revocations.find(remote_node_id) != state.revocations.end()) {
 				throw InvalidInputException("MESH_REVOKED: node '%s' has been revoked", remote_node_id);
 			}
 		}
-		EnsureCatalogLoaded(transaction.GetContext(), sname);
+		// H6: Explicit transactions with uncommitted DDL read exclusively from their private overlay.
+		if (auto *overlay_tx = TryGetActiveTxWithCatalogOverlay(ctx, remote_node_id)) {
+			auto &overlay = EnsureTxCatalogOverlayLoaded(ctx, *overlay_tx, sname);
+			auto oit = overlay.schemas.find(sname);
+			if (oit != overlay.schemas.end()) {
+				return oit->second.get();
+			}
+			if (if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+				throw CatalogException("Schema with name %s does not exist on mesh node %s", sname, remote_node_id);
+			}
+			return nullptr;
+		}
+		EnsureCatalogLoaded(ctx, sname);
 	}
 	std::lock_guard<std::mutex> guard(cache_mu);
 	auto it = schemas.find(sname);
@@ -2610,17 +3174,50 @@ void MeshCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaC
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return;
 	}
-	try {
-		EnsureCatalogLoaded(context);
-	} catch (std::exception &ex) {
-		const string msg = ex.what();
-		if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
-		    msg.find("MESH_REVOKED") != string::npos) {
-			throw;
+	// M1: Guard GetCurrentQuery() with MeshActiveQueryState so RelationFromQuery / direct
+	// C++ binder calls without an active query never crash dereferencing null active_query.
+	// Also short-circuit incoming `ATTACH ... (TYPE quack)` catalog-introspection queries to
+	// prevent A <-> B distributed deadlock.
+	if (HasActiveClientQuery(context) && quack_mesh::IsAllowedQuackAttachIntrospectionQuery(context.GetCurrentQuery())) {
+		return;
+	}
+	// H6: Explicit transactions with uncommitted DDL scan their private catalog overlay.
+	if (auto *overlay_tx = TryGetActiveTxWithCatalogOverlay(context, remote_node_id)) {
+		try {
+			auto &overlay = EnsureTxCatalogOverlayLoaded(context, *overlay_tx);
+			for (auto &kv : overlay.schemas) {
+				callback(*kv.second);
+			}
+			return;
+		} catch (std::exception &ex) {
+			const string msg = ex.what();
+			if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+			    msg.find("MESH_REVOKED") != string::npos) {
+				throw;
+			}
+		} catch (...) {
 		}
-		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
-	} catch (...) {
-		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+	}
+	bool skip_refresh = false;
+	{
+		std::lock_guard<std::mutex> guard(cache_mu);
+		if (catalog_refresh_in_flight) {
+			skip_refresh = true;
+		}
+	}
+	if (!skip_refresh) {
+		try {
+			EnsureCatalogLoaded(context);
+		} catch (std::exception &ex) {
+			const string msg = ex.what();
+			if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+			    msg.find("MESH_REVOKED") != string::npos) {
+				throw;
+			}
+			// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+		} catch (...) {
+			// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+		}
 	}
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return;
@@ -2656,15 +3253,27 @@ PhysicalOperator &MeshCatalog::PlanCreateTableAs(ClientContext &context, Physica
 	bool skip_noop = false;
 	if (create_info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) {
 		try {
-			EnsureCatalogLoaded(context, ct_schema, ct_table);
-			std::lock_guard<std::mutex> guard(cache_mu);
-			auto sit = schemas.find(ct_schema);
-			if (sit != schemas.end() && sit->second) {
-				sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-					if (StringUtil::CIEquals(entry.name.GetIdentifierName(), ct_table)) {
-						skip_noop = true;
-					}
-				});
+			if (auto *overlay_tx = TryGetActiveTxWithCatalogOverlay(context, remote_node_id)) {
+				auto &overlay = EnsureTxCatalogOverlayLoaded(context, *overlay_tx, ct_schema, ct_table);
+				auto sit = overlay.schemas.find(ct_schema);
+				if (sit != overlay.schemas.end() && sit->second) {
+					sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+						if (StringUtil::CIEquals(entry.name.GetIdentifierName(), ct_table)) {
+							skip_noop = true;
+						}
+					});
+				}
+			} else {
+				EnsureCatalogLoaded(context, ct_schema, ct_table);
+				std::lock_guard<std::mutex> guard(cache_mu);
+				auto sit = schemas.find(ct_schema);
+				if (sit != schemas.end() && sit->second) {
+					sit->second->Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+						if (StringUtil::CIEquals(entry.name.GetIdentifierName(), ct_table)) {
+							skip_noop = true;
+						}
+					});
+				}
 			}
 		} catch (...) {
 		}
@@ -2777,6 +3386,10 @@ void RegisterMeshStorage(ExtensionLoader &loader) {
 	OptimizerExtension opt;
 	opt.pre_optimize_function = MeshPreOptimizeCheck;
 	OptimizerExtension::Register(config, std::move(opt));
+
+	// M1: Track active client queries per connection so ScanSchemas never calls GetCurrentQuery()
+	// when no query is active (e.g. Connection::RelationFromQuery).
+	ExtensionCallback::Register(config, make_shared_ptr<MeshActiveQueryCallback>());
 
 	{
 		FunctionSignature sig;

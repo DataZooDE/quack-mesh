@@ -89,7 +89,7 @@ If the receiver checks only the bearer token, any compromised peer — or any in
 
 ### Canonical signed envelopes
 
-Every mesh RPC (`QUERY`, `WRITE`, `WRITE_STAGE`, `WRITE_COMMIT`, `CATALOG`, `STATS`, `LSDB_DELTA`, `TRACE`, `PING`, `PAIR_HELLO`, `PAIR_STATUS`) travels inside a versioned, base64url-encoded JSON envelope (`src/core/envelope.cpp`).
+Every mesh RPC (`QUERY`, `WRITE`, `WRITE_STAGE`, `WRITE_COMMIT`, `TX_BEGIN`, `TX_COMMIT`, `TX_ROLLBACK`, `CATALOG`, `STATS`, `LSDB_DELTA`, `TRACE`, `PING`, `PAIR_HELLO`, `PAIR_STATUS`) travels inside a versioned, base64url-encoded JSON envelope (`src/core/envelope.cpp`).
 
 Every field **except `hop` and `sig`** participates in the canonical Ed25519 signing payload (serialized with alphabetically sorted keys by `nlohmann::json`):
 
@@ -98,7 +98,10 @@ Canonical signed bytes (all fields except hop & sig):
   { "batch": ..., "deadline_ms": ..., "kind": ..., "origin": "...",
     ["origin_pubkey": "...",]   // included only when non-empty (flat-mesh first contact)
     "principal": "...", "qid": "...", "route": ["hub", "region", "plant_17"],
-    "schema_hash": "...", "sql": "...", "v": 1 }
+    "schema_hash": "...", "sql": "...",
+    ["tx_id": "...",]           // included when non-empty (explicit RYOW transactions)
+    ["tz": "...",]              // included when non-empty (session timezone)
+    "v": 1 }
 
 Appended outside signature (mutated/checked per hop):
   "hop": 1,                     // incremented at each relay hop
@@ -107,7 +110,7 @@ Appended outside signature (mutated/checked per hop):
 
 Look closely at what that design buys you:
 
-- **End-to-end integrity across relays:** `region` *must* increment `hop` from `1` to `2` when forwarding from `hub` to `plant_17`. Because `hop` is excluded from the signature, `region` can forward the envelope **without possessing `hub`'s private key**. Because `sql`, `route`, `origin`, `principal`, `deadline_ms`, `schema_hash`, `qid`, `kind`, and `origin_pubkey` *are* signed, `region` cannot alter a single character of any of them without breaking `sig` (`MESH_BAD_SIGNATURE`).
+- **End-to-end integrity across relays:** `region` *must* increment `hop` from `1` to `2` when forwarding from `hub` to `plant_17`. Because `hop` is excluded from the signature, `region` can forward the envelope **without possessing `hub`'s private key**. Because `sql`, `route`, `origin`, `principal`, `deadline_ms`, `schema_hash`, `qid`, `kind`, `origin_pubkey`, `tx_id`, and `tz` *are* signed, `region` cannot alter a single character of any of them without breaking `sig` (`MESH_BAD_SIGNATURE`). For explicit transactions, `TX_COMMIT` additionally signs the canonical SHA-256 write-set manifest in `sql`, preventing a relay from dropping a write and forging a partial commit (`MESH_TX_MANIFEST_MISMATCH`), and the owner binds every `tx_id` to its originating node (and OAuth principal when active).
 - **Loop and misrouting bounds:** Every receiver verifies `route[hop] == self_id` (else `MESH_MISROUTED`), checks that `self_id` did not appear in `route[0..hop-1]` (else `MESH_LOOP`), enforces `max_hops` (default `8`, else `MESH_TTL_EXCEEDED`), and checks `deadline_ms` (else `MESH_DEADLINE`).
 
 ### Link-caller binding (`route[hop - 1] == session.id`)
@@ -119,10 +122,10 @@ Signing alone still leaves a subtle question: *what if a compromised node `mallo
 1. **Authentication (`CheckTokenScalarFun`):** Compares the incoming Quack bearer token using **constant-time comparison** (`quack_mesh::ConstantTimeEquals`) to defeat timing side-channels against:
    - active non-revoked peer links (`link.inbound_token` → session kind `LINK`, `session.id = link.peer_id`),
    - active non-expired invite nonces (`inv.secret_nonce` → session kind `INVITE`, restricted strictly to `PAIR_HELLO` / `PAIR_STATUS`), or
-   - flat-discovery admission (`cluster_token` or tokenless `oauth`/`dns_txt`/`network` → session kind `CLUSTER`, `session.id = "__cluster__"`).
+   - flat-discovery admission (`cluster_token` → session kind `CLUSTER`, `session.id = "__cluster_tok__"`; tokenless `oauth`/`dns_txt`/`network` → session kind `CLUSTER`, `session.id = "__cluster_open__"`).
 2. **Authorization (`CheckAuthorizationScalarFun`):** Parses the SQL strictly as `SELECT ... FROM mesh_exec('<literal>')`, decodes the envelope, and enforces:
    - **`LINK` sessions:** `env.hop >= 1 && env.hop < env.route.size() && env.route[env.hop - 1] == session.id`. The **authenticated previous hop** on the wire *must* match the previous hop declared in the origin-signed `route`. `mallory` cannot replay `hub`'s envelope unless `hub` genuinely routed it through `mallory`.
-   - **`CLUSTER` sessions:** Strictly confined to **direct 1-hop calls**: `env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin && env.route[1] == self_id`. A flat-mesh peer can never use a `CLUSTER` admission to relay through you to a third node.
+   - **`CLUSTER` sessions:** Strictly confined to **direct 1-hop calls**: `env.hop == 1 && env.route.size() == 2 && env.route[0] == env.origin && env.route[1] == self_id`. A flat-mesh peer can never use a `CLUSTER` admission to relay through you to a third node. Pooled `ATTACH (TYPE quack)` catalog-introspection is permitted for `CLUSTER` sessions only when the session authenticated with `cluster_token` (`"__cluster_tok__"`), `dns_trust = 'tofu'`, no `host_execution_binder` is installed, and `revocations` is empty; changing `cluster_token` or `dns_trust` invalidates cached `CLUSTER` sessions. **Operational note:** Because `cluster_token` is a shared secret rather than a per-node identity, revoking a flat-mesh node that used a shared `cluster_token` also requires rotating `cluster_token` on the remaining nodes (envelope-level `MESH_REVOKED` blocks all `mesh_exec` RPCs immediately, and pooled `CLUSTER` introspection automatically closes as soon as any revocation exists).
    - **`INVITE` sessions:** Strictly limited to `PAIR_HELLO` and `PAIR_STATUS`. An invite nonce can never execute `QUERY`, `CATALOG`, or `WRITE`.
 
 > **Invariant — Identity is bound to both the message and the wire.** Even with a valid Ed25519 signature, an envelope is rejected unless the authenticated caller on the TCP socket is the exact previous hop listed inside that signed `route`.
@@ -320,6 +323,8 @@ SELECT * FROM mesh_exec('<base64url-envelope>');
 ```
 
 CTEs, `WHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `GROUP BY`, `ORDER BY`/`LIMIT` modifiers, expressions in the select list, multi-statement batches, and non-literal arguments are all **rejected before binding**.
+
+**Narrow `ATTACH (TYPE quack)` catalog-introspection boundary & automatic pool opt-out:** To support persistent TCP keep-alive pooling without changing upstream `quack`, `CheckAuthorizationImpl` allows **only** the two exact whitespace-normalized read-only catalog-introspection queries issued by `ATTACH ... (TYPE quack)` (`duckdb_schemas()` tree and `duckdb_tables() UNION ALL duckdb_views()`), and **strictly excludes** `auth_mode = 'quack_oauth'` (zero pre-JWT schema leakage), `INVITE` sessions, listeners with an installed `host_execution_binder`, and any `CLUSTER` session that is not `cluster_token`-verified under `dns_trust = 'tofu'` with an empty revocation list (so `dns_txt`, `network`, tokenless `CLUSTER` sessions, and clusters with revocations fall back automatically to ephemeral `quack_query`). On the outbound side, `MeshTransportPool` automatically declines pooling and falls back to ephemeral `quack_query` whenever `auth_mode = 'quack_oauth'`, `enable_external_access = false`, `host_connection_marker` is installed, `ssl_ca_file` / `ca_cert_file` / `http_proxy` / non-default `enable_server_cert_verification` is configured, or an operator `TYPE quack` secret sets `ssl_fingerprint`, `extra_http_headers`, or custom TLS fields.
 
 ### Remote SQL parser & AST guard (`CheckRemoteMeshSqlAllowed` + AST walk)
 

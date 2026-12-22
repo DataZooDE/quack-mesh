@@ -1,5 +1,6 @@
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/transport_pool.hpp"
 
 #include "duckdb/common/string_util.hpp"
 
@@ -15,50 +16,45 @@ string BuildQuackQueryCall(const string &uri, const string &inner_sql, bool disa
 	return q;
 }
 
+string BuildQuackQueryByNameCall(const string &catalog_name, const string &inner_sql) {
+	return StringUtil::Format("FROM quack_query_by_name(%s, %s, use_transaction=false, refresh_catalog=false)",
+	                          SqlQuote(catalog_name), SqlQuote(inner_sql));
+}
+
 string SanitizeMeshError(const string &err) {
 	string out = err;
-	// Redact token='...' or token=...
-	size_t pos = 0;
-	while ((pos = out.find("token=", pos)) != string::npos) {
-		size_t start = pos + 6;
-		if (start < out.size() && out[start] == '\'') {
-			size_t end = start + 1;
-			while (end < out.size()) {
-				if (out[end] == '\'' && (end + 1 >= out.size() || out[end + 1] != '\'')) {
-					break;
+	auto redact_prefix = [&](const string &prefix) {
+		size_t pos = 0;
+		while ((pos = out.find(prefix, pos)) != string::npos) {
+			size_t start = pos + prefix.size();
+			if (start < out.size() && out[start] == '\'') {
+				size_t end = start + 1;
+				while (end < out.size()) {
+					if (out[end] == '\'' && (end + 1 >= out.size() || out[end + 1] != '\'')) {
+						break;
+					}
+					if (out[end] == '\'') {
+						end += 2;
+					} else {
+						++end;
+					}
 				}
-				if (out[end] == '\'') {
-					end += 2;
-				} else {
-					++end;
+				if (end < out.size()) {
+					out.replace(start, end - start + 1, "'<redacted>'");
+					pos = start + 12;
+					continue;
 				}
 			}
-			if (end < out.size()) {
-				out.replace(start, end - start + 1, "'<redacted>'");
-				pos = start + 12;
-				continue;
-			}
+			pos = start;
 		}
-		pos = start;
-	}
+	};
+	redact_prefix("token=");
+	redact_prefix("TOKEN ");
 	return out;
 }
 
 bool IsRetryableMeshTransportError(const string &err_msg) {
-	if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos || err_msg.find("MESH_REVOKED") != string::npos ||
-	    err_msg.find("MESH_AUTHZ_DENIED") != string::npos || err_msg.find("MESH_AUTHN_FAILED") != string::npos ||
-	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
-	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_QUERY_ERROR") != string::npos ||
-	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
-	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	    err_msg.find("Transferred a partial file") != string::npos ||
-	    err_msg.find("Constraint Error") != string::npos) {
-		return false;
-	}
-	return err_msg.find("MESH_LINK_DOWN") != string::npos || err_msg.find("MESH_NO_LINK") != string::npos ||
-	       err_msg.find("MESH_DEADLINE") != string::npos || err_msg.find("IO Error") != string::npos ||
-	       err_msg.find("Could not connect") != string::npos || err_msg.find("Connection refused") != string::npos ||
-	       err_msg.find("timed out") != string::npos || err_msg.find("Timeout") != string::npos;
+	return quack_mesh::IsRetryableTransportErrorText(err_msg);
 }
 
 } // namespace duckdb

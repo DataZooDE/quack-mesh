@@ -5,6 +5,7 @@
 #include "duckdb/common/types.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/storage/object_cache.hpp"
 
 #include "quack_mesh/crypto_ed25519.hpp"
@@ -33,8 +34,10 @@ struct Envelope;
 
 namespace duckdb {
 
+class ColumnDataCollection;
 class Connection;
 class IMeshAuthorizer;
+class QueryResult;
 struct MeshAuthResult;
 
 inline constexpr size_t kMaxTraceRingEntries = 4096;
@@ -68,6 +71,94 @@ struct MeshWatchdogEntry {
 	Connection *conn = nullptr;
 	int64_t deadline_ms = 0;
 	std::shared_ptr<std::atomic<bool>> triggered;
+};
+
+enum class MeshTxSessionState : uint8_t {
+	ACTIVE = 0,
+	COMMITTING = 1,
+	COMMITTED = 2,
+	ABORTED = 3
+};
+
+struct MeshTxStreamController {
+	~MeshTxStreamController();
+
+	// All mutable fields are guarded by owning MeshOwnerTxSession::gate_mu,
+	// except stream->Fetch() which runs outside gate_mu exclusively while chunk_fetching == true.
+	unique_ptr<QueryResultStream<ChunkFormat>> stream;
+	unique_ptr<ColumnDataCollection> spooled;
+	idx_t spooled_offset = 0;
+	bool spooled_complete = false;
+	bool stream_closed = false;
+	bool revoked = false;
+	string revoke_error;
+	bool chunk_fetching = false;
+	std::condition_variable fetch_cv;
+};
+
+struct MeshOriginTxTombstones {
+	std::deque<std::pair<string, int64_t>> fifo;
+	std::unordered_map<string, int64_t> by_tx_id;
+};
+
+struct MeshOwnerTxSession {
+	~MeshOwnerTxSession();
+
+	string tx_id;
+	string origin;
+	string principal_key;
+
+	// conn_mu guards tx_conn pointer lifetime so Interrupt() can be called safely
+	// while another thread operates on tx_conn (M10). Lock order: gate_mu -> conn_mu -> state_mu.
+	std::mutex conn_mu;
+	unique_ptr<Connection> tx_conn;
+
+	// Thread-agnostic, revocable CV gate replacing exec_mu (fixes B1, B2, M6).
+	// Never held locked across streaming Fetch() boundaries; any thread may acquire/release op_busy.
+	std::mutex gate_mu;
+	std::condition_variable gate_cv;
+	bool op_busy = false;
+	std::shared_ptr<MeshTxStreamController> active_stream;
+
+	// Commit/abort state transition signaling for concurrent/retried TX_COMMIT (M4/B3/B4).
+	std::mutex state_mu;
+	std::condition_variable state_cv;
+	MeshTxSessionState tx_state = MeshTxSessionState::ACTIVE;
+	string commit_error;
+	int64_t finished_ms = 0;
+
+	int64_t created_ms = 0;
+	int64_t last_activity_ms = 0;
+	int64_t lease_timeout_ms = 60000;
+	int64_t max_lifetime_ms = 600000;
+
+	// H7/M7: Guarded by MeshInstanceState::active_txs_mu.
+	// in_flight > 0 exempts from lease_timeout_ms (idle) ONLY, NEVER from max_lifetime_ms!
+	size_t in_flight = 0;
+	// M10: Set before Interrupt() to stop new operations on a closing session.
+	std::atomic<bool> closing{false};
+
+	vector<string> stage_tables;
+	// M11: Ordered write-set keys ("qid:batch") for signed TX_COMMIT manifest verification.
+	vector<string> applied_write_order;
+	std::unordered_map<string, int64_t> applied_write_rows;
+	bool closed = false;
+};
+
+struct MeshTxReaperShared {
+	std::mutex mu;
+	std::condition_variable cv;
+	std::atomic<bool> stop{false};
+	bool started = false;
+	uint64_t wake_epoch = 0;
+	std::thread worker;
+	weak_ptr<DatabaseInstance> db_weak;
+};
+
+struct MeshTxReaper {
+	~MeshTxReaper();
+
+	std::shared_ptr<MeshTxReaperShared> shared = std::make_shared<MeshTxReaperShared>();
 };
 
 struct MeshKeyRotationProof {
@@ -277,11 +368,25 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	uint64_t next_watchdog_id = 1;
 	std::unordered_map<uint64_t, MeshWatchdogEntry> active_deadlines;
 
+	// Owner-side leased multi-statement DuckDB transactions (Wave 3 Feature C).
+	// Declaration order guarantees tx_reaper stops before active_txs are rolled back & destroyed.
+	std::mutex active_txs_mu;
+	bool tx_accepting = true;
+	std::unordered_map<string, std::shared_ptr<MeshOwnerTxSession>> active_txs;
+	// L9: FIFO queue capping retained COMMITTED/ABORTED outcome entries in active_txs.
+	std::deque<string> finished_tx_order;
+	// M12 + L9: Bounded per-origin FIFO tombstones preventing late TX_BEGIN after out-of-order TX_ROLLBACK.
+	std::unordered_map<string, MeshOriginTxTombstones> rolled_back_tx_tombstones;
+	MeshTxReaper tx_reaper;
+
 	// Host-injectable C++ hooks (never SQL-writable)
 	std::shared_ptr<IMeshAuthorizer> host_authorizer;
 	std::function<void(Connection &, const quack_mesh::Envelope &, const MeshAuthResult &)> host_execution_binder;
 	std::function<void(Connection &)> host_connection_marker;
 	std::atomic<bool> remote_writes_disabled{false};
+
+	// Test-only lifecycle hook for deterministic fault/timing injection (guarded by mu; empty in production).
+	std::function<void(const string &stage, const string &tx_id)> test_tx_hook;
 
 	static string ObjectType() {
 		return "quack_mesh_state";

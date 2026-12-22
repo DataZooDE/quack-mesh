@@ -2,6 +2,7 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/transport_pool.hpp"
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
@@ -230,8 +231,15 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 } // namespace
 
 MeshInstanceState::~MeshInstanceState() {
+	{
+		std::lock_guard<std::mutex> guard(mu);
+		initialized = false;
+		has_lazy_discovery.store(false, std::memory_order_release);
+	}
 	StopDeadlineWatchdog(*this);
+	CloseAllOwnerTxs(*this);
 	StopBackgroundGossipAgent(*this);
+	ShutdownTransportPool(*this);
 	StopMdnsService(*this);
 	std::unordered_map<int32_t, string> dirs;
 	{
@@ -1524,6 +1532,7 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 		DeleteLinkRow(db, state, rev.revoked_node_id);
 		PersistRevocationRow(db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms, rev.reason,
 		                     rev.issuer_id.empty() ? state.node_id : rev.issuer_id, rev.issuer_sig);
+		EvictTransportPoolPeer(state, rev.revoked_node_id);
 	}
 	for (const auto &rec : to_persist) {
 		PersistLsaRow(db, state, rec);

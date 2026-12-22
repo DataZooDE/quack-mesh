@@ -78,7 +78,7 @@ SELECT mesh_bloom_contains(''::BLOB, 'MAT-0001');
 
 ## 4. Fan-In `UNION ALL` Partial-Aggregate Pushdown (UC3)
 
-When aggregating over `UNION ALL` across multiple plants, `MeshOptimizerExtension` pushes partial aggregates down to every plant concurrently (bounded by `mesh_max_inflight`, default `16`):
+When aggregating over `UNION ALL` across multiple plants, `MeshOptimizerExtension` pushes partial aggregates down to every plant concurrently (bounded by `mesh_max_inflight`, default `256`):
 
 - `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)` run on each plant and combine on the coordinator.
 - `AVG(x)` expands to partial `SUM(x)` + `COUNT(x)` per plant and combines as `SUM(partial_sum) / NULLIF(SUM(partial_cnt), 0)` on the coordinator.
@@ -119,14 +119,25 @@ FROM mesh_last_query_info();
 
 ---
 
-## 6. Performance Tuning Settings
+## 6. Persistent Transport Pooling, Streaming Auto-Tuning & Concurrency
+
+To sustain high QPS and wide-row fan-in scans without `TIME_WAIT` socket exhaustion or server-side memory spikes, `quack_mesh` applies three transport optimizations automatically:
+
+- **Persistent TCP keep-alive pool (`mesh_pool_size_per_peer`, default `4`):** Maintains up to `K` lazily attached hidden `ATTACH ... (TYPE quack)` slots per peer inside an internal in-memory DuckDB instance (zero pollution of user `SHOW DATABASES`, `information_schema.tables`, or `duckdb_secrets()`). Each slot is leased exclusively to one active query at a time (eliminating `superseded by a new query` races), detaches and re-attaches automatically on stale/invalidated sessions, caches failed `ATTACH` attempts with exponential backoff (`2s..30s`), and falls back seamlessly to ephemeral `quack_query` when all `K` slots are busy or `mesh_pool_size_per_peer = 0`.
+- **Automatic `quack` wide-row streaming tuning (`mesh_tune_quack_streaming`, default `true`):** When `quack` is loaded and `lock_configuration` is `false`, `CALL mesh_up(...)` lowers `quack`'s factory defaults to streaming-friendly values (`quack_prepare_inline_rows` `24576 → 1024`, `quack_target_batch_bytes` `32 MiB → 4 MiB`, `quack_server_stream_buffer_bytes` `256 MiB → 32 MiB`, `quack_fetch_read_ahead` `0 → 2`) — **only** when a setting still equals its factory default, so explicit operator overrides are never clobbered.
+- **Bounded parallel union fan-out (`mesh_parallel_union_max_concurrency`, default `8`):** Caps concurrent shard worker threads in `MeshParallelUnionScan` (`min(shards, mesh_parallel_union_max_concurrency, threads)`) to prevent unbounded memory/socket fan-out on wide-row multi-shard `UNION ALL` queries.
+
+## 7. Performance Tuning Settings
 
 ```sql
--- Tune semi-join thresholds, inline payload limit, and concurrency:
-SET GLOBAL mesh_in_list_max = 50000;     -- keys threshold before Bloom filter
-SET GLOBAL mesh_inline_limit = 4194304;  -- 4 MiB max inline predicate / stage batch
-SET GLOBAL mesh_max_inflight = 16;       -- max concurrent remote fragment streams
-SET GLOBAL mesh_query_timeout = 60000;   -- remote query deadline (ms)
+-- Tune semi-join thresholds, inline payload limit, pooling, streaming, and concurrency:
+SET GLOBAL mesh_in_list_max = 50000;                  -- keys threshold before Bloom filter
+SET GLOBAL mesh_inline_limit = 4194304;               -- 4 MiB max inline predicate / stage batch
+SET GLOBAL mesh_max_inflight = 256;                   -- max concurrent remote fragment streams
+SET GLOBAL mesh_parallel_union_max_concurrency = 8;   -- max parallel shard threads per UNION ALL
+SET GLOBAL mesh_pool_size_per_peer = 4;               -- persistent keep-alive slots per peer (0 = off)
+SET GLOBAL mesh_tune_quack_streaming = true;          -- auto-tune factory quack streaming defaults
+SET GLOBAL mesh_query_timeout = 60000;                -- remote query deadline (ms)
 ```
 
 Next: [03 Writes & Idempotency](03-writes-and-idempotency.md).

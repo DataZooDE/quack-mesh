@@ -189,15 +189,40 @@ BEGIN;
 statement ok
 INSERT INTO hub_r.main.tx_big SELECT i::INTEGER, repeat('M', 1024) FROM range(4600) t(i);
 
-statement ok
-INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict');
-
 statement error
-COMMIT;
+INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict');
 ----
 Constraint Error
 
+statement ok
+ROLLBACK;
+
 # Entire transaction must have rolled back atomically: 0 rows in tx_big!
+query I
+SELECT count(*)::BIGINT FROM main.tx_big;
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
+# M15: Issuing COMMIT after a failed 2nd statement following a >4 MiB staged write must roll back & persist 0 rows
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.tx_big SELECT i::INTEGER, repeat('M', 1024) FROM range(4600) t(i);
+
+statement error
+INSERT INTO hub_r.main.tx_pk VALUES (1, 'pk_conflict_commit');
+----
+Constraint Error
+
+statement ok
+COMMIT;
+
 query I
 SELECT count(*)::BIGINT FROM main.tx_big;
 ----

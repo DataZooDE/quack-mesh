@@ -1,0 +1,700 @@
+# name: test/sql/w3_ryow_transactions.test
+# description: Wave 3 Feature C — True Read-Your-Own-Writes (RYOW) explicit multi-statement transactions via owner-side leased DuckDB sessions + Wave 3 settings
+# group: [quack_mesh]
+
+require quack_mesh
+
+# ===========================================================================
+# Wave 3 settings registration & defaults
+# ===========================================================================
+query I
+SELECT current_setting('mesh_parallel_union_max_concurrency')::UBIGINT;
+----
+8
+
+query I
+SELECT current_setting('mesh_pool_size_per_peer')::UBIGINT;
+----
+4
+
+query T
+SELECT current_setting('mesh_tune_quack_streaming')::BOOLEAN;
+----
+true
+
+query I
+SELECT current_setting('mesh_tx_timeout_ms')::BIGINT;
+----
+60000
+
+query I
+SELECT current_setting('mesh_max_active_txs')::UBIGINT;
+----
+32
+
+# Session-local SET works for SetScope::AUTOMATIC settings
+statement ok
+SET mesh_parallel_union_max_concurrency = 2;
+
+statement ok
+SET mesh_pool_size_per_peer = 6;
+
+statement ok
+SET mesh_tune_quack_streaming = false;
+
+statement ok
+SET mesh_tx_timeout_ms = 30000;
+
+query IITI
+SELECT
+    current_setting('mesh_parallel_union_max_concurrency')::UBIGINT,
+    current_setting('mesh_pool_size_per_peer')::UBIGINT,
+    current_setting('mesh_tune_quack_streaming')::BOOLEAN,
+    current_setting('mesh_tx_timeout_ms')::BIGINT;
+----
+2	6	false	30000
+
+statement ok
+SET mesh_parallel_union_max_concurrency = 8;
+
+statement ok
+SET mesh_pool_size_per_peer = 4;
+
+statement ok
+SET mesh_tune_quack_streaming = true;
+
+statement ok
+SET mesh_tx_timeout_ms = 60000;
+
+# ===========================================================================
+# Setup local node + mesh alias
+# ===========================================================================
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 60 SECOND);
+
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
+ATTACH 'mesh:hub' AS hub_r (TYPE mesh);
+
+statement ok
+CREATE TABLE main.ryow_t (id INTEGER PRIMARY KEY, n BIGINT, tag VARCHAR);
+
+statement ok
+INSERT INTO main.ryow_t VALUES (1, 10, 'alpha'), (2, 20, 'beta');
+
+# Prime remote catalog + zone-map statistics cache (min id=1, max id=2, tag=['alpha','beta'])
+query II
+SELECT count(*)::BIGINT, sum(n)::BIGINT FROM hub_r.main.ryow_t;
+----
+2	30
+
+# ===========================================================================
+# 1. Full RYOW lifecycle: INSERT (outside zone-map bounds!) -> SELECT ->
+#    UPDATE same uncommitted row -> double UPDATE n = n + 1 (no lost update!) ->
+#    DELETE -> COMMIT
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (9999, 1, 'zzz_uncommitted');
+
+# Must see uncommitted row EVEN THOUGH id=9999 and tag='zzz_uncommitted' are outside prior zone-map min/max!
+query IIT
+SELECT id, n, tag FROM hub_r.main.ryow_t WHERE id = 9999;
+----
+9999	1	zzz_uncommitted
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE tag = 'zzz_uncommitted';
+----
+1
+
+# Double UPDATE n = n + 1 on the uncommitted row must yield 1 + 1 + 1 = 3 (NOT lost update = 2!)
+statement ok
+UPDATE hub_r.main.ryow_t SET n = n + 1 WHERE id = 9999;
+
+statement ok
+UPDATE hub_r.main.ryow_t SET n = n + 1 WHERE id = 9999;
+
+query I
+SELECT n FROM hub_r.main.ryow_t WHERE id = 9999;
+----
+3
+
+# Double UPDATE on a pre-existing row inside the same explicit tx must also accumulate (+10 total)
+statement ok
+UPDATE hub_r.main.ryow_t SET n = n + 5 WHERE id = 1;
+
+statement ok
+UPDATE hub_r.main.ryow_t SET n = n + 5 WHERE id = 1;
+
+query I
+SELECT n FROM hub_r.main.ryow_t WHERE id = 1;
+----
+20
+
+# DELETE both an uncommitted row and an existing row inside the same tx
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (8888, 88, 'ephemeral');
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 8888;
+----
+1
+
+statement ok
+DELETE FROM hub_r.main.ryow_t WHERE id = 8888;
+
+statement ok
+DELETE FROM hub_r.main.ryow_t WHERE id = 2;
+
+query IIT
+SELECT id, n, tag FROM hub_r.main.ryow_t ORDER BY id;
+----
+1	20	alpha
+9999	3	zzz_uncommitted
+
+statement ok
+COMMIT;
+
+# Verify committed state directly on owner table and idempotent write_log (-99)
+query IIT
+SELECT id, n, tag FROM main.ryow_t ORDER BY id;
+----
+1	20	alpha
+9999	3	zzz_uncommitted
+
+query T
+SELECT count(*) >= 1 FROM _quack_mesh.write_log WHERE batch = -99;
+----
+true
+
+# ===========================================================================
+# 2. Isolation: another connection outside BEGIN does NOT see uncommitted rows
+#    until COMMIT
+# ===========================================================================
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO hub_r.main.ryow_t VALUES (500, 50, 'iso_pending');
+
+# con1 sees its own uncommitted write
+query I con1
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 500;
+----
+1
+
+# con2 does NOT see con1's uncommitted write (neither locally nor via mesh catalog)
+query I con2
+SELECT count(*)::BIGINT FROM main.ryow_t WHERE id = 500;
+----
+0
+
+query I con2
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 500;
+----
+0
+
+statement ok con1
+COMMIT;
+
+# Now con2 sees the committed row
+query I con2
+SELECT count(*)::BIGINT FROM main.ryow_t WHERE id = 500;
+----
+1
+
+# ===========================================================================
+# 3. >4 MiB staged write (WRITE_STAGE + WRITE_COMMIT) inside BEGIN + RYOW + ROLLBACK
+# ===========================================================================
+statement ok
+CREATE TABLE main.ryow_big (id INTEGER, payload VARCHAR);
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_big
+SELECT i::INTEGER, repeat('Z', 1024)
+FROM range(4600) t(i);
+
+# RYOW sees all 4600 staged-and-inserted uncommitted rows
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_big;
+----
+4600
+
+statement ok
+ROLLBACK;
+
+# Remote table untouched and 0 mesh_tmp tables leaked
+query I
+SELECT count(*)::BIGINT FROM main.ryow_big;
+----
+0
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'mesh_tmp';
+----
+0
+
+# ===========================================================================
+# 4. Failing 2nd statement inside BEGIN + ROLLBACK leaves remote untouched
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (600, 60, 'will_abort');
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 600;
+----
+1
+
+statement error
+INSERT INTO hub_r.main.ryow_t VALUES (1, 999, 'pk_conflict');
+----
+Constraint Error
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*)::BIGINT FROM main.ryow_t WHERE id = 600;
+----
+0
+
+# ===========================================================================
+# 5. Uncommitted CTAS visible inside BEGIN (bypasses bind_schema_cache + tx CATALOG)
+#    and vanishes on ROLLBACK
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE hub_r.main.ryow_ctas_rb AS SELECT i::INTEGER AS k, (i * 10)::BIGINT AS v FROM range(3) t(i);
+
+query II
+SELECT count(*)::BIGINT, sum(v)::BIGINT FROM hub_r.main.ryow_ctas_rb;
+----
+3	30
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'ryow_ctas_rb';
+----
+0
+
+# ===========================================================================
+# 6. Multi-node write inside BEGIN -> MESH_MULTI_NODE_WRITE + clean rollback
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (700, 70, 'multi_node_abort');
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 700;
+----
+1
+
+statement error
+INSERT INTO main.ryow_t VALUES (701, 71, 'local_second_target');
+----
+MESH_MULTI_NODE_WRITE
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*)::BIGINT FROM main.ryow_t WHERE id IN (700, 701);
+----
+0
+
+# ===========================================================================
+# 7. Idle lease expiry (mesh_tx_timeout_ms = 1000) auto-rolls back leaked tx
+# ===========================================================================
+statement ok
+SET mesh_tx_timeout_ms = 1000;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (7777, 77, 'lease_expire_me');
+
+query I
+SELECT mesh_active_tx_count();
+----
+1
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 7777;
+----
+1
+
+sleep 1300 millisecond
+
+# M15: Verify background reaper thread cleared active_txs WITHOUT sending any mesh RPC first!
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement error
+SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 7777;
+----
+MESH_TX_NOT_FOUND
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*)::BIGINT FROM main.ryow_t WHERE id = 7777;
+----
+0
+
+statement ok
+SET mesh_tx_timeout_ms = 60000;
+
+# ===========================================================================
+# 8. mesh_max_active_txs cap returns MESH_OVERLOADED cleanly
+# ===========================================================================
+statement ok
+SET GLOBAL mesh_max_active_txs = 1;
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+INSERT INTO hub_r.main.ryow_t VALUES (8001, 1, 'slot1');
+
+statement ok con2
+BEGIN;
+
+statement error con2
+INSERT INTO hub_r.main.ryow_t VALUES (8002, 2, 'slot2_overloaded');
+----
+MESH_OVERLOADED
+
+statement ok con2
+ROLLBACK;
+
+statement ok con1
+ROLLBACK;
+
+statement ok
+SET GLOBAL mesh_max_active_txs = 32;
+
+# ===========================================================================
+# 9. MeshParallelUnionScan respects mesh_parallel_union_max_concurrency & RYOW
+# ===========================================================================
+statement ok
+SET mesh_parallel_union_max_concurrency = 2;
+
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.ryow_t VALUES (9001, 91, 'union_ryow');
+
+query II
+SELECT count(*)::BIGINT, sum(n)::BIGINT
+FROM (
+    SELECT id, n FROM hub_r.main.ryow_t WHERE id = 1
+    UNION ALL
+    SELECT id, n FROM hub_r.main.ryow_t WHERE id = 9001
+) u;
+----
+2	111
+
+statement ok
+ROLLBACK;
+
+statement ok
+SET mesh_parallel_union_max_concurrency = 8;
+
+# ===========================================================================
+# 10. H5: Concurrent explicit UPDATE n = n + 1 triggers MVCC conflict (no silent lost update)
+# ===========================================================================
+statement ok
+CREATE TABLE main.ryow_conc (id INTEGER PRIMARY KEY, n BIGINT);
+
+statement ok
+INSERT INTO main.ryow_conc VALUES (1, 10);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE hub_r.main.ryow_conc SET n = n + 1 WHERE id = 1;
+
+statement ok con2
+BEGIN;
+
+statement error con2
+UPDATE hub_r.main.ryow_conc SET n = n + 1 WHERE id = 1;
+----
+Conflict
+
+statement ok con2
+ROLLBACK;
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT n FROM main.ryow_conc WHERE id = 1;
+----
+11
+
+# ===========================================================================
+# 11. H6: Transaction-scoped private catalog overlay (Trace A & Trace B)
+# ===========================================================================
+# Trace A: Uncommitted CTAS in con1 must NOT leak into con2's duckdb_tables()
+# or cause con2's CREATE TABLE IF NOT EXISTS to silently no-op!
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE hub_r.main.ryow_priv_ctas AS SELECT 42 AS v;
+
+query I con1
+SELECT v FROM hub_r.main.ryow_priv_ctas;
+----
+42
+
+query I con2
+SELECT count(*)::BIGINT FROM duckdb_tables()
+WHERE database_name = 'hub_r' AND table_name = 'ryow_priv_ctas';
+----
+0
+
+# con2's CREATE TABLE IF NOT EXISTS must NOT silently no-op against con1's uncommitted table;
+# it executes on the owner and hits DuckDB's genuine MVCC catalog write-write conflict!
+statement error con2
+CREATE TABLE IF NOT EXISTS hub_r.main.ryow_priv_ctas AS SELECT 99 AS v;
+----
+Catalog write-write conflict
+
+statement ok con1
+ROLLBACK;
+
+# After con1 rolls back, con2 can cleanly create the table with 99
+statement ok con2
+CREATE TABLE IF NOT EXISTS hub_r.main.ryow_priv_ctas AS SELECT 99 AS v;
+
+query I con2
+SELECT v FROM hub_r.main.ryow_priv_ctas;
+----
+99
+
+query I
+SELECT v FROM main.ryow_priv_ctas;
+----
+99
+
+# Trace B: Uncommitted CREATE OR REPLACE in con1 must NOT corrupt con2's schema_hash
+statement ok
+CREATE TABLE main.ryow_replace_t (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO main.ryow_replace_t VALUES (1, 'orig');
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE OR REPLACE TABLE hub_r.main.ryow_replace_t AS SELECT 1 AS id, 123::BIGINT AS num;
+
+query II con1
+SELECT id, num FROM hub_r.main.ryow_replace_t;
+----
+1	123
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
+
+statement ok con1
+ROLLBACK;
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
+
+# ===========================================================================
+# 12. M5: EXPLAIN and PREPARE inside BEGIN must NOT open a remote transaction
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+EXPLAIN UPDATE hub_r.main.ryow_t SET n = n + 1 WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXPLAIN INSERT INTO hub_r.main.ryow_t VALUES (12345, 1, 'explain_only');
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXPLAIN DELETE FROM hub_r.main.ryow_t WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+PREPARE m5_upd AS UPDATE hub_r.main.ryow_t SET n = n + 2 WHERE id = 1;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+statement ok
+EXECUTE m5_upd;
+
+query I
+SELECT mesh_active_tx_count();
+----
+1
+
+query I
+SELECT n FROM hub_r.main.ryow_t WHERE id = 1;
+----
+22
+
+statement ok
+DEALLOCATE m5_upd;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT mesh_active_tx_count();
+----
+0
+
+# ===========================================================================
+# 13. B1: Early-closed scan feeding write (LIMIT 10), POSITIONAL JOIN, and
+#     1-thread UNION ALL inside explicit tx must NOT deadlock!
+# ===========================================================================
+statement ok
+CREATE TABLE main.b1_big AS
+SELECT i::INTEGER AS id, repeat('B', 256) AS payload
+FROM range(50000) t(i);
+
+statement ok
+CREATE TABLE main.b1_dst (id INTEGER, payload VARCHAR);
+
+statement ok
+CREATE TABLE main.b1_local AS SELECT i::INTEGER AS id FROM range(50000) t(i);
+
+statement ok
+SET threads = 1;
+
+statement ok
+BEGIN;
+
+# Prime remote tx open so subsequent scans run inside the same tx_id
+statement ok
+INSERT INTO hub_r.main.b1_dst VALUES (-1, 'seed');
+
+# Early-closed scan (LIMIT 10 above join with local table) feeding INSERT into same owner!
+statement ok
+INSERT INTO hub_r.main.b1_dst
+SELECT b.id, b.payload
+FROM hub_r.main.b1_big b
+JOIN main.b1_local l USING (id)
+LIMIT 10;
+
+query I
+SELECT count(*)::BIGINT FROM hub_r.main.b1_dst;
+----
+11
+
+# POSITIONAL JOIN across two streams on the SAME owner tx_id
+query I
+SELECT count(*)::BIGINT
+FROM (
+    SELECT a.id AS aid, b.id AS bid
+    FROM (SELECT id, payload FROM hub_r.main.b1_big LIMIT 5000) a
+    POSITIONAL JOIN (SELECT id, payload FROM hub_r.main.b1_big LIMIT 5000) b
+) pj;
+----
+5000
+
+# 1-thread UNION ALL across two large streams on the SAME owner tx_id
+query I
+SELECT count(*)::BIGINT
+FROM (
+    SELECT id, payload FROM hub_r.main.b1_big WHERE id < 10000
+    UNION ALL
+    SELECT id, payload FROM hub_r.main.b1_big WHERE id >= 10000 AND id < 20000
+) u;
+----
+20000
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*)::BIGINT FROM main.b1_dst;
+----
+11
+
+statement ok
+RESET threads;
+
+# ===========================================================================
+# 14. Second CTAS inside the same explicit transaction (R2-20)
+# ===========================================================================
+statement ok
+BEGIN;
+
+statement ok
+CREATE TABLE hub_r.main.ryow_ctas_1 AS SELECT 10 AS v;
+
+statement ok
+CREATE TABLE hub_r.main.ryow_ctas_2 AS SELECT v * 2 AS v2 FROM hub_r.main.ryow_ctas_1;
+
+query I
+SELECT v2 FROM hub_r.main.ryow_ctas_2;
+----
+20
+
+statement ok
+COMMIT;
+
+query II
+SELECT (SELECT v FROM main.ryow_ctas_1), (SELECT v2 FROM main.ryow_ctas_2);
+----
+10	20
+
+statement ok
+CALL mesh_down();

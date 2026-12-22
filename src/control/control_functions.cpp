@@ -7,6 +7,7 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/transport_pool.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
@@ -47,6 +48,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <fstream>
 #include <thread>
@@ -156,17 +158,19 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 	// 3) Flat-mesh discovery admission (dns_domain / tunnel_secret / mdns): shared cluster_token
 	//    (constant-time) or envelope-level trust ('oauth', 'dns_txt', or WireGuard-ACL 'network')
 	//    strictly confined to 1-hop mesh_exec.
+	//    M4: Distinguish token-verified CLUSTER sessions ("__cluster_tok__") from tokenless flat-trust
+	//    sessions ("__cluster_open__") so adding a cluster_token later never upgrades an open session.
 	const bool flat_discovery_active =
 	    !mesh.dns_domain.empty() || !mesh.tunnel_secret.empty() || mesh.mdns_enabled;
 	if (flat_discovery_active) {
 		if (!mesh.cluster_token.empty()) {
 			if (!tok.empty() && quack_mesh::ConstantTimeEquals(tok, mesh.cluster_token)) {
-				record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
+				record_session(MeshAuthSession::Kind::CLUSTER, "__cluster_tok__");
 				return true;
 			}
 		} else if ((!mesh.host_managed_listener || tok.empty() || tok == "dns-mesh") &&
 		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
-			record_session(MeshAuthSession::Kind::CLUSTER, "__cluster__");
+			record_session(MeshAuthSession::Kind::CLUSTER, "__cluster_open__");
 			return true;
 		}
 	}
@@ -241,10 +245,20 @@ bool ExtractMeshExecWireArg(const string &query_string, string &wire_out) {
 bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const string &query) {
 	MeshAuthSession session;
 	string self_id;
+	string auth_mode;
+	string dns_trust;
+	bool has_cluster_token = false;
+	bool revocations_empty = false;
+	bool has_host_execution_binder = false;
 	bool session_valid = false;
 	{
 		std::lock_guard<std::mutex> guard(mesh.mu);
 		self_id = mesh.node_id;
+		auth_mode = mesh.auth_mode;
+		dns_trust = mesh.dns_trust;
+		has_cluster_token = !mesh.cluster_token.empty();
+		revocations_empty = mesh.revocations.empty();
+		has_host_execution_binder = static_cast<bool>(mesh.host_execution_binder);
 		auto it = mesh.auth_sessions.find(sid);
 		if (it != mesh.auth_sessions.end()) {
 			session = it->second;
@@ -260,6 +274,22 @@ bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const st
 	}
 	if (!session_valid) {
 		return false;
+	}
+
+	// Feature B (H1 + M4): Allow ONLY the 2 exact read-only `ATTACH (TYPE quack)` catalog-introspection
+	// queries when auth_mode != 'quack_oauth', no host_execution_binder is installed, AND either:
+	// - authenticated non-revoked LINK session, OR
+	// - CLUSTER session that explicitly authenticated with cluster_token ("__cluster_tok__"),
+	//   while dns_trust == 'tofu', cluster_token is still non-empty, AND revocations is empty
+	//   (shared-token CLUSTER sessions are anonymous so any revocation or dns_txt/network trust
+	//   falls back cleanly to ephemeral mesh_exec where per-node Ed25519 identity & revocations apply).
+	const bool attach_introspection_session_allowed =
+	    (session.kind == MeshAuthSession::Kind::LINK) ||
+	    (session.kind == MeshAuthSession::Kind::CLUSTER && session.id == "__cluster_tok__" && has_cluster_token &&
+	     dns_trust == "tofu" && revocations_empty);
+	if (auth_mode != "quack_oauth" && !has_host_execution_binder && attach_introspection_session_allowed &&
+	    quack_mesh::IsAllowedQuackAttachIntrospectionQuery(query)) {
+		return true;
 	}
 
 	string wire;
@@ -324,12 +354,53 @@ void EnsureQuackExtensionLoaded(DatabaseInstance &db) {
 	}
 }
 
+void ApplyQuackStreamingTuning(ClientContext &context, MeshInstanceState &state) {
+	if (Settings::Get<LockConfigurationSetting>(*context.db)) {
+		return;
+	}
+	if (!GetMeshConfigBool(context, "mesh_tune_quack_streaming", true)) {
+		return;
+	}
+	auto &db_config = DBConfig::GetConfig(*context.db);
+	vector<std::pair<const char *, uint64_t>> to_apply;
+	for (const auto &spec : quack_mesh::kQuackStreamingTuningSpecs) {
+		ExtensionOption ext_opt;
+		if (!db_config.TryGetExtensionOption(Identifier(spec.name), ext_opt)) {
+			continue;
+		}
+		Value cur_val;
+		if (!context.TryGetCurrentSetting(Identifier(spec.name), cur_val) || cur_val.IsNull()) {
+			continue;
+		}
+		try {
+			const uint64_t cur_u64 = cur_val.DefaultCastAs(LogicalType::UBIGINT).GetValue<uint64_t>();
+			if (cur_u64 == spec.factory_default) {
+				to_apply.emplace_back(spec.name, spec.tuned_value);
+			}
+		} catch (...) {
+		}
+	}
+	if (to_apply.empty()) {
+		return;
+	}
+	Connection tune_conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, tune_conn);
+	for (const auto &kv : to_apply) {
+		try {
+			tune_conn.Query(StringUtil::Format("SET GLOBAL %s = %llu", kv.first,
+			                                   static_cast<unsigned long long>(kv.second)));
+		} catch (...) {
+		}
+	}
+}
+
 void StartQuackListener(ClientContext &context, MeshInstanceState &state, const string &ssl_cert_file,
                         const string &ssl_key_file) {
 	if (state.host_managed_listener || state.listen.empty() || state.serving) {
 		return;
 	}
 	EnsureQuackExtensionLoaded(*context.db);
+	ApplyQuackStreamingTuning(context, state);
 
 	Connection conn(*context.db);
 	InvokeMeshHostConnectionMarker(state, conn);
@@ -987,6 +1058,13 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 // mesh_up
 // ---------------------------------------------------------------------------
 
+/// Striped per-instance lifecycle mutex serializing `mesh_up` and `mesh_down` (L1 + M2)
+/// without colliding with `state.lifecycle_mu` (which `Start/StopBackgroundGossipAgent` lock internally).
+std::mutex &GetMeshControlLifecycleMutex(const MeshInstanceState &state) {
+	static std::array<std::mutex, 64> stripes;
+	return stripes[std::hash<const MeshInstanceState *>{}(&state) % stripes.size()];
+}
+
 unique_ptr<FunctionData> MeshUpBind(ClientContext &, TableFunctionBindInput &input,
                                     vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
@@ -998,6 +1076,7 @@ unique_ptr<FunctionData> MeshUpBind(ClientContext &, TableFunctionBindInput &inp
 unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFunctionInitInput &init_input) {
 	const auto &input = init_input.bind_data->Cast<CallArgsBindData>();
 	auto &state = GetMeshState(context);
+	std::lock_guard<std::mutex> control_lifecycle_guard(GetMeshControlLifecycleMutex(state));
 	const string req_catalog = GetStringParam(input, "state_catalog");
 	const string req_node_id = GetStringParam(input, "node_id");
 	const string req_listen = GetStringParam(input, "listen");
@@ -1114,11 +1193,15 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	bool was_initialized = false;
 	string prev_state_catalog;
 	string prev_node_id;
+	string prev_cluster_token;
+	string prev_dns_trust;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		was_initialized = state.initialized;
 		prev_state_catalog = state.state_catalog;
 		prev_node_id = state.node_id;
+		prev_cluster_token = state.cluster_token;
+		prev_dns_trust = state.dns_trust;
 	}
 	if (was_initialized && prev_state_catalog == target_catalog && !req_node_id.empty() &&
 	    req_node_id != prev_node_id) {
@@ -1227,6 +1310,11 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	bool wrote_config = false;
 	const bool is_fresh_bootstrap = !has_persisted;
 	try {
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.owner_db = context.db.get();
+		}
+		ResetOwnerTxManager(state);
 		state.state_catalog = target_catalog;
 		state.state_in_memory = target_in_memory;
 		const bool loaded = has_persisted ? LoadStateFromSql(context, state) : false;
@@ -1266,24 +1354,37 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 
 		const bool dns_config_changed =
 		    (state.dns_domain != eff_dns_domain) || (state.dns_trust != eff_dns_trust);
-		state.dns_domain = std::move(eff_dns_domain);
-		state.dns_port = eff_dns_port;
-		state.dns_trust = std::move(eff_dns_trust);
-		state.dns_srv = eff_dns_srv;
-		state.dns_srv_name = std::move(eff_dns_srv_name);
-		state.tunnel_secret = std::move(eff_tunnel_secret);
-		state.tunnel_tag = std::move(eff_tunnel_tag);
-		state.tunnel_port = eff_tunnel_port;
-		state.tunnel_remote_port = eff_tunnel_remote_port;
-		state.tunnel_backend = std::move(eff_tunnel_backend);
-		state.mdns_enabled = eff_mdns_enabled;
-		state.host_managed_listener = req_host_managed_listener;
-		state.host_managed_export = req_host_managed_export;
+		const bool cluster_auth_changed =
+		    (prev_cluster_token != eff_cluster_token) || (prev_dns_trust != eff_dns_trust) ||
+		    (state.cluster_token != eff_cluster_token) || (state.dns_trust != eff_dns_trust);
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
+			state.dns_domain = std::move(eff_dns_domain);
+			state.dns_port = eff_dns_port;
+			state.dns_trust = std::move(eff_dns_trust);
+			state.dns_srv = eff_dns_srv;
+			state.dns_srv_name = std::move(eff_dns_srv_name);
+			state.tunnel_secret = std::move(eff_tunnel_secret);
+			state.tunnel_tag = std::move(eff_tunnel_tag);
+			state.tunnel_port = eff_tunnel_port;
+			state.tunnel_remote_port = eff_tunnel_remote_port;
+			state.tunnel_backend = std::move(eff_tunnel_backend);
+			state.mdns_enabled = eff_mdns_enabled;
+			state.host_managed_listener = req_host_managed_listener;
+			state.host_managed_export = req_host_managed_export;
+			state.cluster_token = std::move(eff_cluster_token);
 			RefreshLazyDiscoveryFlagLocked(state);
+			// M4: Invalidate cached CLUSTER sessions whenever cluster_token or dns_trust changes.
+			if (cluster_auth_changed) {
+				for (auto it = state.auth_sessions.begin(); it != state.auth_sessions.end();) {
+					if (it->second.kind == MeshAuthSession::Kind::CLUSTER) {
+						it = state.auth_sessions.erase(it);
+					} else {
+						++it;
+					}
+				}
+			}
 		}
-		state.cluster_token = std::move(eff_cluster_token);
 		if (dns_config_changed) {
 			ClearDnsCache(state);
 		}
@@ -1345,22 +1446,44 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				throw InternalException("mesh_up: Ed25519 keygen failed: %s", err);
 			}
 			EnsureMeshSchema(*context.db, state);
-			state.node_id = req_node_id;
-			state.listen = eff_listen;
-			state.advertise = eff_advertise;
-			state.epoch = 1;
-			state.lsa_seq = 0;
-			state.auth_mode = canonical_auth_mode;
-			state.identity_pubkey_b64 =
-			    quack_mesh::Base64UrlEncode(gen_keys->public_key.data(), gen_keys->public_key.size());
-			state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(gen_keys->public_key);
-			state.identity_keys = std::move(gen_keys);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				// Clear any stale in-memory state from a prior dropped node in the same DatabaseInstance.
+				state.links.clear();
+				state.invites.clear();
+				state.pending_peers.clear();
+				state.revocations.clear();
+				state.revoked_pubkeys.clear();
+				state.revocation_records.clear();
+				state.lsdb.clear();
+				state.auth_sessions.clear();
+				state.auth_session_order.clear();
+				state.prev_identity_keys_history.clear();
+				state.prev_identity_pubkey_b64.clear();
+				state.key_rotated_at_ms = 0;
+				state.key_rotation_sig.clear();
+				state.key_rotation_chain.clear();
+				state.node_id = req_node_id;
+				state.listen = eff_listen;
+				state.advertise = eff_advertise;
+				state.epoch = 1;
+				state.lsa_seq = 0;
+				state.auth_mode = canonical_auth_mode;
+				state.identity_pubkey_b64 =
+				    quack_mesh::Base64UrlEncode(gen_keys->public_key.data(), gen_keys->public_key.size());
+				state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(gen_keys->public_key);
+				state.identity_keys = std::move(gen_keys);
+				RecomputeRoutingTableLocked(state);
+			}
 
 			PersistIdentitySecret(context, state);
 			PersistClusterTokenSecret(context, state);
 			PersistConfigRow(*context.db, state, NowEpochMs());
 			wrote_config = true;
-			state.initialized = true;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.initialized = true;
+			}
 		}
 
 		EnsureMeshSchema(*context.db, state);
@@ -1446,15 +1569,25 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			}
 		}
 
+		ApplyQuackStreamingTuning(context, state);
 		SyncAttachedPeerCatalogs(*context.db, state);
 		StartBackgroundGossipAgent(*context.db, state);
 	} catch (...) {
 		if (is_fresh_bootstrap) {
-			StopMdnsService(state);
-			CloseAllManagedTunnels(*context.db, state);
-			if (!state.host_managed_listener) {
+			bool host_managed = false;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				host_managed = state.host_managed_listener;
+				state.initialized = false;
+				state.has_lazy_discovery.store(false, std::memory_order_release);
+			}
+			if (!host_managed) {
 				StopQuackListener(*context.db, state);
 			}
+			CloseAllOwnerTxs(state);
+			ShutdownTransportPool(state);
+			StopMdnsService(state);
+			CloseAllManagedTunnels(*context.db, state);
 			if (wrote_config) {
 				ClearConfigRow(*context.db, state);
 			}
@@ -1477,15 +1610,35 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			state.lsdb.clear();
 			state.has_lazy_discovery.store(false, std::memory_order_release);
 		} else if (!was_initialized) {
-			StopMdnsService(state);
-			if (!state.host_managed_listener) {
+			// L1 (Pass A F5): Failed persisted restart must tear down listener, active owner txs,
+			// transport pool, mDNS, and managed tunnels in the same B2/M2-safe order as mesh_down().
+			bool host_managed = false;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				host_managed = state.host_managed_listener;
+				state.initialized = false;
+				state.has_lazy_discovery.store(false, std::memory_order_release);
+			}
+			if (!host_managed) {
 				StopQuackListener(*context.db, state);
 			}
-			std::lock_guard<std::mutex> guard(state.mu);
-			state.initialized = false;
+			CloseAllOwnerTxs(state);
+			ShutdownTransportPool(state);
+			StopMdnsService(state);
+			CloseAllManagedTunnels(*context.db, state);
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				state.host_managed_listener = false;
+				state.host_managed_export = false;
+			}
 		} else {
 			// Running node failed reconfiguration — keep gossip alive.
-			if (state.initialized) {
+			bool still_init = false;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				still_init = state.initialized;
+			}
+			if (still_init) {
 				StartBackgroundGossipAgent(*context.db, state);
 			}
 		}
@@ -1511,20 +1664,42 @@ unique_ptr<FunctionData> MeshDownBind(ClientContext &, TableFunctionBindInput &i
 
 unique_ptr<GlobalTableFunctionState> MeshDownInit(ClientContext &context, TableFunctionInitInput &) {
 	auto &state = GetMeshState(context);
-	StopBackgroundGossipAgent(state);
-	StopMdnsService(state);
-	CloseAllManagedTunnels(*context.db, state);
-	if (!state.host_managed_listener) {
+	std::lock_guard<std::mutex> control_lifecycle_guard(GetMeshControlLifecycleMutex(state));
+
+	// M2: Mark initialized = false under state.mu FIRST so concurrent queries/link ops cannot
+	// recreate a transport pool or restart gossip after teardown starts.
+	bool host_managed_listener = false;
+	string node_id_snapshot;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		host_managed_listener = state.host_managed_listener;
+		node_id_snapshot = state.node_id;
+		state.initialized = false;
+		state.auth_sessions.clear();
+		state.auth_session_order.clear();
+		state.has_lazy_discovery.store(false, std::memory_order_release);
+	}
+
+	// B2: Stop the Quack listener BEFORE CloseAllOwnerTxs so no new remote requests arrive and
+	// paused in-tx streams unwind cleanly instead of stalling shutdown.
+	if (!host_managed_listener) {
 		StopQuackListener(*context.db, state);
 	}
+	CloseAllOwnerTxs(state);
+	StopBackgroundGossipAgent(state);
+	StopMdnsService(state);
+	ShutdownTransportPool(state);
+	CloseAllManagedTunnels(*context.db, state);
 	ClearDnsCache(state);
-	state.has_lazy_discovery.store(false, std::memory_order_release);
-	state.host_managed_listener = false;
-	state.host_managed_export = false;
-	state.initialized = false;
+
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.host_managed_listener = false;
+		state.host_managed_export = false;
+	}
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
-	gs->rows.push_back({Value(state.node_id), Value("DOWN")});
+	gs->rows.push_back({Value(node_id_snapshot), Value("DOWN")});
 	return std::move(gs);
 }
 
@@ -1738,6 +1913,7 @@ unique_ptr<GlobalTableFunctionState> MeshApproveInit(ClientContext &context, Tab
 	PersistPendingRow(*context.db, state, approved);
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
+	EvictTransportPoolPeer(state, link.peer_id);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
 	StartBackgroundGossipAgent(*context.db, state);
@@ -1861,6 +2037,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkAddInit(ClientContext &context, Tab
 	}
 	PersistPeerSecrets(context, state, link);
 	PersistLinkRow(*context.db, state, link);
+	EvictTransportPoolPeer(state, link.peer_id);
 	PublishSelfLsa(*context.db, state);
 	SyncAttachedPeerCatalogs(*context.db, state);
 	StartBackgroundGossipAgent(*context.db, state);
@@ -1916,6 +2093,7 @@ unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, Ta
 	}
 	DeletePeerSecrets(context, state, peer_id);
 	DeleteLinkRow(*context.db, state, peer_id);
+	EvictTransportPoolPeer(state, peer_id);
 	PublishSelfLsa(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
@@ -1996,6 +2174,7 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);
 	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);
+	EvictTransportPoolPeer(state, target_id);
 	PublishSelfLsa(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();

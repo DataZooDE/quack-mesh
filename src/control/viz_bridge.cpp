@@ -1,4 +1,5 @@
 #include "quack_mesh/viz_bridge.hpp"
+#include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "embedded_dashboards.hpp"
 
@@ -393,6 +394,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeInit(ClientContext &context, T
 	const string opts_str = opts.dump();
 
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	string sql;
 	string url;
 	if (mode == "dashboard") {
@@ -457,6 +459,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeRefreshInit(ClientContext &con
 	EnsureVizFunctionLoaded(context, "anofox_serve_refresh");
 
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(GetMeshState(context), conn);
 	auto res = conn.Query(StringUtil::Format("SELECT anofox_serve_refresh(%d)", port));
 	const string status = ExtractFirstScalarResult(res, "REFRESHED");
 
@@ -476,6 +479,7 @@ unique_ptr<GlobalTableFunctionState> MeshVisualizeStopInit(ClientContext &contex
 	EnsureVizFunctionLoaded(context, "anofox_serve_stop");
 
 	Connection conn(*context.db);
+	InvokeMeshHostConnectionMarker(state, conn);
 	auto res = conn.Query(StringUtil::Format("SELECT anofox_serve_stop(%d)", port));
 	const string status = ExtractFirstScalarResult(res, "STOPPED");
 
