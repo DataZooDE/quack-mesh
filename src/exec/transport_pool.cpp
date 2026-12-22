@@ -4,12 +4,15 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
 
+#include "duckdb/catalog/catalog_transaction.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/external_extension_provider.hpp"
 #include "duckdb/main/extension_install_info.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/main/settings.hpp"
 
 #include <algorithm>
@@ -80,6 +83,139 @@ private:
 	weak_ptr<DatabaseInstance> owner_db_;
 };
 
+/// M2: Returns true iff `owner_db` has non-default HTTP/TLS settings or a matching scoped `quack` secret
+/// with custom attributes (e.g. `ssl_fingerprint`, `extra_http_headers`, custom CA/TLS keys) that are not
+/// carried into the hidden pool DB, requiring graceful decline to ephemeral `quack_query`.
+bool OwnerHasCustomTlsOrSecretPolicy(DatabaseInstance &owner_db, const string &uri) {
+	// 1. Check built-in http_proxy setting
+	if (!owner_db.config.options.http_proxy.empty()) {
+		return true;
+	}
+
+	// 2. Check httpfs TLS settings on owner_db without creating a Connection
+	{
+		ExtensionOption ca_opt;
+		if (owner_db.config.TryGetExtensionOption(Identifier("ca_cert_file"), ca_opt) &&
+		    ca_opt.setting_index.IsValid()) {
+			Value val;
+			if (owner_db.config.user_settings.TryGetSetting(ca_opt.setting_index.GetIndex(), val) && !val.IsNull() &&
+			    !val.ToString().empty()) {
+				return true;
+			}
+		}
+	}
+	{
+		ExtensionOption verify_opt;
+		if (owner_db.config.TryGetExtensionOption(Identifier("enable_server_cert_verification"), verify_opt) &&
+		    verify_opt.setting_index.IsValid()) {
+			Value val;
+			if (owner_db.config.user_settings.TryGetSetting(verify_opt.setting_index.GetIndex(), val) &&
+			    !val.IsNull() && val != verify_opt.default_value) {
+				return true;
+			}
+		}
+	}
+
+	// 3. Check matching scoped `quack` secrets in owner_db's SecretManager for non-token attributes
+	try {
+		auto &sm = SecretManager::Get(owner_db);
+		auto txn = CatalogTransaction::GetSystemTransaction(owner_db);
+		for (const auto &entry : sm.AllSecrets(txn)) {
+			if (!entry.secret || StringUtil::Lower(entry.secret->GetType().GetIdentifierName()) != "quack") {
+				continue;
+			}
+			const auto &scopes = entry.secret->GetScope();
+			bool scope_matches = scopes.empty();
+			if (!scope_matches) {
+				for (const auto &sc : scopes) {
+					if (sc.empty() || uri == sc || StringUtil::StartsWith(uri, sc)) {
+						scope_matches = true;
+						break;
+					}
+				}
+			}
+			if (!scope_matches) {
+				continue;
+			}
+			const auto *kv = dynamic_cast<const KeyValueSecret *>(entry.secret.get());
+			if (!kv) {
+				return true;
+			}
+			for (const auto &pair : kv->secret_map) {
+				const string lk = StringUtil::Lower(pair.first.GetIdentifierName());
+				if (lk == "token") {
+					continue;
+				}
+				if (!pair.second.IsNull() && !pair.second.ToString().empty()) {
+					return true;
+				}
+			}
+		}
+	} catch (...) {
+		// Fail closed if secret inspection unexpectedly fails.
+		return true;
+	}
+	return false;
+}
+
+/// M9: Reads `owner_db`'s effective `quack_fetch_read_ahead` setting without creating a `Connection` on `owner_db`.
+/// Respects explicit operator overrides of `quack_fetch_read_ahead`, `mesh_tune_quack_streaming = false`, and
+/// `lock_configuration = true`.
+int64_t ComputeEffectiveOwnerFetchReadAhead(DatabaseInstance &owner_db) {
+	ExtensionOption ra_opt;
+	if (owner_db.config.TryGetExtensionOption(Identifier("quack_fetch_read_ahead"), ra_opt) &&
+	    ra_opt.setting_index.IsValid()) {
+		Value ra_val;
+		if (owner_db.config.user_settings.TryGetSetting(ra_opt.setting_index.GetIndex(), ra_val) && !ra_val.IsNull()) {
+			try {
+				return std::max<int64_t>(0, ra_val.DefaultCastAs(LogicalType::BIGINT).GetValue<int64_t>());
+			} catch (...) {
+			}
+		}
+	}
+
+	bool tune_enabled = true;
+	ExtensionOption tune_opt;
+	if (owner_db.config.TryGetExtensionOption(Identifier("mesh_tune_quack_streaming"), tune_opt) &&
+	    tune_opt.setting_index.IsValid()) {
+		Value tune_val;
+		if (owner_db.config.user_settings.TryGetSetting(tune_opt.setting_index.GetIndex(), tune_val) &&
+		    !tune_val.IsNull()) {
+			try {
+				tune_enabled = tune_val.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>();
+			} catch (...) {
+			}
+		}
+	}
+
+	if (!tune_enabled || Settings::Get<LockConfigurationSetting>(owner_db)) {
+		return 0;
+	}
+	return 2;
+}
+
+/// Applies the owner's effective `quack_fetch_read_ahead` value directly onto a pooled `Connection`
+/// (overriding any `pool_db_` default or `ApplyPerConnectionHttpSettings` fallback).
+void ApplyPoolConnectionReadAhead(Connection &conn, int64_t read_ahead) {
+	if (!conn.context) {
+		return;
+	}
+	auto &db_config = DBConfig::GetConfig(*conn.context);
+	ExtensionOption ra_opt;
+	if (!db_config.TryGetExtensionOption(Identifier("quack_fetch_read_ahead"), ra_opt) ||
+	    !ra_opt.setting_index.IsValid()) {
+		return;
+	}
+	try {
+		Value v = Value::BIGINT(std::max<int64_t>(0, read_ahead)).DefaultCastAs(ra_opt.type);
+		if (ra_opt.set_function) {
+			ra_opt.set_function(*conn.context, SetScope::LOCAL, v);
+		}
+		conn.context->config.user_settings.SetUserSetting(ra_opt.setting_index.GetIndex(), std::move(v));
+	} catch (...) {
+	}
+}
+
 class MeshTransportPool;
 
 struct MeshTransportPoolLease {
@@ -110,7 +246,15 @@ public:
 		return node_id_ == node_id && started_at_ms_ == started_at_ms;
 	}
 
-	std::shared_ptr<DuckDB> EnsurePoolDb(DatabaseInstance *owner_db) {
+	uint64_t PeerGeneration(const string &peer_id) const {
+		return slots_.PeerGeneration(peer_id);
+	}
+
+	size_t AttachedSlotCount(const string &peer_id) const {
+		return slots_.AttachedSlotCount(peer_id);
+	}
+
+	std::shared_ptr<DuckDB> EnsurePoolDb(DatabaseInstance &owner_db, int64_t initial_read_ahead) {
 		std::lock_guard<std::mutex> guard(init_mu_);
 		if (pool_db_) {
 			return pool_db_;
@@ -122,25 +266,23 @@ public:
 			DBConfig cfg;
 			cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
 			uint64_t pool_threads = 4;
-			if (owner_db) {
-				cfg.linked_extensions = owner_db->config.linked_extensions;
-				if (owner_db->config.options.maximum_threads > 0) {
-					pool_threads = std::clamp<uint64_t>(owner_db->config.options.maximum_threads, 2, 8);
-				}
-				if (Settings::Get<AllowUnsignedExtensionsSetting>(*owner_db)) {
-					cfg.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
-				}
-				const string ext_dir = Settings::Get<ExtensionDirectorySetting>(*owner_db);
-				if (!ext_dir.empty()) {
-					cfg.SetOptionByName("extension_directory", Value(ext_dir));
-				}
+			cfg.linked_extensions = owner_db.config.linked_extensions;
+			if (owner_db.config.options.maximum_threads > 0) {
+				pool_threads = std::clamp<uint64_t>(owner_db.config.options.maximum_threads, 2, 8);
+			}
+			if (Settings::Get<AllowUnsignedExtensionsSetting>(owner_db)) {
+				cfg.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
+			}
+			const string ext_dir = Settings::Get<ExtensionDirectorySetting>(owner_db);
+			if (!ext_dir.empty()) {
+				cfg.SetOptionByName("extension_directory", Value(ext_dir));
 			}
 			cfg.SetOptionByName("threads", Value::UBIGINT(pool_threads));
 			auto db = std::make_shared<DuckDB>(nullptr, &cfg);
-			if (owner_db && !db->instance->config.GetExternalExtensionProvider().SupportsExternalExtensions() &&
-			    owner_db->config.GetExternalExtensionProvider().SupportsExternalExtensions()) {
+			if (!db->instance->config.GetExternalExtensionProvider().SupportsExternalExtensions() &&
+			    owner_db.config.GetExternalExtensionProvider().SupportsExternalExtensions()) {
 				db->instance->config.SetExternalExtensionProvider(
-				    make_shared_ptr<ForwardingExternalExtensionProvider>(owner_db->shared_from_this()));
+				    make_shared_ptr<ForwardingExternalExtensionProvider>(owner_db.shared_from_this()));
 			}
 			Connection init_conn(*db);
 			auto load_res = init_conn.Query("LOAD quack;");
@@ -151,8 +293,9 @@ public:
 				pool_db_failed_ = true;
 				return nullptr;
 			}
-			// Best-effort streaming / keep-alive tuning inside the hidden pool DB.
-			init_conn.Query("SET GLOBAL quack_fetch_read_ahead = 2;");
+			// M9: Propagate owner DB's effective read-ahead instead of hardcoding 2.
+			init_conn.Query(StringUtil::Format("SET GLOBAL quack_fetch_read_ahead = %lld;",
+			                                   static_cast<long long>(std::max<int64_t>(0, initial_read_ahead))));
 			init_conn.Query("SET GLOBAL http_retries = 0;");
 			init_conn.Query("SET GLOBAL http_keep_alive = true;");
 			pool_db_ = std::move(db);
@@ -168,7 +311,8 @@ public:
 			return;
 		}
 		if (db) {
-			std::lock_guard<std::mutex> ddl_guard(ddl_mu_);
+			// H4: Per-slot mutex isolates DETACH I/O so one slow peer never stalls other peers.
+			std::lock_guard<std::mutex> ddl_guard(slot->ddl_mu);
 			try {
 				Connection c(*db);
 				ApplyPerConnectionHttpSettings(c, 2000);
@@ -182,11 +326,12 @@ public:
 
 	bool AttachSlot(MeshInstanceState &state, const std::shared_ptr<DuckDB> &db,
 	                const std::shared_ptr<quack_mesh::PoolSlotRecord> &slot, const string &uri, bool disable_ssl,
-	                const string &token, int64_t deadline_ms) {
+	                const string &token, int64_t deadline_ms, int64_t owner_read_ahead) {
 		if (!db || !slot) {
 			return false;
 		}
-		std::lock_guard<std::mutex> ddl_guard(ddl_mu_);
+		// H4: Per-slot mutex isolates remote ATTACH I/O so a blackholed peer never blocks healthy peers.
+		std::lock_guard<std::mutex> ddl_guard(slot->ddl_mu);
 		const int64_t rem_ms = deadline_ms - NowEpochMs();
 		if (rem_ms <= 0) {
 			return false;
@@ -194,6 +339,7 @@ public:
 		try {
 			Connection c(*db);
 			ApplyPerConnectionHttpSettings(c, rem_ms);
+			ApplyPoolConnectionReadAhead(c, owner_read_ahead);
 			ScopedDeadlineWatchdog wd(state, &c, deadline_ms);
 
 			// Clean up any leftover catalog/secret before re-attaching.
@@ -240,6 +386,7 @@ public:
 	}
 
 	void EvictPeer(const string &peer_id) {
+		attach_backoff_.ClearPeer(peer_id);
 		auto idle_slots = slots_.EvictPeer(peer_id);
 		if (idle_slots.empty()) {
 			return;
@@ -256,6 +403,7 @@ public:
 
 	void Shutdown() {
 		shutdown_flag_.store(true, std::memory_order_release);
+		attach_backoff_.ClearAll();
 		auto idle_slots = slots_.Shutdown();
 		std::shared_ptr<DuckDB> db;
 		{
@@ -267,40 +415,61 @@ public:
 		}
 	}
 
-	bool TrySubmit(MeshInstanceState &state, DatabaseInstance *owner_db, const string &peer_id, const string &uri,
-	               bool disable_ssl, const string &token, const string &inner_sql, int64_t timeout_ms,
-	               uint64_t pool_size, PooledTransportResult &out, string &err_out) {
-		auto db = EnsurePoolDb(owner_db);
-		if (!db) {
+	bool TrySubmit(DatabaseInstance &owner_db, MeshInstanceState &state, const string &peer_id, const string &uri,
+	               bool disable_ssl, const string &token, const string &inner_sql, int64_t deadline_ms,
+	               uint64_t pool_size, uint64_t expected_peer_gen, int64_t owner_read_ahead,
+	               PooledTransportResult &out, string &err_out) {
+		if (NowEpochMs() >= deadline_ms) {
 			return false;
 		}
 
+		auto db = EnsurePoolDb(owner_db, owner_read_ahead);
+		if (!db) {
+			return false;
+		}
+		if (NowEpochMs() >= deadline_ms) {
+			return false;
+		}
+
+		const quack_mesh::AttachBackoffKey backoff_key{peer_id, uri, disable_ssl, quack_mesh::HashTokenFnv1a64(token)};
+
 		quack_mesh::AcquiredSlot acq;
-		if (!slots_.Acquire(peer_id, uri, disable_ssl, token, pool_size, acq)) {
+		if (!slots_.AcquireWithGeneration(peer_id, uri, disable_ssl, token, pool_size, expected_peer_gen, acq)) {
 			return false;
 		}
 
 		auto lease = std::make_shared<MeshTransportPoolLease>(shared_from_this(), db, acq.slot);
-		const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
-		const int64_t deadline_ms = NowEpochMs() + effective_timeout_ms;
 
 		const bool reused_existing_slot = !acq.needs_attach;
+		if (acq.needs_attach && attach_backoff_.IsBlocked(backoff_key, NowEpochMs())) {
+			// M5: Fast-path decline while negative ATTACH backoff is active (do not poison slot unnecessarily).
+			return false;
+		}
+
 		if (acq.needs_detach_before_attach) {
 			DetachSlot(db, acq.slot);
 		}
 		if (acq.needs_attach) {
-			if (!AttachSlot(state, db, acq.slot, uri, disable_ssl, token, deadline_ms)) {
+			if (!AttachSlot(state, db, acq.slot, uri, disable_ssl, token, deadline_ms, owner_read_ahead)) {
+				attach_backoff_.RecordFailure(backoff_key, NowEpochMs());
 				lease->MarkUnhealthy();
 				return false;
 			}
+			attach_backoff_.RecordSuccess(backoff_key);
 		}
 
 		auto submit_once = [&](unique_ptr<Connection> &conn_out, unique_ptr<QueryResult> &res_out,
 		                       bool &hit_deadline_out) {
 			hit_deadline_out = false;
-			const int64_t rem_ms = std::max<int64_t>(50, deadline_ms - NowEpochMs());
+			const int64_t rem_ms = deadline_ms - NowEpochMs();
+			if (rem_ms <= 0) {
+				hit_deadline_out = true;
+				return;
+			}
 			conn_out = make_uniq<Connection>(*db);
-			ApplyPerConnectionHttpSettings(*conn_out, rem_ms);
+			ApplyPerConnectionHttpSettings(*conn_out, std::max<int64_t>(50, rem_ms));
+			// M9: Always enforce owner's current effective quack_fetch_read_ahead on this pooled connection.
+			ApplyPoolConnectionReadAhead(*conn_out, owner_read_ahead);
 			const string call_sql = BuildQuackQueryByNameCall(acq.slot->catalog_name, inner_sql);
 			ScopedDeadlineWatchdog wd(state, conn_out.get(), deadline_ms);
 			res_out = conn_out->Submit(call_sql);
@@ -332,20 +501,24 @@ public:
 		res.reset();
 		conn.reset();
 
-		const bool is_stale_slot_err =
-		    IsRetryableMeshTransportError(first_err) || first_err.find("does not exist") != string::npos ||
-		    first_err.find("Invalid connection id") != string::npos ||
-		    (reused_existing_slot && first_err.find("Authorization failed") != string::npos);
-		if (!is_stale_slot_err) {
-			// Deterministic remote SQL/auth/mesh error: TCP connection is healthy; surface directly without fallback.
+		// H3 + M3: Classify deterministically before any retry or slot health decision.
+		const auto err_kind =
+		    quack_mesh::ClassifyPooledQuackError(first_err, acq.slot->catalog_name, reused_existing_slot);
+		if (err_kind == quack_mesh::PooledQuackErrorKind::Deterministic) {
+			if (!quack_mesh::HasRecognizedDeterministicMeshTag(first_err)) {
+				// Defensive H3 guard: untagged non-MESH_* error may indicate an unknown session-fatal
+				// quack state; detach & recreate on release while still surfacing err_out directly.
+				lease->MarkUnhealthy();
+			}
 			err_out = first_err;
 			return false;
 		}
 
-		// Stale keep-alive slot after server restart/disconnect: detach & re-attach once within remaining budget.
+		// StaleSession or Transport on a reused keep-alive slot: detach & re-attach ONCE within remaining budget.
 		if (reused_existing_slot && NowEpochMs() + 50 < deadline_ms) {
 			DetachSlot(db, acq.slot);
-			if (AttachSlot(state, db, acq.slot, uri, disable_ssl, token, deadline_ms)) {
+			if (AttachSlot(state, db, acq.slot, uri, disable_ssl, token, deadline_ms, owner_read_ahead)) {
+				attach_backoff_.RecordSuccess(backoff_key);
 				submit_once(conn, res, hit_deadline);
 				if (res && !res->HasError() && !hit_deadline) {
 					out.conn = std::move(conn);
@@ -363,14 +536,21 @@ public:
 				const string retry_err = res ? res->GetError() : "IO Error: pooled retry returned null result";
 				res.reset();
 				conn.reset();
-				if (!IsRetryableMeshTransportError(retry_err)) {
+				const auto retry_kind =
+				    quack_mesh::ClassifyPooledQuackError(retry_err, acq.slot->catalog_name, /*reused=*/false);
+				if (retry_kind == quack_mesh::PooledQuackErrorKind::Deterministic) {
+					if (!quack_mesh::HasRecognizedDeterministicMeshTag(retry_err)) {
+						lease->MarkUnhealthy();
+					}
 					err_out = retry_err;
 					return false;
 				}
+			} else {
+				attach_backoff_.RecordFailure(backoff_key, NowEpochMs());
 			}
 		}
 
-		// Transport failure on pooled slot: detach on release and let caller fall back / failover cleanly.
+		// Transport / stale failure on pooled slot: detach on release and let caller fall back / failover cleanly.
 		lease->MarkUnhealthy();
 		return false;
 	}
@@ -382,8 +562,8 @@ private:
 	std::mutex init_mu_;
 	std::shared_ptr<DuckDB> pool_db_;
 	bool pool_db_failed_ = false;
-	std::mutex ddl_mu_;
 	quack_mesh::PeerSlotTable slots_;
+	quack_mesh::AttachFailureBackoffCache attach_backoff_;
 };
 
 MeshTransportPoolLease::~MeshTransportPoolLease() {
@@ -420,20 +600,39 @@ std::shared_ptr<MeshTransportPool> GetOrCreatePool(const MeshInstanceState &stat
 
 } // namespace
 
-bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, const string &uri, bool disable_ssl,
-                               const string &token, const string &inner_sql, int64_t timeout_ms, uint64_t pool_size,
-                               PooledTransportResult &out, string &err_out) {
+bool TrySubmitPooledQuackQuery(DatabaseInstance &owner_db, MeshInstanceState &state, const string &peer_id,
+                               const string &uri, bool disable_ssl, const string &token, const string &inner_sql,
+                               int64_t timeout_ms, uint64_t pool_size, PooledTransportResult &out, string &err_out) {
 	out.Reset();
 	err_out.clear();
+
+	// H4: Compute absolute deadline ONCE at entry before acquiring any locks.
+	const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
+	const int64_t deadline_ms = NowEpochMs() + effective_timeout_ms;
+
 	if (pool_size == 0 || peer_id.empty() || uri.empty() || token.empty() || inner_sql.empty()) {
+		return false;
+	}
+
+	// H2: Respect enable_external_access sandbox before creating any pool entry or hidden DB.
+	if (!Settings::Get<EnableExternalAccessSetting>(owner_db)) {
+		return false;
+	}
+
+	// M2: Decline pooling when owner DB has custom TLS/proxy settings or scoped `quack` secrets with
+	// non-token attributes (ssl_fingerprint, extra_http_headers, custom CA).
+	if (OwnerHasCustomTlsOrSecretPolicy(owner_db, uri)) {
 		return false;
 	}
 
 	string node_id;
 	int64_t started_at_ms = 0;
-	DatabaseInstance *owner_db = nullptr;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		// L2: Never recreate a transport pool after mesh_down().
+		if (!state.initialized) {
+			return false;
+		}
 		if (state.auth_mode == "quack_oauth") {
 			return false;
 		}
@@ -443,18 +642,49 @@ bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, 
 		if (!state.ssl_ca_file.empty()) {
 			return false;
 		}
+		// L3: Reject already-revoked peer before touching pool registry.
+		if (state.revocations.find(peer_id) != state.revocations.end()) {
+			return false;
+		}
+		auto lit = state.links.find(peer_id);
+		if (lit != state.links.end() && lit->second.state == "DOWN") {
+			return false;
+		}
 		node_id = state.node_id;
 		started_at_ms = state.started_at_ms;
-		owner_db = state.owner_db;
-	}
-
-	if (owner_db && !Settings::Get<EnableExternalAccessSetting>(*owner_db)) {
-		return false;
 	}
 
 	auto pool = GetOrCreatePool(state, node_id, started_at_ms);
-	return pool->TrySubmit(state, owner_db, peer_id, uri, disable_ssl, token, inner_sql, timeout_ms, pool_size, out,
-	                       err_out);
+	// L3: Snapshot peer generation before re-checking state so a concurrent EvictPeer is detected in Acquire.
+	const uint64_t peer_gen = pool->PeerGeneration(peer_id);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.initialized || state.revocations.find(peer_id) != state.revocations.end()) {
+			return false;
+		}
+	}
+
+	const int64_t owner_read_ahead = ComputeEffectiveOwnerFetchReadAhead(owner_db);
+	return pool->TrySubmit(owner_db, state, peer_id, uri, disable_ssl, token, inner_sql, deadline_ms, pool_size,
+	                       peer_gen, owner_read_ahead, out, err_out);
+}
+
+bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, const string &uri, bool disable_ssl,
+                               const string &token, const string &inner_sql, int64_t timeout_ms, uint64_t pool_size,
+                               PooledTransportResult &out, string &err_out) {
+	out.Reset();
+	err_out.clear();
+	DatabaseInstance *owner_db = nullptr;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		owner_db = state.owner_db;
+	}
+	if (!owner_db) {
+		// H2: Fail closed to ephemeral path if owner_db is unavailable (never bypass EnableExternalAccess).
+		return false;
+	}
+	return TrySubmitPooledQuackQuery(*owner_db, state, peer_id, uri, disable_ssl, token, inner_sql, timeout_ms,
+	                                 pool_size, out, err_out);
 }
 
 void MarkPooledLeaseUnhealthy(const std::shared_ptr<void> &lease) {
@@ -495,6 +725,23 @@ void ShutdownTransportPool(const MeshInstanceState &state) {
 	if (pool) {
 		pool->Shutdown();
 	}
+}
+
+bool HasActiveTransportPool(const MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(g_pool_registry_mu);
+	return g_pool_registry.find(&state) != g_pool_registry.end();
+}
+
+size_t GetTransportPoolAttachedSlotCount(const MeshInstanceState &state, const string &peer_id) {
+	std::shared_ptr<MeshTransportPool> pool;
+	{
+		std::lock_guard<std::mutex> guard(g_pool_registry_mu);
+		auto it = g_pool_registry.find(&state);
+		if (it != g_pool_registry.end()) {
+			pool = it->second;
+		}
+	}
+	return pool ? pool->AttachedSlotCount(peer_id) : 0;
 }
 
 } // namespace duckdb

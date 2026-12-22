@@ -243,11 +243,15 @@ bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const st
 	MeshAuthSession session;
 	string self_id;
 	string auth_mode;
+	bool has_cluster_token = false;
+	bool has_host_execution_binder = false;
 	bool session_valid = false;
 	{
 		std::lock_guard<std::mutex> guard(mesh.mu);
 		self_id = mesh.node_id;
 		auth_mode = mesh.auth_mode;
+		has_cluster_token = !mesh.cluster_token.empty();
+		has_host_execution_binder = static_cast<bool>(mesh.host_execution_binder);
 		auto it = mesh.auth_sessions.find(sid);
 		if (it != mesh.auth_sessions.end()) {
 			session = it->second;
@@ -265,10 +269,14 @@ bool CheckAuthorizationImpl(MeshInstanceState &mesh, const string &sid, const st
 		return false;
 	}
 
-	// Feature B: Allow ONLY the 2 exact read-only `ATTACH (TYPE quack)` catalog-introspection queries
-	// for authenticated LINK or CLUSTER sessions when auth_mode != 'quack_oauth'.
-	if (auth_mode != "quack_oauth" &&
-	    (session.kind == MeshAuthSession::Kind::LINK || session.kind == MeshAuthSession::Kind::CLUSTER) &&
+	// Feature B (H1): Allow ONLY the 2 exact read-only `ATTACH (TYPE quack)` catalog-introspection queries
+	// when auth_mode != 'quack_oauth', no host_execution_binder is installed, AND either:
+	// - authenticated non-revoked LINK session, OR
+	// - authenticated CLUSTER session with non-empty shared cluster_token (never unauthenticated dns_txt/network).
+	const bool attach_introspection_session_allowed =
+	    (session.kind == MeshAuthSession::Kind::LINK) ||
+	    (session.kind == MeshAuthSession::Kind::CLUSTER && has_cluster_token);
+	if (auth_mode != "quack_oauth" && !has_host_execution_binder && attach_introspection_session_allowed &&
 	    quack_mesh::IsAllowedQuackAttachIntrospectionQuery(query)) {
 		return true;
 	}
@@ -1279,6 +1287,10 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	bool wrote_config = false;
 	const bool is_fresh_bootstrap = !has_persisted;
 	try {
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.owner_db = context.db.get();
+		}
 		state.state_catalog = target_catalog;
 		state.state_in_memory = target_in_memory;
 		const bool loaded = has_persisted ? LoadStateFromSql(context, state) : false;

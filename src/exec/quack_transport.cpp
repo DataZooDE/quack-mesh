@@ -1,5 +1,6 @@
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/transport_pool.hpp"
 
 #include "duckdb/common/string_util.hpp"
 
@@ -53,24 +54,7 @@ string SanitizeMeshError(const string &err) {
 }
 
 bool IsRetryableMeshTransportError(const string &err_msg) {
-	if (err_msg.find("MESH_SCHEMA_CHANGED") != string::npos || err_msg.find("MESH_REVOKED") != string::npos ||
-	    err_msg.find("MESH_AUTHZ_DENIED") != string::npos || err_msg.find("MESH_AUTHN_FAILED") != string::npos ||
-	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_BAD_SIGNATURE") != string::npos ||
-	    err_msg.find("MESH_WRITE_ERROR") != string::npos || err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
-	    err_msg.find("MESH_QUERY_ERROR") != string::npos || err_msg.find("MESH_MALFORMED") != string::npos ||
-	    err_msg.find("MESH_MISROUTED") != string::npos || err_msg.find("MESH_LOOP") != string::npos ||
-	    err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	    err_msg.find("Transferred a partial file") != string::npos ||
-	    err_msg.find("Constraint Error") != string::npos) {
-		return false;
-	}
-	return err_msg.find("MESH_LINK_DOWN") != string::npos || err_msg.find("MESH_NO_LINK") != string::npos ||
-	       err_msg.find("MESH_DEADLINE") != string::npos || err_msg.find("IO Error") != string::npos ||
-	       err_msg.find("Could not connect") != string::npos || err_msg.find("Connection refused") != string::npos ||
-	       err_msg.find("Connection reset") != string::npos || err_msg.find("Broken pipe") != string::npos ||
-	       err_msg.find("Empty reply") != string::npos || err_msg.find("Invalid connection id") != string::npos ||
-	       err_msg.find("superseded by a new query") != string::npos || err_msg.find("timed out") != string::npos ||
-	       err_msg.find("Timeout") != string::npos;
+	return quack_mesh::IsRetryableTransportErrorText(err_msg);
 }
 
 } // namespace duckdb

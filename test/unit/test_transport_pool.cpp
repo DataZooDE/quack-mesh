@@ -89,7 +89,143 @@ TEST_CASE("IsAllowedQuackAttachIntrospectionQuery accepts exact ATTACH introspec
 	REQUIRE_FALSE(IsAllowedQuackAttachIntrospectionQuery(with_nul));
 }
 
-TEST_CASE("PeerSlotTable enforces sequential reuse, capacity fallback, config invalidation, and unhealthy eviction",
+TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, session-fatal quack errors, and transport errors (H3 + M3)",
+          "[transport_pool][errors]") {
+	// M3: MESH_QUERY_ERROR containing "does not exist" MUST classify as Deterministic (never StaleSession/Transport!)
+	const std::string missing_tbl = "Invalid Input Error: MESH_QUERY_ERROR: Catalog Error: Table with name t does not exist!";
+	REQUIRE(HasRecognizedDeterministicMeshTag(missing_tbl));
+	REQUIRE(ClassifyPooledQuackError(missing_tbl, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+	REQUIRE(ClassifyPooledQuackError(missing_tbl, "__qm_p_3", false) == PooledQuackErrorKind::Deterministic);
+
+	// All recognized deterministic MESH_* tags always classify as Deterministic even if they contain transport words
+	const std::vector<std::string> deterministic_msgs = {
+	    "MESH_WRITE_ERROR: Table foo does not exist",
+	    "MESH_AUTHZ_DENIED: Authorization failed for table",
+	    "MESH_AUTHN_FAILED: token invalid",
+	    "MESH_REVOKED: peer revoked",
+	    "MESH_WRITE_DENIED: writes disabled",
+	    "MESH_MULTI_NODE_WRITE: second remote node",
+	    "MESH_SCHEMA_CHANGED: schema mismatch",
+	    "MESH_TX_NOT_FOUND: transaction does not exist",
+	    "MESH_TX_CONFLICT: write-write conflict",
+	    "MESH_TX_ABORTED: aborted",
+	    "MESH_TX_EXPIRED: lease expired",
+	    "MESH_TX_MANIFEST_MISMATCH: hash mismatch",
+	    "MESH_COMMIT_UNKNOWN: commit outcome uncertain",
+	    "MESH_OVERLOADED: max active txs reached",
+	    "MESH_NOT_READY: node not initialized",
+	    "MESH_INVALID_ENVELOPE: bad envelope",
+	    "MESH_LOOP_DETECTED: routing loop",
+	    "MESH_UNTRUSTED_ORIGIN: origin not trusted",
+	    "Constraint Error: Duplicate key",
+	};
+	for (const auto &msg : deterministic_msgs) {
+		INFO("Checking deterministic error: " << msg);
+		REQUIRE(HasRecognizedDeterministicMeshTag(msg));
+		REQUIRE(ClassifyPooledQuackError(msg, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+		REQUIRE_FALSE(IsRetryableTransportErrorText(msg));
+	}
+
+	// H3: Session-fatal quack errors classify as StaleSession
+	const std::string invalidated_db =
+	    "IO Error: Remote server invalidated its database, so this attached database is gone with it. Please DETACH and ATTACH again.";
+	REQUIRE(ClassifyPooledQuackError(invalidated_db, "__qm_p_3", true) == PooledQuackErrorKind::StaleSession);
+	REQUIRE(ClassifyPooledQuackError(invalidated_db, "__qm_p_3", false) == PooledQuackErrorKind::StaleSession);
+
+	const std::string hb_expired = "Connection heartbeat lease expired; please reconnect";
+	REQUIRE(ClassifyPooledQuackError(hb_expired, "__qm_p_3", true) == PooledQuackErrorKind::StaleSession);
+
+	const std::string invalid_conn = "Invalid Input Error: Invalid connection id 'abc'";
+	REQUIRE(ClassifyPooledQuackError(invalid_conn, "__qm_p_3", true) == PooledQuackErrorKind::StaleSession);
+
+	// M3: "does not exist" classifies as StaleSession ONLY when accompanied by this slot's catalog alias
+	REQUIRE(ClassifyPooledQuackError("Catalog \"__qm_p_3\" does not exist!", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::StaleSession);
+	REQUIRE(ClassifyPooledQuackError("Catalog \"__qm_p_9\" does not exist!", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::Deterministic);
+	REQUIRE(ClassifyPooledQuackError("Table with name foo does not exist!", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::Deterministic);
+
+	// Reused-slot "Authorization failed" -> StaleSession; fresh-slot -> Deterministic (surface, don't retry loop)
+	REQUIRE(ClassifyPooledQuackError("Invalid Input Error: Authorization failed", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::StaleSession);
+	REQUIRE(ClassifyPooledQuackError("Invalid Input Error: Authorization failed", "__qm_p_3", false) ==
+	        PooledQuackErrorKind::Deterministic);
+
+	// Transport errors
+	REQUIRE(ClassifyPooledQuackError("IO Error: Could not connect to server", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::Transport);
+	REQUIRE(ClassifyPooledQuackError("Connection reset by peer", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::Transport);
+	REQUIRE(ClassifyPooledQuackError("Query was superseded by a new query", "__qm_p_3", true) ==
+	        PooledQuackErrorKind::Transport);
+
+	// H3 default guard: untagged unknown error -> Deterministic with HasRecognizedDeterministicMeshTag == false
+	// (signals TrySubmit to mark slot unhealthy defensively while surfacing err_out without duplicate execution)
+	const std::string unknown_untagged = "Quack internal protocol state corrupted";
+	REQUIRE_FALSE(HasRecognizedDeterministicMeshTag(unknown_untagged));
+	REQUIRE(ClassifyPooledQuackError(unknown_untagged, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+}
+
+TEST_CASE("AttachFailureBackoffCache applies exponential backoff, caps at 30s, and clears on success/evict (M5)",
+          "[transport_pool][backoff]") {
+	AttachFailureBackoffCache cache;
+	const AttachBackoffKey k1{"peer_a", "quack:127.0.0.1:9494", true, HashTokenFnv1a64("tok1")};
+	const AttachBackoffKey k2{"peer_a", "quack:127.0.0.1:9494", true, HashTokenFnv1a64("tok2")};
+	const AttachBackoffKey k_other{"peer_b", "quack:127.0.0.1:9495", true, HashTokenFnv1a64("tok1")};
+
+	int64_t now = 100000;
+	REQUIRE_FALSE(cache.IsBlocked(k1, now));
+
+	// Simulate 10 rapid queries against a peer rejecting ATTACH: only 1 ATTACH occurs, next 9 are blocked!
+	int attach_attempts = 0;
+	for (int i = 0; i < 10; ++i) {
+		if (!cache.IsBlocked(k1, now + i * 50)) {
+			++attach_attempts;
+			REQUIRE(cache.RecordFailure(k1, now + i * 50) == 2000);
+		}
+	}
+	REQUIRE(attach_attempts == 1);
+	// Different token or different peer is NOT blocked
+	REQUIRE_FALSE(cache.IsBlocked(k2, now));
+	REQUIRE_FALSE(cache.IsBlocked(k_other, now));
+
+	// Exponential growth: 2s -> 4s -> 8s -> 16s -> 30s -> 30s
+	now += 2000;
+	REQUIRE_FALSE(cache.IsBlocked(k1, now));
+	REQUIRE(cache.RecordFailure(k1, now) == 4000);
+	REQUIRE(cache.IsBlocked(k1, now + 3999));
+	now += 4000;
+	REQUIRE(cache.RecordFailure(k1, now) == 8000);
+	now += 8000;
+	REQUIRE(cache.RecordFailure(k1, now) == 16000);
+	now += 16000;
+	REQUIRE(cache.RecordFailure(k1, now) == 30000);
+	now += 30000;
+	REQUIRE(cache.RecordFailure(k1, now) == 30000);
+
+	// ClearPeer clears all keys for peer_a while leaving peer_b intact
+	cache.RecordFailure(k_other, now);
+	cache.ClearPeer("peer_a");
+	REQUIRE_FALSE(cache.IsBlocked(k1, now));
+	REQUIRE(cache.IsBlocked(k_other, now));
+
+	// RecordSuccess clears key
+	cache.RecordSuccess(k_other);
+	REQUIRE_FALSE(cache.IsBlocked(k_other, now));
+	REQUIRE(cache.Size() == 0);
+
+	// Bounded size enforcement
+	for (size_t i = 0; i < AttachFailureBackoffCache::kMaxEntries + 50; ++i) {
+		AttachBackoffKey ki{"p_" + std::to_string(i), "quack:127.0.0.1:9000", true, i};
+		cache.RecordFailure(ki, now + static_cast<int64_t>(i));
+	}
+	REQUIRE(cache.Size() <= AttachFailureBackoffCache::kMaxEntries);
+	cache.ClearAll();
+	REQUIRE(cache.Size() == 0);
+}
+
+TEST_CASE("PeerSlotTable enforces sequential reuse, capacity fallback, generation fencing, live-lease shutdown, and unhealthy eviction",
           "[transport_pool][slots]") {
 	PeerSlotTable table;
 
@@ -153,21 +289,36 @@ TEST_CASE("PeerSlotTable enforces sequential reuse, capacity fallback, config in
 	REQUIRE_FALSE(table.PrepareRelease(changed.slot, false));
 	table.CompleteRelease(changed.slot, false);
 
-	// EvictPeer returns idle attached slots immediately and marks in-use slots retired (detached on release)
+	// L3: EvictPeer bumps generation so a caller that snapshotted old generation declines in AcquireWithGeneration
+	const uint64_t old_gen = table.PeerGeneration("p1");
 	auto idle_to_detach = table.EvictPeer("p1");
+	REQUIRE(table.PeerGeneration("p1") == old_gen + 1);
 	REQUIRE(idle_to_detach.size() == 1);
 	REQUIRE(idle_to_detach[0]->catalog_name == cat1);
+
+	AcquiredSlot raced;
+	REQUIRE_FALSE(table.AcquireWithGeneration("p1", "quack:127.0.0.1:9001", true, "tok2_rotated", 2, old_gen, raced));
+	// New generation acquires cleanly
+	AcquiredSlot fresh_gen;
+	REQUIRE(table.AcquireWithGeneration("p1", "quack:127.0.0.1:9001", true, "tok3", 2, old_gen + 1, fresh_gen));
+	table.MarkAttached(fresh_gen.slot, "quack:127.0.0.1:9001", true, "tok3");
+
 	// a2 is still in_use; releasing it must report detach required because peer was evicted
 	REQUIRE(table.PrepareRelease(a2.slot, /*mark_unhealthy=*/false));
 	table.MarkDetached(a2.slot);
 	table.CompleteRelease(a2.slot, /*detached=*/true);
-	REQUIRE(table.ActiveLeaseCount() == 0);
 
-	// Shutdown prevents future acquires
+	// L6: Shutdown while `fresh_gen` lease is still live: does not detach live slot early, refuses new acquires,
+	// and live lease detaches cleanly on release.
+	REQUIRE(table.ActiveLeaseCount() == 1);
 	auto shutdown_detach = table.Shutdown();
-	REQUIRE(shutdown_detach.empty());
+	REQUIRE(shutdown_detach.empty()); // fresh_gen is still in_use
 	AcquiredSlot post_sd;
-	REQUIRE_FALSE(table.Acquire("p1", "quack:127.0.0.1:9001", true, "tok2_rotated", 2, post_sd));
+	REQUIRE_FALSE(table.Acquire("p1", "quack:127.0.0.1:9001", true, "tok3", 2, post_sd));
+	REQUIRE(table.PrepareRelease(fresh_gen.slot, /*mark_unhealthy=*/false));
+	table.MarkDetached(fresh_gen.slot);
+	table.CompleteRelease(fresh_gen.slot, /*detached=*/true);
+	REQUIRE(table.ActiveLeaseCount() == 0);
 }
 
 TEST_CASE("PeerSlotTable guarantees exclusive slot ownership under 8-thread contention (zero superseded races)",

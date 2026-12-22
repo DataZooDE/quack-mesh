@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -100,7 +101,243 @@ inline bool IsAllowedQuackAttachIntrospectionQuery(const std::string &sql) {
 	return norm == kSchemaTreeQuery || norm == kTablesViewsQuery;
 }
 
-/// Pure thread-safe per-peer slot lease tracker enforcing the 1-active-query-per-catalog invariant.
+// ---------------------------------------------------------------------------
+// Pooled Quack Error Classification (H3 + M3)
+// ---------------------------------------------------------------------------
+
+enum class PooledQuackErrorKind {
+	Deterministic,
+	StaleSession,
+	Transport
+};
+
+/// Returns true iff `err` contains a recognized deterministic remote `MESH_*` / SQL constraint tag.
+inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
+	static constexpr const char *kDeterministicTags[] = {
+	    "MESH_QUERY_ERROR",
+	    "MESH_WRITE_ERROR",
+	    "MESH_AUTHZ_DENIED",
+	    "MESH_AUTHN_FAILED",
+	    "MESH_REVOKED",
+	    "MESH_WRITE_DENIED",
+	    "MESH_MULTI_NODE_WRITE",
+	    "MESH_SCHEMA_CHANGED",
+	    "MESH_TX_NOT_FOUND",
+	    "MESH_TX_CONFLICT",
+	    "MESH_TX_ABORTED",
+	    "MESH_TX_EXPIRED",
+	    "MESH_TX_MANIFEST_MISMATCH",
+	    "MESH_COMMIT_UNKNOWN",
+	    "MESH_OVERLOADED",
+	    "MESH_NOT_READY",
+	    "MESH_INVALID_ENVELOPE",
+	    "MESH_LOOP_DETECTED",
+	    "MESH_UNTRUSTED_ORIGIN",
+	    "MESH_BAD_SIGNATURE",
+	    "MESH_MALFORMED",
+	    "MESH_MISROUTED",
+	    "MESH_LOOP",
+	    "MESH_TTL_EXCEEDED",
+	    "MESH_STREAM_ABORTED",
+	    "Transferred a partial file",
+	    "Constraint Error",
+	};
+	for (const char *tag : kDeterministicTags) {
+		if (err.find(tag) != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// Pure retryable transport-error text matcher shared by `ClassifyPooledQuackError` and `IsRetryableMeshTransportError`.
+inline bool IsRetryableTransportErrorText(const std::string &err) {
+	if (HasRecognizedDeterministicMeshTag(err)) {
+		return false;
+	}
+	static constexpr const char *kTransportMarkers[] = {
+	    "MESH_LINK_DOWN",
+	    "MESH_NO_LINK",
+	    "MESH_DEADLINE",
+	    "IO Error",
+	    "Could not connect",
+	    "Connection refused",
+	    "Connection reset",
+	    "Broken pipe",
+	    "Empty reply",
+	    "Invalid connection id",
+	    "DETACH and ATTACH again",
+	    "invalidated its database",
+	    "Connection heartbeat lease expired",
+	    "superseded by a new query",
+	    "timed out",
+	    "Timeout",
+	};
+	for (const char *marker : kTransportMarkers) {
+		if (err.find(marker) != std::string::npos) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/// Classifies an error returned by `quack_query_by_name` on a pooled slot:
+/// 1. Recognized deterministic `MESH_*` tags ALWAYS return `Deterministic` first (never confused with
+///    bare `"does not exist"` on a missing-table `MESH_QUERY_ERROR`!).
+/// 2. Session-fatal `quack` errors (`Invalid connection id`, `DETACH and ATTACH again`,
+///    `invalidated its database`, `Connection heartbeat lease expired`, reused-slot `Authorization failed`,
+///    or `"does not exist"` accompanied by `slot_catalog_alias`) return `StaleSession`.
+/// 3. Retryable link/network/timeout errors return `Transport`.
+/// 4. Untagged unknown errors return `Deterministic` (callers check `HasRecognizedDeterministicMeshTag`
+///    and defensively mark the slot unhealthy while surfacing `err_out` without blind duplicate execution).
+inline PooledQuackErrorKind ClassifyPooledQuackError(const std::string &err, const std::string &slot_catalog_alias,
+                                                     bool reused_existing_slot = true) {
+	if (HasRecognizedDeterministicMeshTag(err)) {
+		return PooledQuackErrorKind::Deterministic;
+	}
+	if (err.find("Invalid connection id") != std::string::npos ||
+	    err.find("DETACH and ATTACH again") != std::string::npos ||
+	    err.find("invalidated its database") != std::string::npos ||
+	    err.find("Connection heartbeat lease expired") != std::string::npos ||
+	    (reused_existing_slot && err.find("Authorization failed") != std::string::npos) ||
+	    (!slot_catalog_alias.empty() && err.find(slot_catalog_alias) != std::string::npos &&
+	     err.find("does not exist") != std::string::npos)) {
+		return PooledQuackErrorKind::StaleSession;
+	}
+	if (IsRetryableTransportErrorText(err)) {
+		return PooledQuackErrorKind::Transport;
+	}
+	return PooledQuackErrorKind::Deterministic;
+}
+
+// ---------------------------------------------------------------------------
+// Exponential Negative Backoff Cache for Failed ATTACH (M5)
+// ---------------------------------------------------------------------------
+
+inline uint64_t HashTokenFnv1a64(const std::string &token) {
+	uint64_t h = 14695981039346656037ULL;
+	for (unsigned char c : token) {
+		h ^= static_cast<uint64_t>(c);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+struct AttachBackoffKey {
+	std::string peer_id;
+	std::string uri;
+	bool disable_ssl = true;
+	uint64_t token_hash = 0;
+
+	bool operator==(const AttachBackoffKey &o) const {
+		return peer_id == o.peer_id && uri == o.uri && disable_ssl == o.disable_ssl && token_hash == o.token_hash;
+	}
+};
+
+struct AttachBackoffKeyHash {
+	size_t operator()(const AttachBackoffKey &k) const {
+		size_t h = std::hash<std::string>{}(k.peer_id);
+		h ^= std::hash<std::string>{}(k.uri) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		h ^= std::hash<bool>{}(k.disable_ssl) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		h ^= std::hash<uint64_t>{}(k.token_hash) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+		return h;
+	}
+};
+
+class AttachFailureBackoffCache {
+public:
+	static constexpr int64_t kInitialBackoffMs = 2000;
+	static constexpr int64_t kMaxBackoffMs = 30000;
+	static constexpr size_t kMaxEntries = 1024;
+
+	bool IsBlocked(const AttachBackoffKey &key, int64_t now_ms) const {
+		std::lock_guard<std::mutex> guard(mu_);
+		auto it = entries_.find(key);
+		if (it == entries_.end()) {
+			return false;
+		}
+		return now_ms < it->second.blocked_until_ms;
+	}
+
+	int64_t RecordFailure(const AttachBackoffKey &key, int64_t now_ms) {
+		std::lock_guard<std::mutex> guard(mu_);
+		auto it = entries_.find(key);
+		if (it == entries_.end()) {
+			if (entries_.size() >= kMaxEntries) {
+				EvictLocked(now_ms);
+			}
+			Entry e;
+			e.failures = 1;
+			e.blocked_until_ms = now_ms + kInitialBackoffMs;
+			entries_.emplace(key, e);
+			return kInitialBackoffMs;
+		}
+		it->second.failures = std::min<uint32_t>(it->second.failures + 1, 16);
+		const uint32_t shift = std::min<uint32_t>(it->second.failures - 1, 4);
+		const int64_t backoff_ms = std::min<int64_t>(kMaxBackoffMs, kInitialBackoffMs << shift);
+		it->second.blocked_until_ms = now_ms + backoff_ms;
+		return backoff_ms;
+	}
+
+	void RecordSuccess(const AttachBackoffKey &key) {
+		std::lock_guard<std::mutex> guard(mu_);
+		entries_.erase(key);
+	}
+
+	void ClearPeer(const std::string &peer_id) {
+		std::lock_guard<std::mutex> guard(mu_);
+		for (auto it = entries_.begin(); it != entries_.end();) {
+			if (it->first.peer_id == peer_id) {
+				it = entries_.erase(it);
+			} else {
+				++it;
+			}
+		}
+	}
+
+	void ClearAll() {
+		std::lock_guard<std::mutex> guard(mu_);
+		entries_.clear();
+	}
+
+	size_t Size() const {
+		std::lock_guard<std::mutex> guard(mu_);
+		return entries_.size();
+	}
+
+private:
+	struct Entry {
+		uint32_t failures = 0;
+		int64_t blocked_until_ms = 0;
+	};
+
+	void EvictLocked(int64_t now_ms) {
+		for (auto it = entries_.begin(); it != entries_.end();) {
+			if (now_ms >= it->second.blocked_until_ms) {
+				it = entries_.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (entries_.size() >= kMaxEntries && !entries_.empty()) {
+			auto oldest = entries_.begin();
+			for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+				if (it->second.blocked_until_ms < oldest->second.blocked_until_ms) {
+					oldest = it;
+				}
+			}
+			entries_.erase(oldest);
+		}
+	}
+
+	mutable std::mutex mu_;
+	std::unordered_map<AttachBackoffKey, Entry, AttachBackoffKeyHash> entries_;
+};
+
+// ---------------------------------------------------------------------------
+// Per-Peer Slot Lease Tracker (H4 per-slot ddl_mu + L3 peer generations)
+// ---------------------------------------------------------------------------
+
 struct PoolSlotRecord {
 	uint64_t slot_id = 0;
 	std::string peer_id;
@@ -113,6 +350,9 @@ struct PoolSlotRecord {
 	bool in_use = false;
 	bool unhealthy = false;
 	bool retired = false;
+	/// Per-slot DDL mutex (H4): isolates remote ATTACH/DETACH I/O to this single slot so
+	/// a hung/blackholed peer never blocks cold slots, eviction, or shutdown for other peers.
+	std::mutex ddl_mu;
 };
 
 struct AcquiredSlot {
@@ -125,8 +365,138 @@ class PeerSlotTable {
 public:
 	static constexpr size_t kMaxSlotsPerPeer = 64;
 
+	uint64_t PeerGeneration(const std::string &peer_id) const {
+		std::lock_guard<std::mutex> guard(mu_);
+		auto it = peer_generations_.find(peer_id);
+		return it == peer_generations_.end() ? 0 : it->second;
+	}
+
 	bool Acquire(const std::string &peer_id, const std::string &uri, bool disable_ssl, const std::string &token,
 	             uint64_t pool_size, AcquiredSlot &out) {
+		return AcquireInternal(peer_id, uri, disable_ssl, token, pool_size, /*check_gen=*/false, 0, out);
+	}
+
+	/// L3: Generation-checked acquire so a caller racing with `EvictPeer(peer_id)` cannot recreate
+	/// a slot with pre-eviction `(uri, token)`.
+	bool AcquireWithGeneration(const std::string &peer_id, const std::string &uri, bool disable_ssl,
+	                           const std::string &token, uint64_t pool_size, uint64_t expected_generation,
+	                           AcquiredSlot &out) {
+		return AcquireInternal(peer_id, uri, disable_ssl, token, pool_size, /*check_gen=*/true, expected_generation,
+		                       out);
+	}
+
+	void MarkAttached(const std::shared_ptr<PoolSlotRecord> &slot, const std::string &uri, bool disable_ssl,
+	                  const std::string &token) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		slot->uri = uri;
+		slot->disable_ssl = disable_ssl;
+		slot->token = token;
+		slot->attached = true;
+		slot->unhealthy = false;
+	}
+
+	void MarkDetached(const std::shared_ptr<PoolSlotRecord> &slot) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		slot->attached = false;
+	}
+
+	/// Two-phase release: keeps `slot->in_use = true` while caller detaches an unhealthy/retired catalog
+	/// so no other thread can race onto the same catalog during `DETACH`.
+	bool PrepareRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool mark_unhealthy) {
+		if (!slot) {
+			return false;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		if (mark_unhealthy) {
+			slot->unhealthy = true;
+		}
+		return (slot->unhealthy || slot->retired) && slot->attached;
+	}
+
+	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached) {
+		if (!slot) {
+			return;
+		}
+		std::lock_guard<std::mutex> guard(mu_);
+		if (detached) {
+			slot->attached = false;
+		}
+		if (slot->in_use) {
+			slot->in_use = false;
+			if (active_leases_ > 0) {
+				--active_leases_;
+			}
+		}
+	}
+
+	/// Retires all slots for `peer_id` and bumps its monotonic generation counter (L3).
+	/// Returns idle attached slots to detach immediately; in-use slots stay marked `retired`
+	/// and detach themselves in `PrepareRelease`.
+	std::vector<std::shared_ptr<PoolSlotRecord>> EvictPeer(const std::string &peer_id) {
+		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
+		std::lock_guard<std::mutex> guard(mu_);
+		++peer_generations_[peer_id];
+		auto it = peers_.find(peer_id);
+		if (it == peers_.end()) {
+			return to_detach;
+		}
+		for (auto &s : it->second) {
+			s->retired = true;
+			if (!s->in_use && s->attached) {
+				to_detach.push_back(s);
+			}
+		}
+		peers_.erase(it);
+		return to_detach;
+	}
+
+	/// Retires all slots across all peers and refuses future acquires. Returns idle attached slots to detach.
+	std::vector<std::shared_ptr<PoolSlotRecord>> Shutdown() {
+		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
+		std::lock_guard<std::mutex> guard(mu_);
+		shutdown_ = true;
+		for (auto &kv : peers_) {
+			++peer_generations_[kv.first];
+			for (auto &s : kv.second) {
+				s->retired = true;
+				if (!s->in_use && s->attached) {
+					to_detach.push_back(s);
+				}
+			}
+		}
+		peers_.clear();
+		return to_detach;
+	}
+
+	size_t ActiveLeaseCount() const {
+		std::lock_guard<std::mutex> guard(mu_);
+		return active_leases_;
+	}
+
+	size_t AttachedSlotCount(const std::string &peer_id) const {
+		std::lock_guard<std::mutex> guard(mu_);
+		auto it = peers_.find(peer_id);
+		if (it == peers_.end()) {
+			return 0;
+		}
+		size_t cnt = 0;
+		for (const auto &s : it->second) {
+			if (s->attached && !s->retired) {
+				++cnt;
+			}
+		}
+		return cnt;
+	}
+
+private:
+	bool AcquireInternal(const std::string &peer_id, const std::string &uri, bool disable_ssl, const std::string &token,
+	                     uint64_t pool_size, bool check_gen, uint64_t expected_gen, AcquiredSlot &out) {
 		out = AcquiredSlot{};
 		if (pool_size == 0 || peer_id.empty() || uri.empty()) {
 			return false;
@@ -135,6 +505,13 @@ public:
 		std::lock_guard<std::mutex> guard(mu_);
 		if (shutdown_) {
 			return false;
+		}
+		if (check_gen) {
+			auto git = peer_generations_.find(peer_id);
+			const uint64_t cur_gen = git == peer_generations_.end() ? 0 : git->second;
+			if (cur_gen != expected_gen) {
+				return false;
+			}
 		}
 		auto &slots = peers_[peer_id];
 		size_t active_for_peer = 0;
@@ -191,102 +568,11 @@ public:
 		return true;
 	}
 
-	void MarkAttached(const std::shared_ptr<PoolSlotRecord> &slot, const std::string &uri, bool disable_ssl,
-	                  const std::string &token) {
-		if (!slot) {
-			return;
-		}
-		std::lock_guard<std::mutex> guard(mu_);
-		slot->uri = uri;
-		slot->disable_ssl = disable_ssl;
-		slot->token = token;
-		slot->attached = true;
-		slot->unhealthy = false;
-	}
-
-	void MarkDetached(const std::shared_ptr<PoolSlotRecord> &slot) {
-		if (!slot) {
-			return;
-		}
-		std::lock_guard<std::mutex> guard(mu_);
-		slot->attached = false;
-	}
-
-	/// Two-phase release: keeps `slot->in_use = true` while caller detaches an unhealthy/retired catalog
-	/// so no other thread can race onto the same catalog during `DETACH`.
-	bool PrepareRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool mark_unhealthy) {
-		if (!slot) {
-			return false;
-		}
-		std::lock_guard<std::mutex> guard(mu_);
-		if (mark_unhealthy) {
-			slot->unhealthy = true;
-		}
-		return (slot->unhealthy || slot->retired) && slot->attached;
-	}
-
-	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached) {
-		if (!slot) {
-			return;
-		}
-		std::lock_guard<std::mutex> guard(mu_);
-		if (detached) {
-			slot->attached = false;
-		}
-		if (slot->in_use) {
-			slot->in_use = false;
-			if (active_leases_ > 0) {
-				--active_leases_;
-			}
-		}
-	}
-
-	/// Retires all slots for `peer_id`. Returns idle attached slots to detach immediately;
-	/// in-use slots stay marked `retired` and detach themselves in `PrepareRelease`.
-	std::vector<std::shared_ptr<PoolSlotRecord>> EvictPeer(const std::string &peer_id) {
-		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
-		std::lock_guard<std::mutex> guard(mu_);
-		auto it = peers_.find(peer_id);
-		if (it == peers_.end()) {
-			return to_detach;
-		}
-		for (auto &s : it->second) {
-			s->retired = true;
-			if (!s->in_use && s->attached) {
-				to_detach.push_back(s);
-			}
-		}
-		peers_.erase(it);
-		return to_detach;
-	}
-
-	/// Retires all slots across all peers and refuses future acquires. Returns idle attached slots to detach.
-	std::vector<std::shared_ptr<PoolSlotRecord>> Shutdown() {
-		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
-		std::lock_guard<std::mutex> guard(mu_);
-		shutdown_ = true;
-		for (auto &kv : peers_) {
-			for (auto &s : kv.second) {
-				s->retired = true;
-				if (!s->in_use && s->attached) {
-					to_detach.push_back(s);
-				}
-			}
-		}
-		peers_.clear();
-		return to_detach;
-	}
-
-	size_t ActiveLeaseCount() const {
-		std::lock_guard<std::mutex> guard(mu_);
-		return active_leases_;
-	}
-
-private:
 	mutable std::mutex mu_;
 	uint64_t next_slot_id_ = 1;
 	size_t active_leases_ = 0;
 	bool shutdown_ = false;
+	std::unordered_map<std::string, uint64_t> peer_generations_;
 	std::unordered_map<std::string, std::vector<std::shared_ptr<PoolSlotRecord>>> peers_;
 };
 
@@ -300,6 +586,7 @@ private:
 
 namespace duckdb {
 
+class DatabaseInstance;
 struct MeshInstanceState;
 
 /// Holds a live pooled query execution on a hidden `ATTACH ... (TYPE quack)` catalog.
@@ -337,19 +624,27 @@ struct PooledTransportResult {
 	}
 };
 
-/// Attempts to submit `inner_sql` over a pooled persistent TCP keep-alive `quack` catalog for `peer_id`.
+/// Explicit `owner_db` overload (H2): attempts to submit `inner_sql` over a pooled persistent TCP
+/// keep-alive `quack` catalog for `peer_id`, respecting `owner_db`'s `enable_external_access`,
+/// TLS/proxy/secret policies, and streaming settings.
 ///
 /// 3-way contract:
 /// - Returns `true` (`out.conn != nullptr && out.res != nullptr`, `err_out.empty()`):
 ///   Query submitted cleanly via pooled slot; stream from `out.res` and keep `out.lease` alive until done.
 ///   On subsequent streaming transport errors, call `MarkPooledLeaseUnhealthy(out.lease)`.
 /// - Returns `false` with `err_out.empty()`:
-///   Pool declined (disabled, `quack_oauth`, `host_connection_marker`, custom `ssl_ca_file`,
-///   all `pool_size` slots currently leased, hidden `quack` unavailable, or `ATTACH` failed).
+///   Pool declined (disabled, uninitialized, `quack_oauth`, `host_connection_marker`, custom TLS/CA/proxy/secret,
+///   all `pool_size` slots currently leased, negative ATTACH backoff active, hidden `quack` unavailable, or `ATTACH` failed).
 ///   Caller MUST fall back seamlessly to ephemeral `quack_query(...)`.
 /// - Returns `false` with `!err_out.empty()`:
 ///   Query executed on the remote peer (or hit `MESH_DEADLINE`) and failed with `err_out`;
 ///   caller MUST surface `err_out` rather than silently re-executing via `quack_query(...)`.
+bool TrySubmitPooledQuackQuery(DatabaseInstance &owner_db, MeshInstanceState &state, const string &peer_id,
+                               const string &uri, bool disable_ssl, const string &token, const string &inner_sql,
+                               int64_t timeout_ms, uint64_t pool_size, PooledTransportResult &out, string &err_out);
+
+/// Convenience overload delegating to `TrySubmitPooledQuackQuery(*state.owner_db, ...)` when `state.owner_db != nullptr`
+/// (returns `false` with empty `err_out` if `state.owner_db == nullptr`).
 bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, const string &uri, bool disable_ssl,
                                const string &token, const string &inner_sql, int64_t timeout_ms, uint64_t pool_size,
                                PooledTransportResult &out, string &err_out);
@@ -357,11 +652,18 @@ bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, 
 /// Marks the pooled slot associated with `lease` unhealthy so it will be detached & recreated on release.
 void MarkPooledLeaseUnhealthy(const std::shared_ptr<void> &lease);
 
-/// Evicts all pooled catalogs for `peer_id` on `state` (called on `mesh_link_drop` / `mesh_revoke`).
+/// Evicts all pooled catalogs & negative ATTACH cache entries for `peer_id` on `state`
+/// (called on `mesh_link_drop` / `mesh_revoke` / `mesh_link_add` / gossiped revocations).
 void EvictTransportPoolPeer(const MeshInstanceState &state, const string &peer_id);
 
-/// Shuts down and removes the transport pool associated with `state` (called on `mesh_down`).
+/// Shuts down and removes the transport pool associated with `state` (called on `mesh_down` / destructor).
 void ShutdownTransportPool(const MeshInstanceState &state);
+
+/// Diagnostic helper (primarily for tests): returns true iff a transport pool entry currently exists for `state`.
+bool HasActiveTransportPool(const MeshInstanceState &state);
+
+/// Diagnostic helper (primarily for tests): returns attached slot count for `peer_id` on `state`.
+size_t GetTransportPoolAttachedSlotCount(const MeshInstanceState &state, const string &peer_id);
 
 } // namespace duckdb
 
