@@ -107,7 +107,8 @@ bool IsPartialResultsSkippableError(const string &err_msg) {
 	    err_msg.find("MESH_WRITE_DENIED") != string::npos || err_msg.find("MESH_WRITE_ERROR") != string::npos ||
 	    err_msg.find("MESH_MALFORMED") != string::npos || err_msg.find("MESH_MISROUTED") != string::npos ||
 	    err_msg.find("MESH_LOOP") != string::npos || err_msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	    err_msg.find("MESH_STREAM_ABORTED") != string::npos ||
+	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_TX_NOT_FOUND") != string::npos ||
+	    err_msg.find("MESH_TX_EXPIRED") != string::npos ||
 	    err_msg.find("Transferred a partial file") != string::npos ||
 	    err_msg.find("Constraint Error") != string::npos || err_msg.find("Interrupt") != string::npos) {
 		return false;
@@ -204,6 +205,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	string schema_hash_spec;
 	string principal_token;
 	string session_tz;
+	string remote_tx_id;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -345,6 +347,38 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 	                                            probe_col_sql + ")"));
 }
 
+/// Returns the active owner-side explicit transaction ID for `remote_node_id` in the current
+/// non-autocommit session, or an empty string if no remote tx is open on that node.
+string GetActiveRemoteTxIdForNode(ClientContext &context, const string &remote_node_id) {
+	if (context.transaction.IsAutoCommit() || !context.transaction.HasActiveTransaction() || remote_node_id.empty()) {
+		return "";
+	}
+	auto &meta = MetaTransaction::Get(context);
+	auto mod_db = meta.ModifiedDatabase();
+	if (mod_db && mod_db->GetCatalog().GetCatalogType() == "mesh") {
+		auto tx_opt = meta.TryGetTransaction(*mod_db);
+		if (tx_opt) {
+			auto &mtx = tx_opt->Cast<MeshTransaction>();
+			if (mtx.remote_tx_open && mtx.remote_tx_node == remote_node_id) {
+				return mtx.remote_tx_id;
+			}
+		}
+	}
+	for (auto &db_ref : meta.OpenedTransactions()) {
+		auto &adb = db_ref.get();
+		if (adb.GetCatalog().GetCatalogType() == "mesh") {
+			auto tx_opt = meta.TryGetTransaction(adb);
+			if (tx_opt) {
+				auto &mtx = tx_opt->Cast<MeshTransaction>();
+				if (mtx.remote_tx_open && mtx.remote_tx_node == remote_node_id) {
+					return mtx.remote_tx_id;
+				}
+			}
+		}
+	}
+	return "";
+}
+
 void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, MeshInstanceState &state) {
 	gs.deadline_watchdog.Reset();
 	if (gs.stream) {
@@ -425,6 +459,7 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 
 	ScopedMeshPrincipalToken principal_scope(gs.principal_token);
 	ScopedMeshSessionTimeZone tz_scope(gs.session_tz);
+	ScopedMeshTxId tx_scope(gs.remote_tx_id);
 	gs.inflight_guard = std::make_unique<MeshInflightGuard>(state, gs.max_inflight, &context, gs.deadline_ms);
 
 	const int64_t dispatch_ms = NowEpochMs();
@@ -773,6 +808,7 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	gs->schema_hash_spec = sh_spec.dump();
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -802,6 +838,7 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	gs->expected_types = bind.column_types;
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -861,6 +898,7 @@ struct MeshParallelUnionGlobalState : public GlobalTableFunctionState {
 	MeshInstanceState *mesh_state = nullptr;
 	string principal_token;
 	string session_tz;
+	std::unordered_map<string, string> node_tx_ids;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -902,7 +940,20 @@ unique_ptr<GlobalTableFunctionState> MeshParallelUnionScanInitGlobal(ClientConte
 	}
 
 	const idx_t db_threads = std::max<idx_t>(1, NumericCast<idx_t>(TaskScheduler::GetScheduler(*context.db).NumberOfThreads()));
-	gs->max_threads = bind.branches.empty() ? 1 : std::max<idx_t>(1, std::min<idx_t>(bind.branches.size(), db_threads));
+	const idx_t max_concurrency =
+	    std::max<idx_t>(1, NumericCast<idx_t>(GetMeshConfigUInt64(context, "mesh_parallel_union_max_concurrency", 8)));
+	gs->max_threads =
+	    bind.branches.empty() ? 1 : std::max<idx_t>(1, std::min<idx_t>({bind.branches.size(), max_concurrency, db_threads}));
+
+	// Snapshot active remote tx IDs per branch owner on the main thread before parallel execution.
+	for (const auto &br : bind.branches) {
+		if (!br.remote_node_id.empty() && gs->node_tx_ids.find(br.remote_node_id) == gs->node_tx_ids.end()) {
+			const string tx_id = GetActiveRemoteTxIdForNode(context, br.remote_node_id);
+			if (!tx_id.empty()) {
+				gs->node_tx_ids[br.remote_node_id] = tx_id;
+			}
+		}
+	}
 
 	std::unordered_set<const MeshSemiJoinState *> registered_sjs;
 	for (const auto &br : bind.branches) {
@@ -954,6 +1005,9 @@ void MeshParallelUnionScanExecute(ClientContext &context, TableFunctionInput &da
 			scan->expected_types = bind.column_types;
 			scan->principal_token = gs.principal_token;
 			scan->session_tz = gs.session_tz;
+			if (auto tx_it = gs.node_tx_ids.find(branch.remote_node_id); tx_it != gs.node_tx_ids.end()) {
+				scan->remote_tx_id = tx_it->second;
+			}
 			scan->max_inflight = gs.max_inflight;
 			scan->query_timeout_ms = gs.query_timeout_ms;
 			scan->qid = GenerateQid();
@@ -1149,6 +1203,9 @@ TableFunction CreateMeshFragmentScanFunction() {
 		if (!bind.table_entry) {
 			return nullptr;
 		}
+		if (!GetActiveRemoteTxIdForNode(context, bind.remote_node_id).empty()) {
+			return nullptr;
+		}
 		return const_cast<TableCatalogEntry *>(bind.table_entry.get())->GetStatistics(context, column_index);
 	};
 	fn.cardinality = [](ClientContext &context, const FunctionData *bind_data_p) -> unique_ptr<NodeStatistics> {
@@ -1157,6 +1214,9 @@ TableFunction CreateMeshFragmentScanFunction() {
 		}
 		const auto &bind = bind_data_p->Cast<MeshScanBindData>();
 		if (!bind.table_entry) {
+			return nullptr;
+		}
+		if (!GetActiveRemoteTxIdForNode(context, bind.remote_node_id).empty()) {
 			return nullptr;
 		}
 		auto &mcat = const_cast<Catalog &>(bind.table_entry->catalog).Cast<MeshCatalog>();
@@ -1304,17 +1364,97 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 	if (writes.empty()) {
 		return;
 	}
+	auto &state = GetMeshState(context);
+	const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
+	const string principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
+	const string session_tz = GetMeshConfigString(context, "TimeZone", "");
+	ScopedMeshPrincipalToken principal_scope(principal_token);
+	ScopedMeshSessionTimeZone tz_scope(session_tz);
+
 	if (!context.transaction.IsAutoCommit()) {
+		const string &target_node = writes[0].target_node;
+		// Enforce single-node write invariant across all opened mesh transactions in this explicit tx.
+		auto &meta = MetaTransaction::Get(context);
+		for (auto &db_ref : meta.OpenedTransactions()) {
+			auto &adb = db_ref.get();
+			if (adb.GetCatalog().GetCatalogType() == "mesh") {
+				auto other_opt = meta.TryGetTransaction(adb);
+				if (other_opt) {
+					auto &other_tx = other_opt->Cast<MeshTransaction>();
+					if (other_tx.remote_tx_open && other_tx.remote_tx_node != target_node) {
+						throw InvalidInputException(
+						    "MESH_MULTI_NODE_WRITE: transaction already opened remote write transaction on '%s', "
+						    "cannot also write to '%s'",
+						    other_tx.remote_tx_node, target_node);
+					}
+				}
+			}
+		}
+
 		auto &tx = Transaction::Get(context, catalog).Cast<MeshTransaction>();
-		for (auto &w : writes) {
-			tx.pending_writes.push_back(std::move(w));
+		if (tx.remote_tx_open && tx.remote_tx_node != target_node) {
+			throw InvalidInputException(
+			    "MESH_MULTI_NODE_WRITE: transaction already opened remote write transaction on '%s', "
+			    "cannot also write to '%s'",
+			    tx.remote_tx_node, target_node);
+		}
+		// Keep session metadata fresh on tx for RollbackTransaction (which takes no ClientContext).
+		tx.db = context.db.get();
+		tx.principal_token = principal_token;
+		tx.session_tz = session_tz;
+		tx.query_timeout_ms = timeout_ms;
+
+		// Lazily open owner-side leased DuckDB transaction session on first write.
+		if (!tx.remote_tx_open) {
+			const string new_tx_id = GenerateQid();
+			const int64_t tx_timeout_ms =
+			    std::clamp<int64_t>(GetMeshConfigInt64(context, "mesh_tx_timeout_ms", 60000), 1000, 600000);
+			Json tx_opts = Json::object();
+			tx_opts["lease_timeout_ms"] = tx_timeout_ms;
+			ScopedMeshTxId begin_scope(new_tx_id);
+			ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_BEGIN, tx_opts.dump(),
+			                    "", GenerateQid(), 0, timeout_ms);
+			tx.remote_tx_id = new_tx_id;
+			tx.remote_tx_node = target_node;
+			tx.remote_tx_open = true;
+		}
+
+		bool invalidate_catalog = false;
+		ScopedMeshTxId tx_scope(tx.remote_tx_id);
+		try {
+			for (const auto &w : writes) {
+				if (w.target_node != tx.remote_tx_node) {
+					throw InvalidInputException(
+					    "MESH_MULTI_NODE_WRITE: transaction already modified '%s', cannot also write to '%s'",
+					    tx.remote_tx_node, w.target_node);
+				}
+				ExecuteMeshEnvelope(*context.db, state, w.target_node, w.kind, w.sql, w.schema_hash, w.qid, w.batch,
+				                    timeout_ms);
+				if (w.invalidates_catalog) {
+					invalidate_catalog = true;
+					tx.remote_tx_invalidates_catalog = true;
+				}
+				if (!w.schema_hash.empty()) {
+					Json sh = Json::parse(w.schema_hash, nullptr, false);
+					if (sh.is_object()) {
+						for (auto it = sh.begin(); it != sh.end(); ++it) {
+							tx.dirtied_tables.insert(it.key());
+						}
+					}
+				}
+			}
+			if (invalidate_catalog) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			}
+		} catch (std::exception &ex) {
+			if (string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			}
+			throw;
 		}
 		return;
 	}
-	auto &state = GetMeshState(context);
-	const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
-	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
-	ScopedMeshSessionTimeZone tz_scope(GetMeshConfigString(context, "TimeZone", ""));
+
 	bool invalidate_catalog = false;
 	for (const auto &w : writes) {
 		if (w.invalidates_catalog) {
@@ -1780,11 +1920,45 @@ unique_ptr<TransactionManager> MeshCreateTransactionManager(optional_ptr<Storage
 // MeshTransaction & MeshTransactionManager
 // ---------------------------------------------------------------------------
 
-MeshTransaction::MeshTransaction(TransactionManager &manager, ClientContext &context)
-    : Transaction(manager, context) {
+void SendBestEffortRemoteRollback(MeshTransaction &tx) {
+	if (!tx.remote_tx_open) {
+		return;
+	}
+	tx.remote_tx_open = false;
+	const string tx_id = tx.remote_tx_id;
+	const string target_node = tx.remote_tx_node;
+	const bool invalidates_catalog = tx.remote_tx_invalidates_catalog;
+	DatabaseInstance *db = tx.db;
+	if (!db || tx_id.empty() || target_node.empty()) {
+		return;
+	}
+	try {
+		auto &state = GetMeshState(*db);
+		if (state.initialized) {
+			ScopedMeshPrincipalToken principal_scope(tx.principal_token);
+			ScopedMeshSessionTimeZone tz_scope(tx.session_tz);
+			ScopedMeshTxId tx_scope(tx_id);
+			ExecuteMeshEnvelope(*db, state, target_node, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", GenerateQid(),
+			                    0, std::min<int64_t>(tx.query_timeout_ms, 10000));
+		}
+	} catch (...) {
+		// Best-effort rollback must never throw during transaction abort/teardown.
+	}
+	if (invalidates_catalog) {
+		try {
+			InvalidatePeerCatalogCache(*db, target_node);
+		} catch (...) {
+		}
+	}
 }
 
-MeshTransaction::~MeshTransaction() = default;
+MeshTransaction::MeshTransaction(TransactionManager &manager, ClientContext &context)
+    : Transaction(manager, context), db(context.db.get()) {
+}
+
+MeshTransaction::~MeshTransaction() {
+	SendBestEffortRemoteRollback(*this);
+}
 
 MeshTransactionManager::MeshTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
 }
@@ -1808,6 +1982,32 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 			owned = std::move(it->second);
 			transactions.erase(it);
 		}
+	}
+	if (owned && owned->remote_tx_open) {
+		const string tx_id = owned->remote_tx_id;
+		const string target_node = owned->remote_tx_node;
+		const bool invalidates_catalog = owned->remote_tx_invalidates_catalog;
+		owned->remote_tx_open = false;
+		try {
+			auto &state = GetMeshState(context);
+			const int64_t timeout_ms = GetMeshQueryTimeoutMs(context);
+			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+			ScopedMeshSessionTimeZone tz_scope(GetMeshConfigString(context, "TimeZone", ""));
+			ScopedMeshTxId tx_scope(tx_id);
+			ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_COMMIT, "", "",
+			                    GenerateQid(), 0, timeout_ms);
+			if (invalidates_catalog) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			} else {
+				InvalidatePeerStatsCache(*context.db, target_node);
+			}
+		} catch (std::exception &ex) {
+			if (invalidates_catalog || string(ex.what()).find("MESH_SCHEMA_CHANGED") != string::npos) {
+				InvalidatePeerCatalogCache(*context.db, target_node);
+			}
+			return ErrorData(ex);
+		}
+		return ErrorData();
 	}
 	if (owned && !owned->pending_writes.empty()) {
 		try {
@@ -1839,8 +2039,18 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 }
 
 void MeshTransactionManager::RollbackTransaction(Transaction &transaction) {
-	lock_guard<mutex> guard(lock);
-	transactions.erase(transaction);
+	unique_ptr<MeshTransaction> owned;
+	{
+		lock_guard<mutex> guard(lock);
+		auto it = transactions.find(transaction);
+		if (it != transactions.end()) {
+			owned = std::move(it->second);
+			transactions.erase(it);
+		}
+	}
+	if (owned) {
+		SendBestEffortRemoteRollback(*owned);
+	}
 }
 
 void MeshTransactionManager::Checkpoint(ClientContext &, bool) {
@@ -1875,6 +2085,11 @@ unique_ptr<BaseStatistics> MeshTableEntry::GetStatistics(ClientContext &context,
 	const auto &col = columns.GetColumn(PhysicalIndex(column_id));
 	const auto &col_type = col.Type();
 	auto &mcat = catalog.Cast<MeshCatalog>();
+	// Wave 3 Feature C: Never prune via pre-transaction zone-map bounds when the current
+	// explicit transaction has an open live write session on this owner!
+	if (!GetActiveRemoteTxIdForNode(context, mcat.remote_node_id).empty()) {
+		return nullptr;
+	}
 	uint64_t row_count = 0;
 	MeshColumnStats cstats;
 	if (!mcat.GetColumnStats(context, schema.name.GetIdentifierName(), name.GetIdentifierName(),
@@ -2335,6 +2550,9 @@ bool MeshCatalog::GetTableStats(ClientContext &context, const string &schema, co
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return false;
 	}
+	if (!GetActiveRemoteTxIdForNode(context, remote_node_id).empty()) {
+		return false;
+	}
 	try {
 		EnsureStatsLoaded(context);
 	} catch (...) {
@@ -2476,6 +2694,7 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 
 	try {
 		ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+		ScopedMeshTxId tx_scope(GetActiveRemoteTxIdForNode(context, remote_node_id));
 		auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
 		auto chunk = res->Fetch();
 		if (!chunk || chunk->size() == 0) {

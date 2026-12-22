@@ -70,6 +70,32 @@ struct MeshWatchdogEntry {
 	std::shared_ptr<std::atomic<bool>> triggered;
 };
 
+struct MeshOwnerTxSession {
+	~MeshOwnerTxSession();
+
+	string tx_id;
+	string origin;
+	string principal_key;
+	unique_ptr<Connection> tx_conn;
+	std::mutex exec_mu;
+	int64_t created_ms = 0;
+	int64_t last_activity_ms = 0;
+	int64_t lease_timeout_ms = 60000;
+	vector<string> stage_tables;
+	std::unordered_map<string, int64_t> applied_write_rows;
+	bool closed = false;
+};
+
+struct MeshTxReaper {
+	~MeshTxReaper();
+
+	std::mutex mu;
+	std::condition_variable cv;
+	std::thread thread;
+	bool started = false;
+	bool stop = false;
+};
+
 struct MeshKeyRotationProof {
 	string prev_pubkey;
 	string new_pubkey;
@@ -276,6 +302,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	bool watchdog_stop = false;
 	uint64_t next_watchdog_id = 1;
 	std::unordered_map<uint64_t, MeshWatchdogEntry> active_deadlines;
+
+	// Owner-side leased multi-statement DuckDB transactions (Wave 3 Feature C).
+	// Declaration order guarantees tx_reaper stops and joins before active_txs are rolled back & destroyed.
+	std::mutex active_txs_mu;
+	std::unordered_map<string, std::shared_ptr<MeshOwnerTxSession>> active_txs;
+	MeshTxReaper tx_reaper;
 
 	// Host-injectable C++ hooks (never SQL-writable)
 	std::shared_ptr<IMeshAuthorizer> host_authorizer;

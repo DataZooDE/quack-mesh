@@ -376,3 +376,71 @@ TEST_CASE("Envelope optional tz preserves backward compatibility and is covered 
 	    R"({"v":1,"qid":"q1","kind":"QUERY","origin":"hub","tz":42,"route":["hub"],"hop":0,"deadline_ms":100,"principal":"","sql":"SELECT 1","schema_hash":"","batch":0,"sig":""})",
 	    bad, err));
 }
+
+TEST_CASE("Envelope TX kinds and optional tx_id preserve backward compatibility and signature integrity",
+          "[envelope][tx][crypto]") {
+	Ed25519KeyPair kp;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(kp, err));
+
+	// TX_BEGIN / TX_COMMIT / TX_ROLLBACK kind parsing & stringification
+	for (const auto &pair : std::vector<std::pair<EnvelopeKind, std::string>>{
+	         {EnvelopeKind::TX_BEGIN, "TX_BEGIN"},
+	         {EnvelopeKind::TX_COMMIT, "TX_COMMIT"},
+	         {EnvelopeKind::TX_ROLLBACK, "TX_ROLLBACK"}}) {
+		REQUIRE(EnvelopeKindToString(pair.first) == pair.second);
+		EnvelopeKind parsed;
+		REQUIRE(ParseEnvelopeKind(pair.second, parsed));
+		REQUIRE(parsed == pair.first);
+	}
+
+	// Legacy empty tx_id is omitted from JSON and canonical bytes (100% wire backwards-compatible)
+	Envelope legacy = MakeSampleEnvelope();
+	REQUIRE(legacy.tx_id.empty());
+	REQUIRE(SignEnvelope(legacy, kp.private_key, err));
+	const std::string legacy_json = EncodeEnvelopeJson(legacy);
+	REQUIRE(legacy_json.find("\"tx_id\"") == std::string::npos);
+	REQUIRE(EnvelopeCanonicalBytes(legacy).find("\"tx_id\"") == std::string::npos);
+
+	Envelope legacy_decoded;
+	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
+	REQUIRE(legacy_decoded.tx_id.empty());
+	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+
+	// Non-empty tx_id round-trips via JSON and base64url wire, survives hop forwarding, and is covered by signature
+	Envelope tx_env = MakeSampleEnvelope();
+	tx_env.kind = EnvelopeKind::TX_BEGIN;
+	tx_env.tx_id = "tx-01JGX000000000000000000099";
+	tx_env.sql = "";
+	REQUIRE(SignEnvelope(tx_env, kp.private_key, err));
+	const std::string tx_json = EncodeEnvelopeJson(tx_env);
+	REQUIRE(tx_json.find("\"kind\":\"TX_BEGIN\"") != std::string::npos);
+	REQUIRE(tx_json.find("\"tx_id\":\"tx-01JGX000000000000000000099\"") != std::string::npos);
+
+	REQUIRE(ForwardEnvelope(tx_env, err));
+	Envelope tx_decoded;
+	REQUIRE(DecodeEnvelopeWire(EncodeEnvelopeWire(tx_env), tx_decoded, err));
+	REQUIRE(tx_decoded.kind == EnvelopeKind::TX_BEGIN);
+	REQUIRE(tx_decoded.tx_id == "tx-01JGX000000000000000000099");
+	REQUIRE(tx_decoded.hop == 1);
+	REQUIRE(VerifyEnvelopeSignature(tx_decoded, kp.public_key));
+
+	// Tampering, stripping, or injecting tx_id invalidates Ed25519 signature
+	Envelope tampered = tx_decoded;
+	tampered.tx_id = "tx-hijacked";
+	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+
+	Envelope stripped = tx_decoded;
+	stripped.tx_id.clear();
+	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+
+	Envelope injected = legacy_decoded;
+	injected.tx_id = "tx-injected";
+	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+
+	// Non-string tx_id rejected on decode
+	Envelope bad;
+	REQUIRE_FALSE(DecodeEnvelopeJson(
+	    R"({"v":1,"qid":"q1","kind":"TX_BEGIN","origin":"hub","tx_id":999,"route":["hub"],"hop":0,"deadline_ms":100,"principal":"","sql":"","schema_hash":"","batch":0,"sig":""})",
+	    bad, err));
+}
