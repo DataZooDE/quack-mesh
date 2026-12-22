@@ -84,7 +84,31 @@ ROLLBACK;
 
 ---
 
-## 5. Exactly-Once Deduplication (`_quack_mesh.write_log`)
+## 5. Explicit Transactions & Read-Your-Own-Writes (RYOW)
+
+Single-owner explicit transactions (`BEGIN ... COMMIT` / `ROLLBACK`) execute against a leased, owner-side DuckDB transaction session across 1-, 2-, and 3-hop relays:
+
+```sql
+-- check:multi-node
+BEGIN;
+INSERT INTO plant_17.mes.work_instructions VALUES (2001, 'Draft');
+-- Reads inside the same transaction see uncommitted writes immediately (bypassing stale zone-maps):
+SELECT * FROM plant_17.mes.work_instructions WHERE id = 2001;
+UPDATE plant_17.mes.work_instructions SET note = 'Reviewed' WHERE id = 2001;
+COMMIT;
+```
+
+Key transaction guarantees and limits:
+
+- **Snapshot opened on first write:** Inside `BEGIN`, the owner transaction (`TX_BEGIN`) opens before the scan of the first write statement (`INSERT`, `UPDATE`, `DELETE`, or `CTAS`). That ensures `UPDATE`/`DELETE` child scans execute inside the owner's MVCC snapshot (preventing lost updates) while multi-shard **read-only** explicit transactions remain unrestricted.
+- **Full RYOW & isolation:** Subsequent `SELECT`, `UPDATE`, `DELETE`, and `CTAS` statements in the same transaction attach the signed `tx_id`, read uncommitted rows/tables through a private transaction-scoped catalog overlay, and bypass cached remote zone-map bounds. Other connections cannot see uncommitted rows or DDL until `COMMIT`.
+- **Large staged writes (`> 4 MiB`):** `WRITE_STAGE` + `WRITE_COMMIT` run inside the same owner transaction, and `ROLLBACK` cleanly reverts all staged data and removes `mesh_tmp` staging tables.
+- **Signed write-set manifest:** `TX_COMMIT` carries a canonical SHA-256 manifest of all applied `(qid, batch)` writes inside the Ed25519-signed envelope; any mismatch aborts and rolls back with `MESH_TX_MANIFEST_MISMATCH`.
+- **Lease timeout & capacity bounds:** Idle owner transactions automatically roll back after `mesh_tx_timeout_ms` (default `60000`, clamped `[1000, 600000]`). Concurrent active owner transactions are bounded by `mesh_max_active_txs` (default `32`, plus a per-caller `(origin, principal)` quota), throwing `MESH_OVERLOADED` when exhausted.
+
+---
+
+## 6. Exactly-Once Deduplication (`_quack_mesh.write_log`)
 
 Every write envelope carries a coordinator-generated `qid` and `batch`. Before applying DML, the owner checks `_quack_mesh.write_log(qid, batch)`:
 
@@ -93,7 +117,7 @@ Every write envelope carries a coordinator-generated `qid` and `batch`. Before a
 
 ---
 
-## 6. Unsupported Write Clauses & Remote DDL
+## 7. Unsupported Write Clauses & Remote DDL
 
 | Construct | Behavior |
 |---|---|

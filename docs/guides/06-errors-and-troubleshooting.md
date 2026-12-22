@@ -44,6 +44,11 @@ Complete reference for `quack_mesh` typed error codes (`MESH_*`), diagnostic wor
 |---|---|---|
 | `MESH_SCHEMA_CHANGED` | Owner table schema changed between coordinator bind and execution (`schema_hash` mismatch). | Re-run the query so `MeshCatalog` refreshes metadata by `catalog_digest`. |
 | `MESH_MULTI_NODE_WRITE` | Single statement or explicit transaction attempted to write to more than one owner node. | Split writes into separate single-owner transactions (`COMMIT` after each owner). |
+| `MESH_TX_NOT_FOUND` | Referenced `tx_id` is unknown on the owner (already committed, rolled back, or reaped). | Start a fresh `BEGIN` transaction and retry the unit of work. |
+| `MESH_TX_EXPIRED` | Owner-side explicit transaction exceeded its idle lease (`mesh_tx_timeout_ms`) or absolute lifetime and was rolled back. | Keep transactions short or raise `mesh_tx_timeout_ms` (clamped `[1000, 600000]`), then retry in a new `BEGIN`. |
+| `MESH_TX_MANIFEST_MISMATCH` | Signed `TX_COMMIT` write-set manifest did not match the writes applied on the owner (owner rolled back automatically). | Inspect relay/link health and retry the transaction from `BEGIN`. |
+| `MESH_COMMIT_UNKNOWN` | Transport/timeout occurred while awaiting `TX_COMMIT` outcome, so commit durability could not be confirmed immediately. | Reconcile application state against the owner before blindly retrying non-idempotent side effects. |
+| `MESH_OVERLOADED` | In-flight fragment limit (`mesh_max_inflight`) or owner active transaction capacity/per-caller quota (`mesh_max_active_txs`) was exhausted. | Wait for concurrent queries/transactions to finish, close idle transactions promptly, or raise `mesh_max_active_txs` / `mesh_max_inflight`. |
 | `MESH_UNSUPPORTED_RETURNING` / `MESH_UNSUPPORTED_MERGE` | Remote write used `RETURNING` or `MERGE INTO`. | Remove `RETURNING` or rewrite `MERGE INTO` as single-owner `INSERT`/`UPDATE`/`DELETE`. |
 | `MESH_QUERY_ERROR` / `MESH_WRITE_ERROR` | Owner SQL execution error (syntax, constraint, PK violation). | Fix the SQL/constraint error reported by the owner; link health is not penalized. |
 | `MESH_MALFORMED` / `MESH_PAYLOAD_TOO_LARGE` / `MESH_UNSUPPORTED_KIND` | Invalid envelope JSON, payload exceeds 16 MiB cap, or unknown `EnvelopeKind`. | Keep `mesh_inline_limit` at `<= 4 MiB` so inline predicates/batches stay well under the 16 MiB wire cap. |
