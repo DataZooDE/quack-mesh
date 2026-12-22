@@ -116,6 +116,8 @@ void InvalidateBindSchemaCache(MeshInstanceState &state);
 
 /// Closes and rolls back all active owner-side explicit transactions and joins the tx reaper (C1).
 /// Must be called on `mesh_down()` / host shutdown to break the `DatabaseInstance <-> tx_conn` cycle.
+/// Hosts closing a file-backed database should always invoke `mesh_down()` (or `CloseAllOwnerTxs`)
+/// before dropping the `DatabaseInstance` handle to avoid async teardown on the detached reaper thread (L12).
 void CloseAllOwnerTxs(MeshInstanceState &state);
 
 /// Re-enables owner-side explicit transaction acceptance on `mesh_up()` after `CloseAllOwnerTxs` (C1).

@@ -12,8 +12,13 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 
 #include "core_functions_extension.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
@@ -95,7 +100,7 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
                            const std::vector<std::string> &route_override = {},
                            const quack_mesh::Ed25519KeyPair *signer_override = nullptr,
                            const std::string &qid_override = "", const std::string &tx_id = "",
-                           int64_t deadline_ms_override = 0) {
+                           int64_t deadline_ms_override = 0, int64_t batch_override = 0) {
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = qid_override.empty() ? GenerateQid() : qid_override;
@@ -105,6 +110,7 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
 	env.hop = route_override.empty() ? 0 : 1;
 	env.deadline_ms = deadline_ms_override > 0 ? deadline_ms_override : (NowEpochMs() + 30000);
 	env.sql = sql;
+	env.batch = batch_override;
 	env.principal = principal;
 	env.tx_id = tx_id;
 
@@ -324,7 +330,9 @@ TEST_CASE("EnsureQuackExtensionLoaded throws actionable error when enable_extern
 
 TEST_CASE("SetMeshRemoteWritesDisabled blocks WRITE/WRITE_STAGE/WRITE_COMMIT in all auth_modes before authorizer",
           "[mesh_host][writes]") {
-	DuckDB db(nullptr);
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
 	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 	Connection conn(db);
@@ -560,7 +568,9 @@ TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstan
 	{
 		weak_ptr<DatabaseInstance> db_weak;
 		{
-			auto db = make_uniq<DuckDB>(nullptr);
+			DBConfig cfg;
+			cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			auto db = make_uniq<DuckDB>(nullptr, &cfg);
 			db->LoadStaticExtension<CoreFunctionsExtension>();
 			db->LoadStaticExtension<QuackMeshExtension>();
 			db_weak = db->instance;
@@ -603,7 +613,9 @@ TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstan
 	{
 		weak_ptr<DatabaseInstance> db_weak;
 		{
-			auto db = make_uniq<DuckDB>(nullptr);
+			DBConfig cfg;
+			cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			auto db = make_uniq<DuckDB>(nullptr, &cfg);
 			db->LoadStaticExtension<CoreFunctionsExtension>();
 			db->LoadStaticExtension<QuackMeshExtension>();
 			db_weak = db->instance;
@@ -893,39 +905,20 @@ TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quota
 		                  ->HasError());
 		for (int i = 0; i < 3; ++i) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(250));
-			(void)exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
-			                               R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
-			                               {"peer_a", "owner_h"}, &keys_a, "", tx_life));
+			auto hb = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+			                                   R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+			                                   {"peer_a", "owner_h"}, &keys_a, "", tx_life));
+			REQUIRE_FALSE(hb->HasError());
 		}
 		std::this_thread::sleep_for(std::chrono::milliseconds(400));
-		auto life_res = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
-		                                         R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+		// Once max_lifetime_ms elapses despite repeated heartbeats, QUERY MUST fail with MESH_TX_EXPIRED / NOT_FOUND
+		// and active tx count must drop to 0 (R2-20 tightened assertion)!
+		auto q_exp_hb = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "", "peer_a",
 		                                         {"peer_a", "owner_h"}, &keys_a, "", tx_life));
-		// Once max_lifetime_ms elapses, either reaper already evicted it or TX_BEGIN rejects with MESH_TX_EXPIRED.
-		if (!life_res->HasError()) {
-			// If reaper already evicted it right before TX_BEGIN, the fresh retry shouldn't happen on QUERY; verify via
-			// a second lifetime-capped tx checked via QUERY.
-			REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
-			                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life))
-			                  ->HasError());
-		} else {
-			REQUIRE(life_res->GetError().find("MESH_TX_EXPIRED") != std::string::npos);
-		}
-		const std::string tx_life2 = "tx-max-life-query";
-		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
-		                                       R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
-		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life2))
-		                  ->HasError());
-		std::this_thread::sleep_for(std::chrono::milliseconds(600));
-		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "", "peer_a",
-		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life2))
-		                  ->HasError());
-		std::this_thread::sleep_for(std::chrono::milliseconds(600));
-		auto q_exp = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "", "peer_a",
-		                                      {"peer_a", "owner_h"}, &keys_a, "", tx_life2));
-		REQUIRE(q_exp->HasError());
-		REQUIRE((q_exp->GetError().find("MESH_TX_EXPIRED") != std::string::npos ||
-		         q_exp->GetError().find("MESH_TX_NOT_FOUND") != std::string::npos));
+		REQUIRE(q_exp_hb->HasError());
+		REQUIRE((q_exp_hb->GetError().find("MESH_TX_EXPIRED") != std::string::npos ||
+		         q_exp_hb->GetError().find("MESH_TX_NOT_FOUND") != std::string::npos));
+		REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
 	}
 
 	// --- M12: Out-of-order TX_ROLLBACK tombstone blocks late TX_BEGIN ---
@@ -1060,4 +1053,1052 @@ TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quota
 
 	CloseAllOwnerTxs(state);
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-B5: Autocommit remote WRITE/WRITE_STAGE/WRITE_COMMIT invoke MeshExecutionBinder on unmarked connection",
+          "[mesh_host][r2_fixes][b5]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	std::mutex hook_mu;
+	std::unordered_set<Connection *> marked_conns;
+	std::vector<BinderRecord> binder_records;
+	SetMeshHostConnectionMarker(*db.instance, [&](Connection &c) {
+		std::lock_guard<std::mutex> g(hook_mu);
+		marked_conns.insert(&c);
+	});
+	SetMeshExecutionBinder(*db.instance,
+	                       [&](Connection &c, const quack_mesh::Envelope &env, const MeshAuthResult &auth) {
+		                       std::lock_guard<std::mutex> g(hook_mu);
+		                       binder_records.push_back(
+		                           {&c, env.kind, env.qid, env.sql, auth.principal, auth.roles, auth.scopes});
+	                       });
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_b5', listen := '', advertise := 'quack:hub_b5:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b5_t (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	{
+		std::lock_guard<std::mutex> g(hook_mu);
+		marked_conns.clear();
+		binder_records.clear();
+	}
+
+	// 1. Autocommit WRITE
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+	                                                 "INSERT INTO main.b5_t VALUES (1)", "", "", {}, nullptr,
+	                                                 "q-b5-w1")) +
+	                         ")")
+	                  ->HasError());
+
+	// 2. Autocommit WRITE_STAGE + WRITE_COMMIT
+	const std::string qid_st = "q_b5_stage";
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(
+	                             state, quack_mesh::EnvelopeKind::WRITE_STAGE,
+	                             "CREATE TABLE IF NOT EXISTS mesh_tmp.q_q_b5_stage (id INTEGER); "
+	                             "INSERT INTO mesh_tmp.q_q_b5_stage VALUES (2), (3)",
+	                             "", "", {}, nullptr, qid_st, "", 0, 1)) +
+	                         ")")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(
+	                             state, quack_mesh::EnvelopeKind::WRITE_COMMIT,
+	                             "INSERT INTO main.b5_t SELECT id FROM mesh_tmp.q_q_b5_stage", "", "", {}, nullptr,
+	                             qid_st, "", 0, -1)) +
+	                         ")")
+	                  ->HasError());
+
+	REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b5_t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 3);
+	REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM information_schema.tables WHERE table_schema = 'mesh_tmp'")
+	            ->Fetch()
+	            ->GetValue(0, 0)
+	            .GetValue<int64_t>() == 0);
+
+	{
+		std::lock_guard<std::mutex> g(hook_mu);
+		bool saw_write = false, saw_stage = false, saw_commit = false;
+		for (const auto &rec : binder_records) {
+			REQUIRE(marked_conns.count(rec.conn) == 0);
+			if (rec.kind == quack_mesh::EnvelopeKind::WRITE) {
+				saw_write = true;
+			} else if (rec.kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
+				saw_stage = true;
+			} else if (rec.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+				saw_commit = true;
+			}
+		}
+		REQUIRE(saw_write);
+		REQUIRE(saw_stage);
+		REQUIRE(saw_commit);
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-B3: Throwing MeshExecutionBinder during TX_COMMIT aborts cleanly and frees tx_conn/DatabaseInstance",
+          "[mesh_host][r2_fixes][b3]") {
+	weak_ptr<DatabaseInstance> db_weak;
+	{
+		auto db = make_uniq<DuckDB>(nullptr);
+		db->LoadStaticExtension<CoreFunctionsExtension>();
+		db->LoadStaticExtension<QuackMeshExtension>();
+		db_weak = db->instance;
+
+		SetMeshExecutionBinder(*db->instance,
+		                       [](Connection &, const quack_mesh::Envelope &env, const MeshAuthResult &) {
+			                       if (env.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+				                       throw InvalidInputException("MESH_AUTHZ_DENIED: principal revoked at commit");
+			                       }
+		                       });
+		{
+			Connection conn(*db);
+			REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_b3', listen := '', advertise := 'quack:hub_b3:9500', "
+			                         "host_managed_listener := true)")
+			                  ->HasError());
+			REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+			REQUIRE_FALSE(conn.Query("CREATE TABLE main.b3_t (id INTEGER)")->HasError());
+
+			auto &state = GetMeshState(*db->instance);
+			const std::string tx_id = "tx-b3-throw";
+			const std::string qid_w = "q-b3-w1";
+			REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+			                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "",
+			                                                 {}, nullptr, "", tx_id)) +
+			                         ")")
+			                  ->HasError());
+			REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+			                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+			                                                 "INSERT INTO main.b3_t VALUES (77)", "", "", {}, nullptr,
+			                                                 qid_w, tx_id)) +
+			                         ")")
+			                  ->HasError());
+
+			const std::string manifest = ComputeTxWriteSetManifest({qid_w + ":0"});
+			auto com1 = conn.Query("SELECT * FROM mesh_exec(" +
+			                       SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "",
+			                                               {}, nullptr, "", tx_id)) +
+			                       ")");
+			REQUIRE(com1->HasError());
+			REQUIRE(com1->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+			// Retry must NOT hang waiting on COMMITTING; it must immediately return the aborted error!
+			const auto t0 = std::chrono::steady_clock::now();
+			auto com2 = conn.Query("SELECT * FROM mesh_exec(" +
+			                       SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "",
+			                                               {}, nullptr, "", tx_id, NowEpochMs() + 5000)) +
+			                       ")");
+			const auto elapsed =
+			    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+			REQUIRE(com2->HasError());
+			REQUIRE(elapsed < 1000);
+			REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b3_t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() ==
+			        0);
+			REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+			// Omit mesh_down intentionally to prove tx_conn was released and does not recreate the C1 ref cycle!
+		}
+	}
+	// Stop reaper / check db_weak expires promptly without hanging!
+	REQUIRE(db_weak.expired());
+}
+
+TEST_CASE("R2-M8: Internal write_log/mesh_tmp bookkeeping succeeds when host binder denies SQL access to _quack_mesh",
+          "[mesh_host][r2_fixes][m8]") {
+	struct DenyInternalSchemaState final : public ClientContextState {};
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	// Register an OptimizerExtension simulating a strict host policy that blocks any SQL touching _quack_mesh
+	// on user-bound connections.
+	OptimizerExtension host_policy_opt;
+	host_policy_opt.pre_optimize_function = [](OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+		if (!input.context.registered_state->Get<DenyInternalSchemaState>("host_deny_internal_schema")) {
+			return;
+		}
+		std::function<void(const LogicalOperator &)> check = [&](const LogicalOperator &op) {
+			if (op.type == LogicalOperatorType::LOGICAL_INSERT) {
+				const auto &ins = op.Cast<LogicalInsert>();
+				if (StringUtil::CIEquals(ins.table.schema.name.GetIdentifierName(), "_quack_mesh")) {
+					throw InvalidInputException("MESH_AUTHZ_DENIED: host policy forbids SQL write to _quack_mesh");
+				}
+			} else if (op.type == LogicalOperatorType::LOGICAL_GET) {
+				const auto &get = op.Cast<LogicalGet>();
+				auto tbl = get.GetTable();
+				if (tbl && StringUtil::CIEquals(tbl->schema.name.GetIdentifierName(), "_quack_mesh")) {
+					throw InvalidInputException("MESH_AUTHZ_DENIED: host policy forbids SQL read of _quack_mesh");
+				}
+			}
+			for (const auto &c : op.children) {
+				if (c) {
+					check(*c);
+				}
+			}
+		};
+		if (plan) {
+			check(*plan);
+		}
+	};
+	OptimizerExtension::Register(DBConfig::GetConfig(*db.instance), std::move(host_policy_opt));
+
+	SetMeshExecutionBinder(*db.instance, [](Connection &c, const quack_mesh::Envelope &, const MeshAuthResult &) {
+		c.context->registered_state->GetOrCreate<DenyInternalSchemaState>("host_deny_internal_schema");
+	});
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m8', listen := '', advertise := 'quack:hub_m8:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.m8_t (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+
+	// 1. Explicit tx with WRITE + TX_COMMIT (touches _quack_mesh.write_log(-99)) must succeed!
+	const std::string tx_id = "tx-m8-ok";
+	const std::string qid_w = "q-m8-w1";
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+	                                                 nullptr, "", tx_id)) +
+	                         ")")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+	                                                 "INSERT INTO main.m8_t VALUES (10)", "", "", {}, nullptr, qid_w,
+	                                                 tx_id)) +
+	                         ")")
+	                  ->HasError());
+	auto com = conn.Query("SELECT * FROM mesh_exec(" +
+	                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+	                                              ComputeTxWriteSetManifest({qid_w + ":0"}), "", "", {}, nullptr, "",
+	                                              tx_id)) +
+	                      ")");
+	INFO("M8 TX_COMMIT error: " << (com->HasError() ? com->GetError() : ""));
+	REQUIRE_FALSE(com->HasError());
+
+	// 2. Autocommit WRITE must also succeed under the strict host policy!
+	auto acw = conn.Query("SELECT * FROM mesh_exec(" +
+	                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+	                                              "INSERT INTO main.m8_t VALUES (20)", "", "", {}, nullptr, "q-m8-ac")) +
+	                      ")");
+	INFO("M8 autocommit WRITE error: " << (acw->HasError() ? acw->GetError() : ""));
+	REQUIRE_FALSE(acw->HasError());
+	REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.m8_t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 2);
+
+	// 3. Direct user SQL targeting _quack_mesh must still be denied!
+	auto bad_q = conn.Query("SELECT * FROM mesh_exec(" +
+	                        SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+	                                                "SELECT * FROM _quack_mesh.write_log")) +
+	                        ")");
+	REQUIRE(bad_q->HasError());
+	REQUIRE(bad_q->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-M7: max_lifetime_ms revokes paused in-tx stream even with far-future deadline",
+          "[mesh_host][r2_fixes][m7]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m7', listen := '', advertise := 'quack:hub_m7:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.m7_big AS "
+	                         "SELECT i::INTEGER AS id, repeat('X', 256) || i::VARCHAR AS p FROM range(100000) t(i)")
+	                  ->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	const std::string tx_id = "tx-m7-paused";
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+	                                                 R"({"lease_timeout_ms":10000,"max_lifetime_ms":1000})", "", "", {},
+	                                                 nullptr, "", tx_id)) +
+	                         ")")
+	                  ->HasError());
+
+	// Submit streaming SELECT with 1-hour deadline and small client buffer so stream stays actively paused!
+	Connection stream_client(db);
+	stream_client.context->config.max_streaming_buffer_size = 64 * 1024;
+	const int64_t far_future_dl = NowEpochMs() + 3600000;
+	auto sres = stream_client.Submit("SELECT * FROM mesh_exec(" +
+	                                 SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+	                                                         "SELECT id, p FROM main.m7_big", "", "", {}, nullptr, "",
+	                                                         tx_id, far_future_dl)) +
+	                                 ")");
+	REQUIRE_FALSE(sres->HasError());
+	QueryResultStream<ChunkFormat> sstream(std::move(sres));
+	auto ch1 = sstream.Fetch();
+	REQUIRE(ch1);
+	REQUIRE(ch1->size() > 0);
+	// Verify session is genuinely active and has an open stream while paused!
+	REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
+	{
+		std::lock_guard<std::mutex> guard(state.active_txs_mu);
+		auto it = state.active_txs.find(tx_id);
+		REQUIRE(it != state.active_txs.end());
+		REQUIRE(it->second->in_flight > 0);
+	}
+
+	// Wait up to 2.5s for max_lifetime_ms=1000 to revoke and reap the paused session!
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+	int64_t active_cnt = 1;
+	while (std::chrono::steady_clock::now() < deadline) {
+		active_cnt = conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+		if (active_cnt == 0) {
+			break;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(50));
+	}
+	REQUIRE(active_cnt == 0);
+
+	// Subsequent fetch on paused stream must fail with MESH_TX_EXPIRED (or MESH_DEADLINE / MESH_TX_ABORTED)
+	bool saw_err = false;
+	std::string serr;
+	try {
+		while (auto ch = sstream.Fetch()) {
+			if (ch->size() == 0) {
+				break;
+			}
+		}
+		if (sstream.HasError()) {
+			saw_err = true;
+			serr = sstream.GetError();
+		}
+	} catch (std::exception &ex) {
+		saw_err = true;
+		serr = ex.what();
+	}
+	INFO("M7 paused stream error: " << serr);
+	REQUIRE(saw_err);
+	REQUIRE((serr.find("MESH_TX_EXPIRED") != std::string::npos || serr.find("MESH_DEADLINE") != std::string::npos ||
+	         serr.find("MESH_TX_ABORTED") != std::string::npos));
+	sstream.Close();
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-L7/L8/L9: Empty manifest rejected, timed-out write aborts tx, per-origin tombstone & write_log isolation",
+          "[mesh_host][r2_fixes][l789]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	RegisterTestSleepMsFunction(*db.instance);
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_l', listen := '', advertise := 'quack:hub_l:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.lt (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	quack_mesh::Ed25519KeyPair keys_a, keys_b;
+	std::string kerr;
+	REQUIRE(quack_mesh::GenerateEd25519KeyPair(keys_a, kerr));
+	REQUIRE(quack_mesh::GenerateEd25519KeyPair(keys_b, kerr));
+	const std::string pub_a = quack_mesh::Base64UrlEncode(keys_a.public_key.data(), keys_a.public_key.size());
+	const std::string pub_b = quack_mesh::Base64UrlEncode(keys_b.public_key.data(), keys_b.public_key.size());
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_a', 'quack:peer_a:9500', " + SqlQuote(pub_a) +
+	                         ", inbound_token := 'ta', outbound_token := 'oa')")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_b', 'quack:peer_b:9500', " + SqlQuote(pub_b) +
+	                         ", inbound_token := 'tb', outbound_token := 'ob')")
+	                  ->HasError());
+
+	auto exec_wire = [&](const std::string &wire) {
+		return conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	};
+
+	// L7: Empty-body TX_COMMIT must be rejected with MESH_TX_MANIFEST_MISMATCH!
+	{
+		const std::string tx_empty = "tx-l7-empty-manifest";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_empty))
+		                  ->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                       "INSERT INTO main.lt VALUES (701)", "", "peer_a", {"peer_a", "hub_l"},
+		                                       &keys_a, "q-l7-1", tx_empty))
+		                  ->HasError());
+		auto empty_com = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, "", "", "peer_a",
+		                                          {"peer_a", "hub_l"}, &keys_a, "", tx_empty));
+		REQUIRE(empty_com->HasError());
+		REQUIRE(empty_com->GetError().find("MESH_TX_MANIFEST_MISMATCH") != std::string::npos);
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.lt WHERE id = 701")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 0);
+	}
+
+	// L8: Timed-out in-tx WRITE aborts session so a later TX_COMMIT returns MESH_TX_ABORTED!
+	{
+		const std::string tx_l8 = "tx-l8-dl-abort";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_l8))
+		                  ->HasError());
+		auto dl_w = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                     "INSERT INTO main.lt SELECT test_sleep_ms(1500)::INTEGER", "", "peer_a",
+		                                     {"peer_a", "hub_l"}, &keys_a, "q-l8-w", tx_l8, NowEpochMs() + 120));
+		REQUIRE(dl_w->HasError());
+		REQUIRE(dl_w->GetError().find("MESH_DEADLINE") != std::string::npos);
+		auto late_com = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+		                                         ComputeTxWriteSetManifest({}), "", "peer_a", {"peer_a", "hub_l"},
+		                                         &keys_a, "", tx_l8));
+		REQUIRE(late_com->HasError());
+		REQUIRE(late_com->GetError().find("MESH_TX_ABORTED") != std::string::npos);
+	}
+
+	// L9: Peer B flooding TX_ROLLBACK tombstones must NOT evict Peer A's tombstone, and
+	// Peer B must NOT spoof Peer A's durable write_log(-99) commit replay after outcome-cache eviction!
+	{
+		const std::string tx_a = "tx-l9-peer-a-tomb";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_a))
+		                  ->HasError());
+		for (int i = 0; i < 300; ++i) {
+			REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_b",
+			                                       {"peer_b", "hub_l"}, &keys_b, "",
+			                                       "tx-l9-b-flood-" + std::to_string(i)))
+			                  ->HasError());
+		}
+		auto late_a = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_a));
+		REQUIRE(late_a->HasError());
+		REQUIRE(late_a->GetError().find("MESH_TX_ABORTED") != std::string::npos);
+
+		// Durable write_log(-99) replay check verifies origin!
+		const std::string tx_wl = "tx-l9-wl-origin";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_wl))
+		                  ->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                       "INSERT INTO main.lt VALUES (909)", "", "peer_a", {"peer_a", "hub_l"},
+		                                       &keys_a, "q-l9-1", tx_wl))
+		                  ->HasError());
+		const std::string wl_manifest = ComputeTxWriteSetManifest({"q-l9-1:0"});
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, wl_manifest, "", "peer_a",
+		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_wl))
+		                  ->HasError());
+		// Simulate 60s outcome-cache eviction
+		{
+			std::lock_guard<std::mutex> guard(state.active_txs_mu);
+			state.active_txs.erase(tx_wl);
+		}
+		// Peer A replay succeeds via durable write_log(-99)
+		auto replay_a = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, wl_manifest, "", "peer_a",
+		                                         {"peer_a", "hub_l"}, &keys_a, "", tx_wl));
+		REQUIRE_FALSE(replay_a->HasError());
+		REQUIRE(replay_a->Fetch()->GetValue(0, 0).ToString() == "OK");
+		// Peer B attempting to replay Peer A's tx_id must NOT get OK!
+		auto replay_b = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, wl_manifest, "", "peer_b",
+		                                         {"peer_b", "hub_l"}, &keys_b, "", tx_wl));
+		REQUIRE(replay_b->HasError());
+		REQUIRE(replay_b->GetError().find("MESH_TX_NOT_FOUND") != std::string::npos);
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-B1: Cooperative stream preemption handles both <=64MiB spool and >64MiB cap without deadlock",
+          "[mesh_host][r2_fixes][b1]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_b1', listen := '', advertise := 'quack:hub_b1:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b1_med AS "
+	                         "SELECT i::INTEGER AS id, repeat('M', 128) || i::VARCHAR AS p FROM range(20000) t(i)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b1_huge AS "
+	                         "SELECT i::INTEGER AS id, repeat('H', 2048) || i::VARCHAR AS p FROM range(40000) t(i)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b1_out (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+
+	// (a) Under 64 MiB spool cap: paused stream is spooled transparently, 2nd WRITE + 2nd QUERY succeed,
+	// and stream #1 resumes and returns ALL 20,000 exact rows!
+	{
+		const std::string tx_id = "tx-b1-spool";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		Connection s_conn(db);
+		s_conn.context->config.max_streaming_buffer_size = 64 * 1024;
+		auto sres = s_conn.Submit("SELECT * FROM mesh_exec(" +
+		                          SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+		                                                  "SELECT id, p FROM main.b1_med ORDER BY id", "", "", {},
+		                                                  nullptr, "", tx_id)) +
+		                          ")");
+		REQUIRE_FALSE(sres->HasError());
+		QueryResultStream<ChunkFormat> sstream(std::move(sres));
+		auto ch1 = sstream.Fetch();
+		REQUIRE(ch1);
+		REQUIRE(ch1->size() > 0);
+		int64_t total_rows = static_cast<int64_t>(ch1->size());
+
+		// 2nd op (WRITE) on SAME tx_id preempts & spools stream #1 immediately!
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                                 "INSERT INTO main.b1_out VALUES (11)", "", "", {}, nullptr,
+		                                                 "q-b1-w1", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		// Resume stream #1 and drain all remaining rows from spooled buffer!
+		while (auto ch = sstream.Fetch()) {
+			if (ch->size() == 0) {
+				break;
+			}
+			total_rows += static_cast<int64_t>(ch->size());
+		}
+		REQUIRE_FALSE(sstream.HasError());
+		REQUIRE(total_rows == 20000);
+		sstream.Close();
+
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+		                                                 ComputeTxWriteSetManifest({"q-b1-w1:0"}), "", "", {}, nullptr,
+		                                                 "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b1_out WHERE id = 11")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+	}
+
+	// (b) Over 64 MiB spool cap (~80 MiB): preempting WRITE cleanly closes stream #1 WITHOUT invalidating
+	// tx_conn's explicit DuckDB tx, WRITE + COMMIT succeed, and resuming stream #1 yields MESH_TX_BUSY!
+	{
+		const std::string tx_id = "tx-b1-overcap";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		Connection s_conn(db);
+		s_conn.context->config.max_streaming_buffer_size = 64 * 1024;
+		auto sres = s_conn.Submit("SELECT * FROM mesh_exec(" +
+		                          SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+		                                                  "SELECT id, p FROM main.b1_huge", "", "", {}, nullptr, "",
+		                                                  tx_id)) +
+		                          ")");
+		REQUIRE_FALSE(sres->HasError());
+		QueryResultStream<ChunkFormat> sstream(std::move(sres));
+		auto ch1 = sstream.Fetch();
+		REQUIRE(ch1);
+		REQUIRE(ch1->size() > 0);
+
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                                 "INSERT INTO main.b1_out VALUES (22)", "", "", {}, nullptr,
+		                                                 "q-b1-w2", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		// Resuming the preempted >64 MiB stream must surface MESH_TX_BUSY
+		bool saw_busy = false;
+		try {
+			while (auto ch = sstream.Fetch()) {
+				if (ch->size() == 0) {
+					break;
+				}
+			}
+			if (sstream.HasError() && sstream.GetError().find("MESH_TX_BUSY") != std::string::npos) {
+				saw_busy = true;
+			}
+		} catch (std::exception &ex) {
+			if (std::string(ex.what()).find("MESH_TX_BUSY") != std::string::npos) {
+				saw_busy = true;
+			}
+		}
+		REQUIRE(saw_busy);
+		sstream.Close();
+
+		// Transaction on tx_conn MUST still be valid and committable!
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+		                                                 ComputeTxWriteSetManifest({"q-b1-w2:0"}), "", "", {}, nullptr,
+		                                                 "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b1_out WHERE id = 22")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-B2: TX_ROLLBACK and mesh_down()/CloseAllOwnerTxs return <2s despite paused in-tx stream",
+          "[mesh_host][r2_fixes][b2]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_b2', listen := '', advertise := 'quack:hub_b2:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b2_big AS "
+	                         "SELECT i::INTEGER AS id, repeat('Z', 512) || i::VARCHAR AS p FROM range(100000) t(i)")
+	                  ->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+
+	// (a) Paused stream + TX_ROLLBACK finishes < 2s
+	{
+		const std::string tx_id = "tx-b2-rb";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		Connection s_conn(db);
+		s_conn.context->config.max_streaming_buffer_size = 64 * 1024;
+		auto sres = s_conn.Submit("SELECT * FROM mesh_exec(" +
+		                          SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+		                                                  "SELECT id, p FROM main.b2_big", "", "", {}, nullptr, "",
+		                                                  tx_id)) +
+		                          ")");
+		REQUIRE_FALSE(sres->HasError());
+		QueryResultStream<ChunkFormat> sstream(std::move(sres));
+		auto ch1 = sstream.Fetch();
+		REQUIRE(ch1);
+		REQUIRE(ch1->size() > 0);
+
+		const auto t0 = std::chrono::steady_clock::now();
+		auto rb = conn.Query("SELECT * FROM mesh_exec(" +
+		                     SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "", {},
+		                                             nullptr, "", tx_id)) +
+		                     ")");
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE_FALSE(rb->HasError());
+		REQUIRE(elapsed_ms < 2000);
+		REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+		// Resuming paused stream reports MESH_TX_ABORTED
+		std::string serr;
+		try {
+			while (auto ch = sstream.Fetch()) {
+				if (ch->size() == 0) {
+					break;
+				}
+			}
+			if (sstream.HasError()) {
+				serr = sstream.GetError();
+			}
+		} catch (std::exception &ex) {
+			serr = ex.what();
+		}
+		REQUIRE(serr.find("MESH_TX_ABORTED") != std::string::npos);
+		sstream.Close();
+	}
+
+	// (b) Paused stream + CALL mesh_down() finishes < 2s
+	{
+		const std::string tx_id = "tx-b2-down";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		Connection s_conn(db);
+		s_conn.context->config.max_streaming_buffer_size = 64 * 1024;
+		auto sres = s_conn.Submit("SELECT * FROM mesh_exec(" +
+		                          SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+		                                                  "SELECT id, p FROM main.b2_big", "", "", {}, nullptr, "",
+		                                                  tx_id)) +
+		                          ")");
+		REQUIRE_FALSE(sres->HasError());
+		QueryResultStream<ChunkFormat> sstream(std::move(sres));
+		auto ch1 = sstream.Fetch();
+		REQUIRE(ch1);
+		REQUIRE(ch1->size() > 0);
+
+		const auto t0 = std::chrono::steady_clock::now();
+		auto down_res = conn.Query("CALL mesh_down()");
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE_FALSE(down_res->HasError());
+		REQUIRE(elapsed_ms < 2000);
+		REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+		std::string serr;
+		try {
+			while (auto ch = sstream.Fetch()) {
+				if (ch->size() == 0) {
+					break;
+				}
+			}
+			if (sstream.HasError()) {
+				serr = sstream.GetError();
+			}
+		} catch (std::exception &ex) {
+			serr = ex.what();
+		}
+		REQUIRE((serr.find("MESH_NOT_READY") != std::string::npos || serr.find("MESH_TX_ABORTED") != std::string::npos));
+		sstream.Close();
+	}
+}
+
+TEST_CASE("R2-B4 & B3-rollback: Slow COMMIT past deadline returns OK, mesh_down waits, TX_ROLLBACK waits & rejects",
+          "[mesh_host][r2_fixes][b4]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_b4', listen := '', advertise := 'quack:hub_b4:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.b4_t (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+
+	// (a) Slow COMMIT finishing AFTER deadline returns OK (never false ABORTED!), retry returns OK,
+	// and concurrent TX_ROLLBACK during COMMITTING waits & rejects (never OK no-op!).
+	{
+		const std::string tx_id = "tx-b4-slow-commit";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                                 "INSERT INTO main.b4_t VALUES (401)", "", "", {}, nullptr,
+		                                                 "q-b4-1", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		std::atomic<bool> in_commit{false};
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.test_tx_hook = [&](const string &stage, const string &tid) {
+				if (stage == "tx_commit_after_disarm" && tid == tx_id) {
+					in_commit.store(true, std::memory_order_release);
+					// Sleep past the 120ms deadline to simulate a slow checkpoint inside COMMIT
+					std::this_thread::sleep_for(std::chrono::milliseconds(260));
+				}
+			};
+		}
+
+		// Launch concurrent TX_ROLLBACK while COMMIT is in COMMITTING state
+		std::string rb_err;
+		bool rb_had_err = false;
+		std::thread rb_thr([&]() {
+			while (!in_commit.load(std::memory_order_acquire)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			Connection c_rb(db);
+			auto r = c_rb.Query("SELECT * FROM mesh_exec(" +
+			                    SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "", {},
+			                                            nullptr, "", tx_id)) +
+			                    ")");
+			rb_had_err = r->HasError();
+			if (rb_had_err) {
+				rb_err = r->GetError();
+			}
+		});
+
+		const std::string manifest = ComputeTxWriteSetManifest({"q-b4-1:0"});
+		auto com = conn.Query("SELECT * FROM mesh_exec(" +
+		                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "", {},
+		                                              nullptr, "", tx_id, NowEpochMs() + 120)) +
+		                      ")");
+		rb_thr.join();
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.test_tx_hook = nullptr;
+		}
+		INFO("B4 slow commit error: " << (com->HasError() ? com->GetError() : ""));
+		REQUIRE_FALSE(com->HasError());
+		REQUIRE(com->Fetch()->GetValue(0, 0).ToString() == "OK");
+
+		// Concurrent TX_ROLLBACK must have waited and rejected (NOT returned OK no-op!)
+		INFO("B3 rollback during COMMITTING err: " << rb_err);
+		REQUIRE(rb_had_err);
+		REQUIRE(rb_err.find("already committed") != std::string::npos);
+
+		// Retry TX_COMMIT must also return OK!
+		auto retry = conn.Query("SELECT * FROM mesh_exec(" +
+		                        SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "",
+		                                                {}, nullptr, "", tx_id)) +
+		                        ")");
+		REQUIRE_FALSE(retry->HasError());
+		REQUIRE(retry->Fetch()->GetValue(0, 0).ToString() == "OK");
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b4_t WHERE id = 401")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+	}
+
+	// (b) Concurrent mesh_down() during COMMITTING waits for COMMIT to finish instead of interrupting it!
+	{
+		const std::string tx_id = "tx-b4-down-race";
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+		                                                 nullptr, "", tx_id)) +
+		                         ")")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+		                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                                 "INSERT INTO main.b4_t VALUES (402)", "", "", {}, nullptr,
+		                                                 "q-b4-2", tx_id)) +
+		                         ")")
+		                  ->HasError());
+
+		std::atomic<bool> entered_commit{false};
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.test_tx_hook = [&](const string &stage, const string &tid) {
+				if (stage == "tx_commit_after_disarm" && tid == tx_id) {
+					entered_commit.store(true, std::memory_order_release);
+					std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				}
+			};
+		}
+
+		bool down_ok = false;
+		std::thread down_thr([&]() {
+			while (!entered_commit.load(std::memory_order_acquire)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			Connection c_down(db);
+			auto r = c_down.Query("CALL mesh_down()");
+			down_ok = !r->HasError();
+		});
+
+		const std::string manifest = ComputeTxWriteSetManifest({"q-b4-2:0"});
+		auto com = conn.Query("SELECT * FROM mesh_exec(" +
+		                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "", {},
+		                                              nullptr, "", tx_id)) +
+		                      ")");
+		down_thr.join();
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.test_tx_hook = nullptr;
+		}
+		REQUIRE_FALSE(com->HasError());
+		REQUIRE(down_ok);
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.b4_t WHERE id = 402")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+	}
+}
+
+TEST_CASE("R2-M9: OAuth TX_BEGIN forwards target write intent for table-scoped & UPDATE-only principals",
+          "[mesh_host][r2_fixes][m9]") {
+	struct ScopedWriterAuthorizer final : public IMeshAuthorizer {
+		MeshAuthResult Authorize(DatabaseInstance &, MeshInstanceState &, const quack_mesh::Envelope &env,
+		                         bool verify_sql_policy) const override {
+			if (env.principal == "tok-ro") {
+				if (verify_sql_policy) {
+					const std::string low = StringUtil::Lower(env.sql);
+					if (low.find("insert") != std::string::npos || low.find("update") != std::string::npos ||
+					    low.find("delete") != std::string::npos || low.find("create") != std::string::npos) {
+						throw InvalidInputException("MESH_AUTHZ_DENIED: read-only principal");
+					}
+				}
+				return {"ro-user", {"reader"}, {"read"}};
+			}
+			if (env.principal == "tok-upd-accounts") {
+				if (verify_sql_policy) {
+					const std::string low = StringUtil::Lower(env.sql);
+					const bool is_select = StringUtil::StartsWith(low, "select ");
+					const bool is_upd_accounts =
+					    StringUtil::StartsWith(low, "update ") && low.find("m9_accounts") != std::string::npos;
+					if (!is_select && !is_upd_accounts) {
+						throw InvalidInputException("MESH_AUTHZ_DENIED: principal only allowed UPDATE on main.m9_accounts");
+					}
+				}
+				return {"upd-user", {"updater"}, {"accounts:update"}};
+			}
+			throw InvalidInputException("MESH_AUTHN_FAILED: unknown token");
+		}
+	};
+
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	SetMeshAuthorizer(*db.instance, std::make_shared<ScopedWriterAuthorizer>());
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m9', listen := '', advertise := 'quack:hub_m9:9500', "
+	                         "auth_mode := 'quack_oauth', host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.m9_accounts (id INTEGER PRIMARY KEY, n BIGINT)")->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO main.m9_accounts VALUES (1, 10)")->HasError());
+	REQUIRE_FALSE(conn.Query("ATTACH 'mesh:hub_m9' AS hub_m9_r (TYPE mesh)")->HasError());
+
+	// UPDATE-only principal succeeds on BEGIN; UPDATE ...; COMMIT;!
+	REQUIRE_FALSE(conn.Query("SET mesh_principal_token = 'tok-upd-accounts'")->HasError());
+	REQUIRE_FALSE(conn.Query("BEGIN")->HasError());
+	auto upd_res = conn.Query("UPDATE hub_m9_r.main.m9_accounts SET n = n + 5 WHERE id = 1");
+	INFO("M9 UPDATE error: " << (upd_res->HasError() ? upd_res->GetError() : ""));
+	REQUIRE_FALSE(upd_res->HasError());
+	REQUIRE_FALSE(conn.Query("COMMIT")->HasError());
+	REQUIRE(conn.Query("SELECT n FROM main.m9_accounts WHERE id = 1")->Fetch()->GetValue(0, 0).GetValue<int64_t>() ==
+	        15);
+
+	// Same principal trying INSERT must be denied at TX_BEGIN (0 active txs leaked)!
+	REQUIRE_FALSE(conn.Query("BEGIN")->HasError());
+	auto ins_res = conn.Query("INSERT INTO hub_m9_r.main.m9_accounts VALUES (2, 20)");
+	REQUIRE(ins_res->HasError());
+	REQUIRE(ins_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+	REQUIRE_FALSE(conn.Query("ROLLBACK")->HasError());
+	REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+	// Forged SELECT intent in TX_BEGIN must be rejected by ValidateRemoteWriteSql!
+	auto &state = GetMeshState(*db.instance);
+	auto forge = conn.Query("SELECT * FROM mesh_exec(" +
+	                        SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+	                                                R"({"write_intent_sql":"SELECT 1"})", "tok-ro", "", {}, nullptr, "",
+	                                                "tx-m9-forge")) +
+	                        ")");
+	REQUIRE(forge->HasError());
+	REQUIRE(forge->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-M10: TX_ROLLBACK arriving right before in-tx WRITE Query() interrupts within <1s",
+          "[mesh_host][r2_fixes][m10]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	RegisterTestSleepMsFunction(*db.instance);
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m10', listen := '', advertise := 'quack:hub_m10:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.m10_t (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	const std::string tx_id = "tx-m10-race";
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+	                                                 nullptr, "", tx_id)) +
+	                         ")")
+	                  ->HasError());
+
+	std::atomic<bool> write_at_hook{false};
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.test_tx_hook = [&](const string &stage, const string &tid) {
+			if (stage == "tx_write_before_query" && tid == tx_id) {
+				write_at_hook.store(true, std::memory_order_release);
+				// Pause so TX_ROLLBACK arrives BEFORE Query() clears interrupt_state!
+				std::this_thread::sleep_for(std::chrono::milliseconds(100));
+			}
+		};
+	}
+
+	bool write_errored = false;
+	std::thread w_thr([&]() {
+		Connection cw(db);
+		auto r = cw.Query("SELECT * FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                          "INSERT INTO main.m10_t SELECT test_sleep_ms(10000)::INTEGER", "", "",
+		                                          {}, nullptr, "q-m10-race", tx_id)) +
+		                  ")");
+		write_errored = r->HasError();
+	});
+
+	while (!write_at_hook.load(std::memory_order_acquire)) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	const auto t0 = std::chrono::steady_clock::now();
+	auto rb = conn.Query("SELECT * FROM mesh_exec(" +
+	                     SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "", {}, nullptr,
+	                                             "", tx_id)) +
+	                     ")");
+	w_thr.join();
+	const auto elapsed_ms =
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.test_tx_hook = nullptr;
+	}
+	REQUIRE_FALSE(rb->HasError());
+	REQUIRE(write_errored);
+	REQUIRE(elapsed_ms < 1500);
+	REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.m10_t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("R2-L10 & L11: Unrecognized commit error surfaces MESH_COMMIT_UNKNOWN; pre-LOAD conn safe on RelationFromQuery",
+          "[mesh_host][r2_fixes][l10][l11]") {
+	// L11: Open connection BEFORE loading quack_mesh extension
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	Connection pre_conn(db); // Opened BEFORE QuackMeshExtension is loaded!
+
+	db.LoadStaticExtension<QuackMeshExtension>();
+	REQUIRE_FALSE(pre_conn.Query("CALL mesh_up(node_id := 'hub_l11', listen := '', advertise := 'quack:hub_l11:9500', "
+	                             "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(pre_conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(pre_conn.Query("CREATE TABLE main.l10_t (id INTEGER)")->HasError());
+	REQUIRE_FALSE(pre_conn.Query("ATTACH 'mesh:hub_l11' AS hub_l11_r (TYPE mesh)")->HasError());
+
+	// RelationFromQuery on pre-LOAD connection must still throw CatalogException (never null active_query crash!)
+	bool threw_catalog = false;
+	try {
+		auto rel = pre_conn.RelationFromQuery("SELECT * FROM missing_pre_load_table_l11");
+		(void)rel;
+	} catch (const duckdb::Exception &ex) {
+		ErrorData ed(ex);
+		threw_catalog = (ed.Type() == ExceptionType::CATALOG);
+	}
+	REQUIRE(threw_catalog);
+
+	// L10: Inject unrecognized untagged exception at TX_COMMIT -> client MUST surface MESH_COMMIT_UNKNOWN!
+	SetMeshExecutionBinder(*db.instance, [](Connection &, const quack_mesh::Envelope &env, const MeshAuthResult &) {
+		if (env.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+			throw IOException("unrecognized synthetic transport reset during commit");
+		}
+	});
+	REQUIRE_FALSE(pre_conn.Query("BEGIN")->HasError());
+	REQUIRE_FALSE(pre_conn.Query("INSERT INTO hub_l11_r.main.l10_t VALUES (1)")->HasError());
+	auto com_res = pre_conn.Query("COMMIT");
+	REQUIRE(com_res->HasError());
+	INFO("L10 commit error: " << com_res->GetError());
+	REQUIRE(com_res->GetError().find("MESH_COMMIT_UNKNOWN") != std::string::npos);
+
+	REQUIRE_FALSE(pre_conn.Query("CALL mesh_down()")->HasError());
 }

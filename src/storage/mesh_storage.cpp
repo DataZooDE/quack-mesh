@@ -25,6 +25,8 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/parallel/meta_pipeline.hpp"
+#include "duckdb/parallel/pipeline.hpp"
 #include "duckdb/parallel/task_scheduler.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -112,6 +114,7 @@ bool IsPartialResultsSkippableError(const string &err_msg) {
 	    err_msg.find("MESH_STREAM_ABORTED") != string::npos || err_msg.find("MESH_TX_NOT_FOUND") != string::npos ||
 	    err_msg.find("MESH_TX_EXPIRED") != string::npos || err_msg.find("MESH_TX_ABORTED") != string::npos ||
 	    err_msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
+	    err_msg.find("MESH_TX_BUSY") != string::npos ||
 	    err_msg.find("MESH_COMMIT_UNKNOWN") != string::npos ||
 	    err_msg.find("Transferred a partial file") != string::npos ||
 	    err_msg.find("Constraint Error") != string::npos || err_msg.find("Interrupt") != string::npos) {
@@ -147,8 +150,14 @@ public:
 	}
 };
 
+void EnsureActiveQueryStateRegistered(ClientContext &context) {
+	context.registered_state->GetOrCreate<MeshActiveQueryState>("quack_mesh_active_query");
+}
+
 bool HasActiveClientQuery(ClientContext &context) {
-	auto st = context.registered_state->Get<MeshActiveQueryState>("quack_mesh_active_query");
+	// L11: Lazily register MeshActiveQueryState on connections opened before LOAD quack_mesh
+	// so subsequent queries (including mutual A <-> B ATTACH introspection) track active state safely.
+	auto st = context.registered_state->GetOrCreate<MeshActiveQueryState>("quack_mesh_active_query");
 	return st && st->active;
 }
 
@@ -1478,24 +1487,28 @@ bool IsDeterministicTxBeginRejection(const string &msg) {
 }
 
 bool IsAmbiguousCommitError(const string &msg) {
+	// L10: Fail closed to MESH_COMMIT_UNKNOWN unless the error is a deterministic,
+	// structured owner rejection proving COMMIT did not apply.
 	if (msg.find("MESH_WRITE_ERROR") != string::npos || msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
 	    msg.find("MESH_TX_NOT_FOUND") != string::npos || msg.find("MESH_TX_EXPIRED") != string::npos ||
-	    msg.find("MESH_TX_ABORTED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
-	    msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_WRITE_DENIED") != string::npos ||
-	    msg.find("MESH_SCHEMA_CHANGED") != string::npos || msg.find("MESH_REVOKED") != string::npos ||
-	    msg.find("MESH_BAD_SIGNATURE") != string::npos || msg.find("MESH_MALFORMED") != string::npos) {
+	    msg.find("MESH_TX_ABORTED") != string::npos || msg.find("MESH_TX_BUSY") != string::npos ||
+	    msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_AUTHN_FAILED") != string::npos ||
+	    msg.find("MESH_WRITE_DENIED") != string::npos || msg.find("MESH_SCHEMA_CHANGED") != string::npos ||
+	    msg.find("MESH_REVOKED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
+	    msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_MISROUTED") != string::npos ||
+	    msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
+	    msg.find("MESH_NOT_READY") != string::npos || msg.find("MESH_OVERLOADED") != string::npos ||
+	    msg.find("MESH_MULTI_NODE_WRITE") != string::npos) {
 		return false;
 	}
-	return msg.find("MESH_DEADLINE") != string::npos || msg.find("MESH_LINK_DOWN") != string::npos ||
-	       msg.find("MESH_OWNER_UNREACHABLE") != string::npos || msg.find("MESH_STREAM_ABORTED") != string::npos ||
-	       IsRetryableMeshTransportError(msg) || msg.find("IO Error") != string::npos ||
-	       msg.find("timed out") != string::npos || msg.find("Timeout") != string::npos;
+	return true;
 }
 
-/// H5 + M12: Lazily opens the owner-side leased DuckDB transaction BEFORE a DML statement's
-/// child scan (e.g. UPDATE/DELETE rowid scan) executes so both read and write share one MVCC
-/// snapshot, and sends best-effort TX_ROLLBACK if TX_BEGIN fails with an ambiguous error.
-MeshTransaction *EnsureRemoteTxOpen(ClientContext &context, MeshCatalog &catalog) {
+/// H5 + M5 + M9 + M12: Lazily opens the owner-side leased DuckDB transaction at EXECUTION start
+/// (NEVER during EXPLAIN / PREPARE planning!) BEFORE a DML statement's child scan executes so both
+/// read and write share one MVCC snapshot, sends the actual target write operation/table intent in
+/// TX_BEGIN for OAuth policy checks (M9), and sends best-effort TX_ROLLBACK on ambiguous TX_BEGIN failure.
+MeshTransaction *EnsureRemoteTxOpen(ClientContext &context, MeshCatalog &catalog, const string &write_intent_sql = "") {
 	if (context.transaction.IsAutoCommit()) {
 		return nullptr;
 	}
@@ -1543,6 +1556,9 @@ MeshTransaction *EnsureRemoteTxOpen(ClientContext &context, MeshCatalog &catalog
 	    std::clamp<int64_t>(GetMeshConfigInt64(context, "mesh_tx_timeout_ms", 60000), 1000, 600000);
 	Json tx_opts = Json::object();
 	tx_opts["lease_timeout_ms"] = tx_timeout_ms;
+	if (!write_intent_sql.empty()) {
+		tx_opts["write_intent_sql"] = write_intent_sql;
+	}
 
 	ScopedMeshPrincipalToken principal_scope(principal_token);
 	ScopedMeshSessionTimeZone tz_scope(session_tz);
@@ -1712,7 +1728,38 @@ public:
 		return true;
 	}
 
+	string MakeTxBeginIntentSql() const {
+		const string target = QuoteMeshSqlIdentifier(schema_name) + "." + QuoteMeshSqlIdentifier(table_name);
+		switch (op_kind) {
+		case MeshWriteOpKind::INSERT:
+			return "INSERT INTO " + target + " VALUES (NULL)";
+		case MeshWriteOpKind::UPDATE: {
+			const string col = (!update_cols.empty() && update_cols[0].index < target_col_names.size())
+			                       ? QuoteMeshSqlIdentifier(target_col_names[update_cols[0].index])
+			                       : (!target_col_names.empty() ? QuoteMeshSqlIdentifier(target_col_names[0]) : "\"_\"");
+			return "UPDATE " + target + " SET " + col + " = " + col + " WHERE FALSE";
+		}
+		case MeshWriteOpKind::DELETE:
+			return "DELETE FROM " + target + " WHERE FALSE";
+		case MeshWriteOpKind::CTAS:
+			return "CREATE TABLE " + target + " (_ INTEGER)";
+		}
+		return "";
+	}
+
+	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override {
+		// M5 + H5: Open remote tx at EXECUTION start (never during EXPLAIN/PREPARE planning!)
+		// BEFORE any child pipelines (even multi-pipeline aggregations/joins) or MeshScanInitGlobal run!
+		if (!skip_noop) {
+			EnsureRemoteTxOpen(current.GetClientContext(), catalog, MakeTxBeginIntentSql());
+		}
+		PhysicalOperator::BuildPipelines(current, meta_pipeline);
+	}
+
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override {
+		if (!skip_noop) {
+			EnsureRemoteTxOpen(context, catalog, MakeTxBeginIntentSql());
+		}
 		return make_uniq<MeshWriteGlobalState>(context, input_types);
 	}
 
@@ -2091,7 +2138,7 @@ unique_ptr<Catalog> MeshAttach(optional_ptr<StorageExtensionInfo>, ClientContext
 	if (target_node.empty()) {
 		throw InvalidInputException("MESH_MALFORMED: ATTACH TYPE mesh requires a target node id (mesh:<node_id>)");
 	}
-	(void)context;
+	EnsureActiveQueryStateRegistered(context);
 	return make_uniq<MeshCatalog>(db, std::move(target_node));
 }
 
@@ -3224,10 +3271,6 @@ PhysicalOperator &MeshCatalog::PlanCreateTableAs(ClientContext &context, Physica
 		} catch (...) {
 		}
 	}
-	if (!skip_noop) {
-		// H5: Open remote tx before child scan executes so CTAS read + create share one MVCC snapshot.
-		EnsureRemoteTxOpen(context, *this);
-	}
 	string ddl = "CREATE ";
 	if (create_info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		ddl += "OR REPLACE ";
@@ -3254,8 +3297,6 @@ PhysicalOperator &MeshCatalog::PlanInsert(ClientContext &context, PhysicalPlanGe
 		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
-	// H5: Open remote tx before child scan executes so INSERT...SELECT shares one MVCC snapshot.
-	EnsureRemoteTxOpen(context, *this);
 	if (!op.column_index_map.empty()) {
 		plan = planner.ResolveDefaultsProjection(op, *plan);
 	}
@@ -3281,8 +3322,6 @@ PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGe
 		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
-	// H5: Open remote tx before child rowid scan executes so DELETE scan + apply share one MVCC snapshot.
-	EnsureRemoteTxOpen(context, *this);
 	auto &mtable = op.table.Cast<MeshTableEntry>();
 	auto &bound_ref = op.expressions[0]->Cast<BoundReferenceExpression>();
 	auto &w = planner.Make<PhysicalMeshWrite>(
@@ -3300,9 +3339,6 @@ PhysicalOperator &MeshCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGe
 		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
-	// H5: Open remote tx before child rowid scan executes so UPDATE read + apply share one MVCC snapshot
-	// and concurrent explicit UPDATEs trigger owner MVCC conflict detection instead of silent lost updates.
-	EnsureRemoteTxOpen(context, *this);
 	auto &mtable = op.table.Cast<MeshTableEntry>();
 	vector<string> col_names;
 	vector<LogicalType> col_types;
