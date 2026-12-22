@@ -2,6 +2,7 @@
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/transport_pool.hpp"
 #include "quack_mesh/auth_bridge_core.hpp"
 #include "quack_mesh/bloom.hpp"
 #include "quack_mesh/cost_model.hpp"
@@ -21,6 +22,7 @@
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
@@ -778,6 +780,7 @@ struct PendingRelayStream {
 	std::mutex mu;
 	unique_ptr<Connection> conn;
 	unique_ptr<QueryResult> res;
+	std::shared_ptr<void> pool_lease;
 	int64_t t0_ms = 0;
 
 	~PendingRelayStream() {
@@ -789,6 +792,7 @@ struct PendingRelayStream {
 		}
 		res.reset();
 		conn.reset();
+		pool_lease.reset();
 	}
 };
 
@@ -796,6 +800,11 @@ struct MeshExecBindData : public TableFunctionData {
 	quack_mesh::Envelope env;
 	bool is_relay = false;
 	string next_hop_id;
+	string next_hop_uri;
+	string next_hop_token;
+	bool next_hop_disable_ssl = true;
+	uint64_t pool_size = 4;
+	string downstream_inner_sql;
 	string downstream_sql;
 	MeshAuthResult auth_result;
 	bool has_auth_result = false;
@@ -821,12 +830,14 @@ struct MeshExecGlobalState : public GlobalTableFunctionState {
 		stream.reset();
 		materialized_res.reset();
 		stream_conn.reset();
+		pool_lease.reset();
 	}
 
 	unique_ptr<Connection> stream_conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<QueryResult> materialized_res;
 	unique_ptr<DataChunk> current_chunk;
+	std::shared_ptr<void> pool_lease;
 	ScopedDeadlineWatchdog deadline_watchdog;
 
 	vector<vector<Value>> static_rows;
@@ -1131,8 +1142,10 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 		bind_data->next_hop_id = env.route[env.hop + 1];
 		MeshPeerLink next_link;
+		bool flat_discovery = false;
 		{
 			std::lock_guard<std::mutex> guard(state.mu);
+			flat_discovery = !state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled;
 			auto it = state.links.find(bind_data->next_hop_id);
 			if (it == state.links.end() || it->second.state == "DOWN") {
 				throw InvalidInputException("MESH_NO_LINK: no active link from '%s' to '%s'", state.node_id,
@@ -1150,9 +1163,15 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		const string fwd_wire = quack_mesh::EncodeEnvelopeWire(fwd);
 		const string inner = "FROM mesh_exec(" + SqlQuote(fwd_wire) + ")";
-		bind_data->downstream_sql = BuildQuackQueryCall(next_link.uri, inner,
-		                                                EffectiveLinkDisableSsl(state, next_link),
-		                                                next_link.outbound_token);
+		const bool link_disable_ssl = EffectiveLinkDisableSsl(state, next_link);
+		const string effective_token =
+		    !next_link.outbound_token.empty() ? next_link.outbound_token : (flat_discovery ? "dns-mesh" : "");
+		bind_data->next_hop_uri = next_link.uri;
+		bind_data->next_hop_token = effective_token;
+		bind_data->next_hop_disable_ssl = link_disable_ssl;
+		bind_data->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
+		bind_data->downstream_inner_sql = inner;
+		bind_data->downstream_sql = BuildQuackQueryCall(next_link.uri, inner, link_disable_ssl, effective_token);
 
 		// BUG-8: Fixed-schema envelope kinds never need a downstream probe RPC during relay bind.
 		if (TryPopulateStaticEnvelopeSchema(env.kind, return_types, names)) {
@@ -1160,8 +1179,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 
 		// BUG-8: For relayed QUERY envelopes, submit the downstream stream ONCE during Bind and
-		// hand off the live (Connection, QueryResult) to MeshExecInitGlobal, eliminating 2^(hops-1)
-		// execution amplification across multi-hop relay chains.
+		// hand off the live (Connection, QueryResult, pool_lease) to MeshExecInitGlobal, eliminating
+		// 2^(hops-1) execution amplification across multi-hop relay chains.
 		const int64_t relay_t0_ms = NowEpochMs();
 		if (env.deadline_ms > 0 && relay_t0_ms >= env.deadline_ms) {
 			RecordTraceLocal(*context.db, state, env.qid, "relay", env.hop > 0 ? env.route[env.hop - 1] : "",
@@ -1171,17 +1190,51 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		const int64_t remaining_ms =
 		    env.deadline_ms > 0 ? std::max<int64_t>(50, env.deadline_ms - relay_t0_ms) : 60000;
-		auto relay_conn = make_uniq<Connection>(*context.db);
-		InvokeMeshHostConnectionMarker(state, *relay_conn);
-		ApplyPerConnectionHttpSettings(*relay_conn, remaining_ms);
-		ScopedDeadlineWatchdog bind_wd(state, relay_conn.get(), env.deadline_ms);
-		auto relay_res = relay_conn->Submit(bind_data->downstream_sql);
-		const bool hit_deadline =
-		    bind_wd.Triggered() || (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms);
-		bind_wd.Reset();
-		if (relay_res->HasError() || hit_deadline) {
-			const string err_msg =
-			    hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : relay_res->GetError();
+
+		unique_ptr<Connection> relay_conn;
+		unique_ptr<QueryResult> relay_res;
+		std::shared_ptr<void> relay_lease;
+		bool hit_deadline = false;
+		string err_msg;
+
+		PooledTransportResult pooled_relay;
+		string pool_err;
+		if (TrySubmitPooledQuackQuery(state, bind_data->next_hop_id, bind_data->next_hop_uri,
+		                              bind_data->next_hop_disable_ssl, bind_data->next_hop_token,
+		                              bind_data->downstream_inner_sql, remaining_ms, bind_data->pool_size,
+		                              pooled_relay, pool_err)) {
+			relay_conn = std::move(pooled_relay.conn);
+			relay_res = std::move(pooled_relay.res);
+			relay_lease = std::move(pooled_relay.lease);
+		} else if (!pool_err.empty()) {
+			err_msg = std::move(pool_err);
+			hit_deadline = (err_msg.find("MESH_DEADLINE") != string::npos);
+		} else {
+			relay_conn = make_uniq<Connection>(*context.db);
+			InvokeMeshHostConnectionMarker(state, *relay_conn);
+			ApplyPerConnectionHttpSettings(*relay_conn, remaining_ms);
+			ScopedDeadlineWatchdog bind_wd(state, relay_conn.get(), env.deadline_ms);
+			relay_res = relay_conn->Submit(bind_data->downstream_sql);
+			hit_deadline = bind_wd.Triggered() || (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms);
+			bind_wd.Reset();
+			if (hit_deadline) {
+				err_msg = "MESH_DEADLINE: query deadline exceeded";
+			} else if (relay_res->HasError()) {
+				err_msg = relay_res->GetError();
+			}
+		}
+
+		if (!err_msg.empty() || !relay_res || relay_res->HasError() || hit_deadline) {
+			if (err_msg.empty()) {
+				err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded"
+				                       : (relay_res ? relay_res->GetError() : "relay submit failed");
+			}
+			if (relay_lease && (hit_deadline || IsRetryableMeshTransportError(err_msg))) {
+				MarkPooledLeaseUnhealthy(relay_lease);
+			}
+			relay_res.reset();
+			relay_conn.reset();
+			relay_lease.reset();
 			RecordTraceLocal(*context.db, state, env.qid, "relay", env.hop > 0 ? env.route[env.hop - 1] : "",
 			                 bind_data->next_hop_id, relay_t0_ms, 0, NowEpochMs(), 0, 0, ExtractCleanMeshError(err_msg),
 			                 1, static_cast<int32_t>(env.hop));
@@ -1195,6 +1248,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		auto pending = std::make_shared<PendingRelayStream>();
 		pending->conn = std::move(relay_conn);
 		pending->res = std::move(relay_res);
+		pending->pool_lease = std::move(relay_lease);
 		pending->t0_ms = relay_t0_ms;
 		bind_data->pending_relay = std::move(pending);
 		return std::move(bind_data);
@@ -2256,12 +2310,14 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 	if (bind.is_relay && bind.pending_relay) {
 		unique_ptr<Connection> handed_conn;
 		unique_ptr<QueryResult> handed_res;
+		std::shared_ptr<void> handed_lease;
 		int64_t handed_t0 = 0;
 		{
 			std::lock_guard<std::mutex> guard(bind.pending_relay->mu);
 			if (bind.pending_relay->conn && bind.pending_relay->res) {
 				handed_conn = std::move(bind.pending_relay->conn);
 				handed_res = std::move(bind.pending_relay->res);
+				handed_lease = std::move(bind.pending_relay->pool_lease);
 				handed_t0 = bind.pending_relay->t0_ms;
 			}
 		}
@@ -2270,6 +2326,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				gs->t0_ms = handed_t0;
 			}
 			gs->stream_conn = std::move(handed_conn);
+			gs->pool_lease = std::move(handed_lease);
 			gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
 			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(handed_res));
 			return std::move(gs);
@@ -2318,6 +2375,33 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		}
 		gs->materialized_res = std::move(res);
 		return std::move(gs);
+	}
+
+	if (bind.is_relay) {
+		const int64_t remaining_ms =
+		    bind.env.deadline_ms > 0 ? std::max<int64_t>(50, bind.env.deadline_ms - NowEpochMs()) : 60000;
+		PooledTransportResult pooled_relay;
+		string pool_err;
+		if (TrySubmitPooledQuackQuery(state, bind.next_hop_id, bind.next_hop_uri, bind.next_hop_disable_ssl,
+		                              bind.next_hop_token, bind.downstream_inner_sql, remaining_ms, bind.pool_size,
+		                              pooled_relay, pool_err)) {
+			gs->stream_conn = std::move(pooled_relay.conn);
+			gs->pool_lease = std::move(pooled_relay.lease);
+			gs->deadline_watchdog.Arm(state, gs->stream_conn.get(), bind.env.deadline_ms);
+			gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pooled_relay.res));
+			return std::move(gs);
+		}
+		if (!pool_err.empty()) {
+			const bool hit_deadline = (pool_err.find("MESH_DEADLINE") != string::npos);
+			RecordTraceLocal(*context.db, state, bind.env.qid, "relay",
+			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", bind.next_hop_id, gs->t0_ms, 0,
+			                 NowEpochMs(), 0, 0, ExtractCleanMeshError(pool_err), 1,
+			                 static_cast<int32_t>(bind.env.hop));
+			if (hit_deadline) {
+				throw InvalidInputException("%s", pool_err);
+			}
+			ThrowRelayDownstreamError(state, bind.next_hop_id, bind.env.hop, 0, pool_err);
+		}
 	}
 
 	gs->stream_conn = make_uniq<Connection>(*context.db);
@@ -2404,6 +2488,7 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 
 	auto abort_on_deadline = [&]() {
 		gs.deadline_watchdog.Reset();
+		MarkPooledLeaseUnhealthy(gs.pool_lease);
 		if (gs.stream) {
 			try {
 				gs.stream->Close();
@@ -2416,6 +2501,9 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			} catch (...) {
 			}
 		}
+		gs.stream.reset();
+		gs.stream_conn.reset();
+		gs.pool_lease.reset();
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
@@ -2441,6 +2529,14 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		}
 		gs.deadline_watchdog.Reset();
 		const string msg = ex.what();
+		if (gs.pool_lease && (IsRetryableMeshTransportError(msg) ||
+		                      msg.find("Transferred a partial file") != string::npos ||
+		                      msg.find("IO Error") != string::npos)) {
+			MarkPooledLeaseUnhealthy(gs.pool_lease);
+		}
+		gs.stream.reset();
+		gs.stream_conn.reset();
+		gs.pool_lease.reset();
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
@@ -2463,6 +2559,9 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
 		gs.deadline_watchdog.Reset();
+		gs.stream.reset();
+		gs.stream_conn.reset();
+		gs.pool_lease.reset();
 		output.SetCardinalityUnsafe(0);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
@@ -2765,10 +2864,48 @@ namespace {
 thread_local string g_tls_principal_token;
 thread_local string g_tls_session_tz;
 thread_local string g_tls_tx_id;
+thread_local bool g_tls_has_pool_size = false;
+thread_local uint64_t g_tls_pool_size = 4;
 
-string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<string> &route,
-                                    quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
-                                    const string &qid, int64_t batch, int64_t timeout_ms) {
+uint64_t GetEffectivePoolSize(DatabaseInstance &db) {
+	if (g_tls_has_pool_size) {
+		return g_tls_pool_size;
+	}
+	auto &cfg = DBConfig::GetConfig(db);
+	ExtensionOption ext_opt;
+	if (cfg.TryGetExtensionOption(Identifier("mesh_pool_size_per_peer"), ext_opt) &&
+	    ext_opt.setting_index.IsValid()) {
+		Value val;
+		if (cfg.user_settings.TryGetSetting(ext_opt.setting_index.GetIndex(), val) && !val.IsNull()) {
+			try {
+				return val.GetValue<uint64_t>();
+			} catch (...) {
+			}
+		}
+		if (!ext_opt.default_value.IsNull()) {
+			try {
+				return ext_opt.default_value.GetValue<uint64_t>();
+			} catch (...) {
+			}
+		}
+	}
+	return 4;
+}
+
+struct RouteDispatchInfo {
+	bool is_self = false;
+	string first_hop_id;
+	string next_uri;
+	string effective_token;
+	bool link_disable_ssl = true;
+	string inner_sql;
+	string ephemeral_sql;
+};
+
+RouteDispatchInfo BuildRouteDispatchInfoForPath(MeshInstanceState &state, const vector<string> &route,
+                                                quack_mesh::EnvelopeKind kind, const string &sql,
+                                                const string &schema_hash, const string &qid, int64_t batch,
+                                                int64_t timeout_ms) {
 	bool disable_ssl = true;
 	bool flat_discovery = false;
 	string origin_pubkey_for_dns;
@@ -2814,9 +2951,13 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 		throw InternalException("BuildRouteDispatchSql: signing failed: %s", err);
 	}
 
+	RouteDispatchInfo info;
 	if (route.size() == 1 && route[0] == state.node_id) {
 		const string wire = quack_mesh::EncodeEnvelopeWire(env);
-		return "FROM mesh_exec(" + SqlQuote(wire) + ")";
+		info.is_self = true;
+		info.inner_sql = "FROM mesh_exec(" + SqlQuote(wire) + ")";
+		info.ephemeral_sql = info.inner_sql;
+		return info;
 	}
 
 	if (!quack_mesh::ForwardEnvelope(env, err)) {
@@ -2841,8 +2982,82 @@ string BuildRouteDispatchSqlForPath(MeshInstanceState &state, const vector<strin
 	// quack_query requires a non-empty token parameter; in flat-discovery modes without a shared cluster_token
 	// ('oauth', 'dns_txt', 'network'), send a sentinel token and let envelope-level auth verify the caller.
 	const string effective_token = !next_token.empty() ? next_token : (flat_discovery ? "dns-mesh" : "");
-	string exec_sql = BuildQuackQueryCall(next_uri, inner, link_disable_ssl, effective_token);
-	return exec_sql;
+	info.is_self = false;
+	info.first_hop_id = next_hop;
+	info.next_uri = std::move(next_uri);
+	info.effective_token = effective_token;
+	info.link_disable_ssl = link_disable_ssl;
+	info.inner_sql = inner;
+	info.ephemeral_sql = BuildQuackQueryCall(info.next_uri, inner, link_disable_ssl, effective_token);
+	return info;
+}
+
+unique_ptr<QueryResult> ExecuteDispatchInfoMaterialized(DatabaseInstance &db, MeshInstanceState &state,
+                                                        const RouteDispatchInfo &info, int64_t timeout_ms) {
+	const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
+	if (!info.is_self) {
+		const uint64_t pool_size = GetEffectivePoolSize(db);
+		PooledTransportResult pooled_out;
+		string pool_err;
+		if (TrySubmitPooledQuackQuery(state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
+		                              info.effective_token, info.inner_sql, effective_timeout_ms, pool_size, pooled_out,
+		                              pool_err)) {
+			const int64_t deadline_ms = NowEpochMs() + effective_timeout_ms;
+			ScopedDeadlineWatchdog wd(state, pooled_out.conn.get(), deadline_ms);
+			auto types = pooled_out.res->GetTypes();
+			auto names = pooled_out.res->GetNames();
+			auto stmt_type = pooled_out.res->GetStatementType();
+			auto stmt_props = pooled_out.res->GetStatementProperties();
+			auto client_props = pooled_out.res->client_properties;
+			auto col = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types);
+			string fetch_err;
+			try {
+				while (auto chunk = pooled_out.res->Fetch()) {
+					if (chunk->size() > 0) {
+						col->Append(*chunk);
+					}
+					if (wd.Triggered() || NowEpochMs() >= deadline_ms) {
+						fetch_err = "MESH_DEADLINE: query deadline exceeded";
+						break;
+					}
+				}
+				if (fetch_err.empty() && pooled_out.res->HasError()) {
+					fetch_err = pooled_out.res->GetError();
+				}
+			} catch (std::exception &ex) {
+				fetch_err = ex.what();
+			}
+			const bool hit_deadline = wd.Triggered() || (fetch_err.find("MESH_DEADLINE") != string::npos);
+			wd.Reset();
+			if (!fetch_err.empty() || hit_deadline) {
+				if (hit_deadline || IsRetryableMeshTransportError(fetch_err) ||
+				    fetch_err.find("Transferred a partial file") != string::npos ||
+				    fetch_err.find("IO Error") != string::npos) {
+					MarkPooledLeaseUnhealthy(pooled_out.lease);
+				}
+				pooled_out.Reset();
+				throw InvalidInputException("%s", hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : fetch_err);
+			}
+			// Strictly destroy res -> conn -> lease BEFORE returning detached QueryResult!
+			pooled_out.Reset();
+			return make_uniq<QueryResult>(stmt_type, stmt_props, std::move(names), std::move(col),
+			                              std::move(client_props));
+		}
+		if (!pool_err.empty()) {
+			throw InvalidInputException("%s", pool_err);
+		}
+	}
+
+	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
+	if (!info.is_self) {
+		ApplyPerConnectionHttpSettings(conn, effective_timeout_ms);
+	}
+	auto res = conn.Query(info.ephemeral_sql);
+	if (res->HasError()) {
+		throw InvalidInputException("%s", res->GetError());
+	}
+	return res;
 }
 
 vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node) {
@@ -3040,19 +3255,34 @@ void ApplyPerConnectionTimeZone(Connection &conn, const string &tz) {
 	}
 }
 
-std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
-SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const vector<string> &route,
-                           quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
-                           const string &qid, int64_t batch, int64_t timeout_ms) {
+PooledTransportResult SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state,
+                                                 const vector<string> &route, quack_mesh::EnvelopeKind kind,
+                                                 const string &sql, const string &schema_hash, const string &qid,
+                                                 int64_t batch, int64_t timeout_ms) {
 	const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
 	const int64_t submit_deadline_ms = NowEpochMs() + effective_timeout_ms;
-	const string exec_sql =
-	    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, qid, batch, effective_timeout_ms);
+	const auto info =
+	    BuildRouteDispatchInfoForPath(state, route, kind, sql, schema_hash, qid, batch, effective_timeout_ms);
+
+	if (!info.is_self) {
+		const uint64_t pool_size = GetEffectivePoolSize(db);
+		PooledTransportResult pooled_out;
+		string pool_err;
+		if (TrySubmitPooledQuackQuery(state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
+		                              info.effective_token, info.inner_sql, effective_timeout_ms, pool_size, pooled_out,
+		                              pool_err)) {
+			return pooled_out;
+		}
+		if (!pool_err.empty()) {
+			throw InvalidInputException("%s", pool_err);
+		}
+	}
+
 	auto conn = make_uniq<Connection>(db);
 	InvokeMeshHostConnectionMarker(state, *conn);
 	ApplyPerConnectionHttpSettings(*conn, effective_timeout_ms);
 	ScopedDeadlineWatchdog submit_wd(state, conn.get(), submit_deadline_ms);
-	auto res = conn->Submit(exec_sql);
+	auto res = conn->Submit(info.ephemeral_sql);
 	const bool hit_deadline = submit_wd.Triggered() || NowEpochMs() >= submit_deadline_ms;
 	submit_wd.Reset();
 	if (res->HasError()) {
@@ -3064,12 +3294,15 @@ SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInstanceState &state, const
 	if (hit_deadline) {
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 	}
-	return {std::move(conn), std::move(res)};
+	PooledTransportResult out;
+	out.conn = std::move(conn);
+	out.res = std::move(res);
+	return out;
 }
 
-std::pair<unique_ptr<Connection>, unique_ptr<QueryResult>>
-SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node, quack_mesh::EnvelopeKind kind,
-                   const string &sql, const string &schema_hash, const string &qid, int64_t batch, int64_t timeout_ms) {
+PooledTransportResult SubmitMeshEnvelope(DatabaseInstance &db, MeshInstanceState &state, const string &dest_node,
+                                         quack_mesh::EnvelopeKind kind, const string &sql, const string &schema_hash,
+                                         const string &qid, int64_t batch, int64_t timeout_ms) {
 	const vector<string> route = ResolveRouteWithPull(db, state, dest_node);
 	return SubmitMeshEnvelopeForRoute(db, state, route, kind, sql, schema_hash, qid, batch, timeout_ms);
 }
@@ -3081,15 +3314,9 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 	const string effective_qid = qid.empty() ? GenerateQid() : qid;
 	const vector<string> route = ResolveRouteWithPull(db, state, dest_node);
 	try {
-		const string exec_sql =
-		    BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
-		Connection conn(db);
-		InvokeMeshHostConnectionMarker(state, conn);
-		auto res = conn.Query(exec_sql);
-		if (res->HasError()) {
-			throw InvalidInputException("%s", res->GetError());
-		}
-		return res;
+		const auto info =
+		    BuildRouteDispatchInfoForPath(state, route, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
+		return ExecuteDispatchInfoMaterialized(db, state, info, timeout_ms);
 	} catch (std::exception &ex) {
 		const string msg = ex.what();
 		if (!IsRetryableMeshTransportError(msg) || route.size() < 2) {
@@ -3125,14 +3352,10 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 								it->second.has_disable_ssl_override = true;
 							}
 						}
-						const string healed_sql = BuildRouteDispatchSqlForPath(state, route, kind, sql, schema_hash,
+						EvictTransportPoolPeer(state, next_hop);
+						const auto healed_info = BuildRouteDispatchInfoForPath(state, route, kind, sql, schema_hash,
 						                                                       effective_qid, batch, timeout_ms);
-						Connection heal_conn(db);
-						InvokeMeshHostConnectionMarker(state, heal_conn);
-						auto heal_res = heal_conn.Query(healed_sql);
-						if (!heal_res->HasError()) {
-							return heal_res;
-						}
+						return ExecuteDispatchInfoMaterialized(db, state, healed_info, timeout_ms);
 					} catch (...) {
 						// Fall through to standard failover path.
 					}
@@ -3144,15 +3367,13 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 		if (alt.empty()) {
 			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, msg);
 		}
-		const string alt_sql =
-		    BuildRouteDispatchSqlForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
-		Connection conn(db);
-		InvokeMeshHostConnectionMarker(state, conn);
-		auto res = conn.Query(alt_sql);
-		if (res->HasError()) {
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, res->GetError());
+		const auto alt_info =
+		    BuildRouteDispatchInfoForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, timeout_ms);
+		try {
+			return ExecuteDispatchInfoMaterialized(db, state, alt_info, timeout_ms);
+		} catch (std::exception &alt_ex) {
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, alt_ex.what());
 		}
-		return res;
 	}
 }
 
@@ -3228,6 +3449,17 @@ ScopedMeshTxId::ScopedMeshTxId(const string &tx_id) : prev_(g_tls_tx_id) {
 
 ScopedMeshTxId::~ScopedMeshTxId() {
 	g_tls_tx_id = prev_;
+}
+
+ScopedMeshPoolSize::ScopedMeshPoolSize(uint64_t pool_size)
+    : prev_has_(g_tls_has_pool_size), prev_val_(g_tls_pool_size) {
+	g_tls_has_pool_size = true;
+	g_tls_pool_size = pool_size;
+}
+
+ScopedMeshPoolSize::~ScopedMeshPoolSize() {
+	g_tls_has_pool_size = prev_has_;
+	g_tls_pool_size = prev_val_;
 }
 
 MeshInflightGuard::MeshInflightGuard(MeshInstanceState &state, uint64_t max_inflight, ClientContext *context,

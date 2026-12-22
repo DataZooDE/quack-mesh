@@ -68,7 +68,7 @@ bool IsRetryableMeshTransportError(const string &err_msg) {
 	       err_msg.find("MESH_DEADLINE") != string::npos || err_msg.find("IO Error") != string::npos ||
 	       err_msg.find("Could not connect") != string::npos || err_msg.find("Connection refused") != string::npos ||
 	       err_msg.find("Connection reset") != string::npos || err_msg.find("Broken pipe") != string::npos ||
-	       err_msg.find("Empty reply") != string::npos ||
+	       err_msg.find("Empty reply") != string::npos || err_msg.find("Invalid connection id") != string::npos ||
 	       err_msg.find("superseded by a new query") != string::npos || err_msg.find("timed out") != string::npos ||
 	       err_msg.find("Timeout") != string::npos;
 }

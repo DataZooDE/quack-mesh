@@ -8,6 +8,8 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/extension/external_extension_provider.hpp"
+#include "duckdb/main/extension_install_info.hpp"
 #include "duckdb/main/settings.hpp"
 
 #include <algorithm>
@@ -19,6 +21,64 @@
 namespace duckdb {
 
 namespace {
+
+/// Forwards external-extension loading from the hidden pool `DuckDB` to the host `DatabaseInstance`'s
+/// `ExternalExtensionProvider` (needed when `quack_mesh` runs as a loadable extension whose own DSO
+/// does not statically link DuckDB's `loadable_extensions` library). Holds a `weak_ptr` so it can
+/// never dangle past `owner_db` teardown.
+class ForwardingExternalExtensionProvider final : public ExternalExtensionProvider {
+public:
+	explicit ForwardingExternalExtensionProvider(weak_ptr<DatabaseInstance> owner_db_in)
+	    : owner_db_(std::move(owner_db_in)) {
+	}
+
+	string GetName() const override {
+		if (auto db = owner_db_.lock()) {
+			return db->config.GetExternalExtensionProvider().GetName();
+		}
+		return ExternalExtensionProvider::GetName();
+	}
+
+	bool SupportsExternalExtensions() const override {
+		if (auto db = owner_db_.lock()) {
+			return db->config.GetExternalExtensionProvider().SupportsExternalExtensions();
+		}
+		return false;
+	}
+
+	unique_ptr<ExtensionInstallInfo> Install(DatabaseInstance &db, FileSystem &fs, const string &local_path,
+	                                         const string &extension, ExtensionInstallOptions &options,
+	                                         optional_ptr<ClientContext> context) override {
+		if (auto owner = owner_db_.lock()) {
+			return owner->config.GetExternalExtensionProvider().Install(db, fs, local_path, extension, options, context);
+		}
+		return ExternalExtensionProvider::Install(db, fs, local_path, extension, options, context);
+	}
+
+	void *OpenLibrary(const string &filename, const string &filebase) override {
+		if (auto owner = owner_db_.lock()) {
+			return owner->config.GetExternalExtensionProvider().OpenLibrary(filename, filebase);
+		}
+		return ExternalExtensionProvider::OpenLibrary(filename, filebase);
+	}
+
+	void *TryLoadFunction(void *library, const string &function_name) override {
+		if (auto owner = owner_db_.lock()) {
+			return owner->config.GetExternalExtensionProvider().TryLoadFunction(library, function_name);
+		}
+		return ExternalExtensionProvider::TryLoadFunction(library, function_name);
+	}
+
+	string GetLibraryError() override {
+		if (auto owner = owner_db_.lock()) {
+			return owner->config.GetExternalExtensionProvider().GetLibraryError();
+		}
+		return ExternalExtensionProvider::GetLibraryError();
+	}
+
+private:
+	weak_ptr<DatabaseInstance> owner_db_;
+};
 
 class MeshTransportPool;
 
@@ -50,7 +110,7 @@ public:
 		return node_id_ == node_id && started_at_ms_ == started_at_ms;
 	}
 
-	std::shared_ptr<DuckDB> EnsurePoolDb() {
+	std::shared_ptr<DuckDB> EnsurePoolDb(DatabaseInstance *owner_db) {
 		std::lock_guard<std::mutex> guard(init_mu_);
 		if (pool_db_) {
 			return pool_db_;
@@ -61,7 +121,27 @@ public:
 		try {
 			DBConfig cfg;
 			cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			uint64_t pool_threads = 4;
+			if (owner_db) {
+				cfg.linked_extensions = owner_db->config.linked_extensions;
+				if (owner_db->config.options.maximum_threads > 0) {
+					pool_threads = std::clamp<uint64_t>(owner_db->config.options.maximum_threads, 2, 8);
+				}
+				if (Settings::Get<AllowUnsignedExtensionsSetting>(*owner_db)) {
+					cfg.SetOptionByName("allow_unsigned_extensions", Value::BOOLEAN(true));
+				}
+				const string ext_dir = Settings::Get<ExtensionDirectorySetting>(*owner_db);
+				if (!ext_dir.empty()) {
+					cfg.SetOptionByName("extension_directory", Value(ext_dir));
+				}
+			}
+			cfg.SetOptionByName("threads", Value::UBIGINT(pool_threads));
 			auto db = std::make_shared<DuckDB>(nullptr, &cfg);
+			if (owner_db && !db->instance->config.GetExternalExtensionProvider().SupportsExternalExtensions() &&
+			    owner_db->config.GetExternalExtensionProvider().SupportsExternalExtensions()) {
+				db->instance->config.SetExternalExtensionProvider(
+				    make_shared_ptr<ForwardingExternalExtensionProvider>(owner_db->shared_from_this()));
+			}
 			Connection init_conn(*db);
 			auto load_res = init_conn.Query("LOAD quack;");
 			if (load_res->HasError()) {
@@ -91,6 +171,7 @@ public:
 			std::lock_guard<std::mutex> ddl_guard(ddl_mu_);
 			try {
 				Connection c(*db);
+				ApplyPerConnectionHttpSettings(c, 2000);
 				c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
 				c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
 			} catch (...) {
@@ -186,10 +267,10 @@ public:
 		}
 	}
 
-	bool TrySubmit(MeshInstanceState &state, const string &peer_id, const string &uri, bool disable_ssl,
-	               const string &token, const string &inner_sql, int64_t timeout_ms, uint64_t pool_size,
-	               PooledTransportResult &out, string &err_out) {
-		auto db = EnsurePoolDb();
+	bool TrySubmit(MeshInstanceState &state, DatabaseInstance *owner_db, const string &peer_id, const string &uri,
+	               bool disable_ssl, const string &token, const string &inner_sql, int64_t timeout_ms,
+	               uint64_t pool_size, PooledTransportResult &out, string &err_out) {
+		auto db = EnsurePoolDb(owner_db);
 		if (!db) {
 			return false;
 		}
@@ -251,9 +332,11 @@ public:
 		res.reset();
 		conn.reset();
 
-		const bool is_transport_err = IsRetryableMeshTransportError(first_err) ||
-		                              first_err.find("does not exist") != string::npos;
-		if (!is_transport_err) {
+		const bool is_stale_slot_err =
+		    IsRetryableMeshTransportError(first_err) || first_err.find("does not exist") != string::npos ||
+		    first_err.find("Invalid connection id") != string::npos ||
+		    (reused_existing_slot && first_err.find("Authorization failed") != string::npos);
+		if (!is_stale_slot_err) {
 			// Deterministic remote SQL/auth/mesh error: TCP connection is healthy; surface directly without fallback.
 			err_out = first_err;
 			return false;
@@ -370,7 +453,8 @@ bool TrySubmitPooledQuackQuery(MeshInstanceState &state, const string &peer_id, 
 	}
 
 	auto pool = GetOrCreatePool(state, node_id, started_at_ms);
-	return pool->TrySubmit(state, peer_id, uri, disable_ssl, token, inner_sql, timeout_ms, pool_size, out, err_out);
+	return pool->TrySubmit(state, owner_db, peer_id, uri, disable_ssl, token, inner_sql, timeout_ms, pool_size, out,
+	                       err_out);
 }
 
 void MarkPooledLeaseUnhealthy(const std::shared_ptr<void> &lease) {

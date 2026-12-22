@@ -5,6 +5,7 @@
 #include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/quack_transport.hpp"
+#include "quack_mesh/transport_pool.hpp"
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
@@ -182,6 +183,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 		}
 		stream.reset();
 		conn.reset();
+		pool_lease.reset();
 		inflight_guard.reset();
 		if (started && !trace_recorded && db && mesh_state) {
 			trace_recorded = true;
@@ -206,6 +208,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	string principal_token;
 	string session_tz;
 	string remote_tx_id;
+	uint64_t pool_size = 4;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -219,6 +222,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
 	unique_ptr<DataChunk> prefetched_first_chunk;
+	std::shared_ptr<void> pool_lease;
 	vector<LogicalType> expected_types;
 	ScopedDeadlineWatchdog deadline_watchdog;
 	std::unique_ptr<MeshInflightGuard> inflight_guard;
@@ -381,6 +385,7 @@ string GetActiveRemoteTxIdForNode(ClientContext &context, const string &remote_n
 
 void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, MeshInstanceState &state) {
 	gs.deadline_watchdog.Reset();
+	MarkPooledLeaseUnhealthy(gs.pool_lease);
 	if (gs.stream) {
 		try {
 			gs.stream->Close();
@@ -395,6 +400,7 @@ void AbortMeshScanOnDeadline(ClientContext &context, MeshScanGlobalState &gs, Me
 	}
 	gs.stream.reset();
 	gs.conn.reset();
+	gs.pool_lease.reset();
 	gs.closed = true;
 	gs.inflight_guard.reset();
 	if (!gs.trace_recorded) {
@@ -460,6 +466,7 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 	ScopedMeshPrincipalToken principal_scope(gs.principal_token);
 	ScopedMeshSessionTimeZone tz_scope(gs.session_tz);
 	ScopedMeshTxId tx_scope(gs.remote_tx_id);
+	ScopedMeshPoolSize pool_scope(gs.pool_size);
 	gs.inflight_guard = std::make_unique<MeshInflightGuard>(state, gs.max_inflight, &context, gs.deadline_ms);
 
 	const int64_t dispatch_ms = NowEpochMs();
@@ -477,25 +484,35 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 		const int64_t rem_timeout_ms =
 		    gs.deadline_ms > 0 ? std::max<int64_t>(50, gs.deadline_ms - now_ms) : gs.query_timeout_ms;
 		try {
-			auto pair = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try, quack_mesh::EnvelopeKind::QUERY,
-			                                       sql, schema_hash_spec, gs.qid, 0, rem_timeout_ms);
-			gs.conn = std::move(pair.first);
-			gs.stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(pair.second));
+			auto submitted = SubmitMeshEnvelopeForRoute(*context.db, state, route_to_try,
+			                                            quack_mesh::EnvelopeKind::QUERY, sql, schema_hash_spec, gs.qid,
+			                                            0, rem_timeout_ms);
+			gs.conn = std::move(submitted.conn);
+			gs.stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(submitted.res));
+			gs.pool_lease = std::move(submitted.lease);
 			gs.route = route_to_try;
 			gs.attempt = attempt_no;
 			gs.deadline_watchdog.Arm(state, gs.conn.get(), gs.deadline_ms);
 			gs.prefetched_first_chunk = gs.stream->Fetch();
 			if (gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms)) {
 				gs.deadline_watchdog.Reset();
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
 				gs.stream.reset();
 				gs.conn.reset();
+				gs.pool_lease.reset();
 				return "MESH_DEADLINE: query deadline exceeded";
 			}
 			if (gs.stream->HasError()) {
 				const string stream_err = gs.stream->GetError();
 				gs.deadline_watchdog.Reset();
+				if (IsRetryableMeshTransportError(stream_err) ||
+				    stream_err.find("Transferred a partial file") != string::npos ||
+				    stream_err.find("IO Error") != string::npos) {
+					MarkPooledLeaseUnhealthy(gs.pool_lease);
+				}
 				gs.stream.reset();
 				gs.conn.reset();
+				gs.pool_lease.reset();
 				return stream_err;
 			}
 			gs.t_first_ms = NowEpochMs();
@@ -504,12 +521,19 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 			const bool hit_deadline =
 			    gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms);
 			gs.deadline_watchdog.Reset();
+			const string ex_msg = ex.what();
+			if (hit_deadline || IsRetryableMeshTransportError(ex_msg) ||
+			    ex_msg.find("Transferred a partial file") != string::npos ||
+			    ex_msg.find("IO Error") != string::npos) {
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
+			}
 			gs.stream.reset();
 			gs.conn.reset();
+			gs.pool_lease.reset();
 			if (hit_deadline) {
 				return "MESH_DEADLINE: query deadline exceeded";
 			}
-			return ex.what();
+			return ex_msg;
 		}
 	};
 
@@ -639,6 +663,7 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 	}
 	if (context.IsInterrupted()) {
 		gs.deadline_watchdog.Reset();
+		MarkPooledLeaseUnhealthy(gs.pool_lease);
 		if (gs.stream) {
 			try {
 				gs.stream->Close();
@@ -651,6 +676,9 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 			} catch (...) {
 			}
 		}
+		gs.stream.reset();
+		gs.conn.reset();
+		gs.pool_lease.reset();
 		gs.closed = true;
 		gs.inflight_guard.reset();
 		throw InterruptException();
@@ -674,9 +702,16 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 				AbortMeshScanOnDeadline(context, gs, state);
 			}
 			gs.deadline_watchdog.Reset();
+			const string msg = SanitizeMeshError(ex.what());
+			if (IsRetryableMeshTransportError(msg) || msg.find("Transferred a partial file") != string::npos ||
+			    msg.find("IO Error") != string::npos) {
+				MarkPooledLeaseUnhealthy(gs.pool_lease);
+			}
+			gs.stream.reset();
+			gs.conn.reset();
+			gs.pool_lease.reset();
 			gs.closed = true;
 			gs.inflight_guard.reset();
-			const string msg = SanitizeMeshError(ex.what());
 			if (msg.find("MESH_DEADLINE") != string::npos) {
 				AbortMeshScanOnDeadline(context, gs, state);
 			}
@@ -711,6 +746,9 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
 		gs.deadline_watchdog.Reset();
+		gs.stream.reset();
+		gs.conn.reset();
+		gs.pool_lease.reset();
 		gs.closed = true;
 		gs.inflight_guard.reset();
 		output.SetCardinalityUnsafe(0);
@@ -809,6 +847,7 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
 	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -839,6 +878,7 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
 	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->qid = GenerateQid();
@@ -899,6 +939,7 @@ struct MeshParallelUnionGlobalState : public GlobalTableFunctionState {
 	string principal_token;
 	string session_tz;
 	std::unordered_map<string, string> node_tx_ids;
+	uint64_t pool_size = 4;
 	uint64_t max_inflight = 256;
 	int64_t query_timeout_ms = 60000;
 	int64_t deadline_ms = 0;
@@ -930,6 +971,7 @@ unique_ptr<GlobalTableFunctionState> MeshParallelUnionScanInitGlobal(ClientConte
 	gs->mesh_state = &state;
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
+	gs->pool_size = GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4);
 	gs->max_inflight = GetMeshConfigUInt64(context, "mesh_max_inflight", 256);
 	gs->query_timeout_ms = GetMeshQueryTimeoutMs(context);
 	gs->deadline_ms = NowEpochMs() + gs->query_timeout_ms;
@@ -1008,6 +1050,7 @@ void MeshParallelUnionScanExecute(ClientContext &context, TableFunctionInput &da
 			if (auto tx_it = gs.node_tx_ids.find(branch.remote_node_id); tx_it != gs.node_tx_ids.end()) {
 				scan->remote_tx_id = tx_it->second;
 			}
+			scan->pool_size = gs.pool_size;
 			scan->max_inflight = gs.max_inflight;
 			scan->query_timeout_ms = gs.query_timeout_ms;
 			scan->qid = GenerateQid();
@@ -1370,6 +1413,7 @@ void ExecuteOrQueueMeshWrites(ClientContext &context, MeshCatalog &catalog, vect
 	const string session_tz = GetMeshConfigString(context, "TimeZone", "");
 	ScopedMeshPrincipalToken principal_scope(principal_token);
 	ScopedMeshSessionTimeZone tz_scope(session_tz);
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 
 	if (!context.transaction.IsAutoCommit()) {
 		const string &target_node = writes[0].target_node;
@@ -1994,6 +2038,7 @@ ErrorData MeshTransactionManager::CommitTransaction(ClientContext &context, Tran
 			ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 			ScopedMeshSessionTimeZone tz_scope(GetMeshConfigString(context, "TimeZone", ""));
 			ScopedMeshTxId tx_scope(tx_id);
+			ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 			ExecuteMeshEnvelope(*context.db, state, target_node, quack_mesh::EnvelopeKind::TX_COMMIT, "", "",
 			                    GenerateQid(), 0, timeout_ms);
 			if (invalidates_catalog) {
@@ -2465,6 +2510,7 @@ void MeshCatalog::EnsureStatsLoaded(ClientContext &context) {
 	g_tls_refreshing_catalogs.insert(this);
 
 	ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
+	ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 	auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::STATS, "");
 	auto chunk = res->Fetch();
 	if (!chunk || chunk->size() == 0) {
@@ -2695,6 +2741,7 @@ void MeshCatalog::EnsureCatalogLoaded(ClientContext &context, const string &requ
 	try {
 		ScopedMeshPrincipalToken principal_scope(GetMeshConfigString(context, "mesh_principal_token", ""));
 		ScopedMeshTxId tx_scope(GetActiveRemoteTxIdForNode(context, remote_node_id));
+		ScopedMeshPoolSize pool_scope(GetMeshConfigUInt64(context, "mesh_pool_size_per_peer", 4));
 		auto res = ExecuteMeshEnvelope(*context.db, state, remote_node_id, quack_mesh::EnvelopeKind::CATALOG, "");
 		auto chunk = res->Fetch();
 		if (!chunk || chunk->size() == 0) {
@@ -2829,17 +2876,32 @@ void MeshCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaC
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return;
 	}
-	try {
-		EnsureCatalogLoaded(context);
-	} catch (std::exception &ex) {
-		const string msg = ex.what();
-		if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
-		    msg.find("MESH_REVOKED") != string::npos) {
-			throw;
+	// Never fan out remote CATALOG RPCs during incoming `ATTACH ... (TYPE quack)` catalog-introspection
+	// queries (prevents A <-> B distributed deadlock when peers open pooled keep-alive links to each
+	// other and keeps ATTACH O(1) local-only without cascading across remote mesh peers).
+	if (quack_mesh::IsAllowedQuackAttachIntrospectionQuery(context.GetCurrentQuery())) {
+		return;
+	}
+	bool skip_refresh = false;
+	{
+		std::lock_guard<std::mutex> guard(cache_mu);
+		if (catalog_refresh_in_flight) {
+			skip_refresh = true;
 		}
-		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
-	} catch (...) {
-		// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+	}
+	if (!skip_refresh) {
+		try {
+			EnsureCatalogLoaded(context);
+		} catch (std::exception &ex) {
+			const string msg = ex.what();
+			if (msg.find("MESH_AUTHN_FAILED") != string::npos || msg.find("MESH_AUTHZ_DENIED") != string::npos ||
+			    msg.find("MESH_REVOKED") != string::npos) {
+				throw;
+			}
+			// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+		} catch (...) {
+			// Unreachable remote peers should not break local information_schema / duckdb_tables() introspection.
+		}
 	}
 	if (g_tls_refreshing_catalogs.count(this) > 0) {
 		return;

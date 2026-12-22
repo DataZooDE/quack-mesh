@@ -2,6 +2,7 @@
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_host.hpp"
 #include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh/transport_pool.hpp"
 #include "quack_mesh/quack_transport.hpp"
 #include "quack_mesh/tunnel_bridge.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
@@ -231,6 +232,7 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 
 MeshInstanceState::~MeshInstanceState() {
 	StopDeadlineWatchdog(*this);
+	ShutdownTransportPool(*this);
 	StopBackgroundGossipAgent(*this);
 	StopMdnsService(*this);
 	std::unordered_map<int32_t, string> dirs;
