@@ -2009,7 +2009,9 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 				err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded"
 				                       : (relay_res ? relay_res->GetError() : "relay submit failed");
 			}
-			if (relay_lease && (hit_deadline || IsRetryableMeshTransportError(err_msg))) {
+			if (relay_lease &&
+			    (hit_deadline ||
+			     (IsRetryableMeshTransportError(err_msg) && !quack_mesh::IsSlotPreservingRemoteMeshError(err_msg)))) {
 				MarkPooledLeaseUnhealthy(relay_lease);
 			}
 			relay_res.reset();
@@ -3042,31 +3044,50 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				              : sess->commit_error);
 			}
 
+			enum class DurableCommitProbe : uint8_t { COMMITTED, NOT_COMMITTED, UNKNOWN };
 			const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
 			const string wl_tx_key = MakeTxWriteLogKey(bind.env.origin, pkey, bind.env.tx_id);
-			auto check_durable_tx_committed = [&]() -> bool {
-				std::lock_guard<std::mutex> write_guard(state.db_write_mu);
-				Connection check_conn(*context.db);
-				InvokeMeshHostConnectionMarker(state, check_conn);
-				auto dup_res = check_conn.Query(StringUtil::Format(
-				    "SELECT 1 FROM %s WHERE qid = %s AND batch = -99 LIMIT 1", wl_tbl, SqlQuote(wl_tx_key)));
-				if (dup_res && !dup_res->HasError()) {
-					if (auto dchunk = dup_res->Fetch(); dchunk && dchunk->size() > 0) {
-						return true;
+			auto probe_durable_tx_committed = [&]() -> DurableCommitProbe {
+				// R3-2: 3-way durable commit probe — distinguish confirmed NOT_COMMITTED from
+				// probe query failure/invalidated DB (UNKNOWN) so a durable COMMIT whose
+				// autocheckpoint failed is never reported/cached as a definite abort!
+				try {
+					InvokeTxTestHook(state, "tx_commit_durable_probe", bind.env.tx_id);
+					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+					Connection check_conn(*context.db);
+					InvokeMeshHostConnectionMarker(state, check_conn);
+					auto dup_res = check_conn.Query(StringUtil::Format(
+					    "SELECT 1 FROM %s WHERE qid = %s AND batch = -99 LIMIT 1", wl_tbl, SqlQuote(wl_tx_key)));
+					if (!dup_res || dup_res->HasError()) {
+						return DurableCommitProbe::UNKNOWN;
 					}
+					if (auto dchunk = dup_res->Fetch(); dchunk && dchunk->size() > 0) {
+						return DurableCommitProbe::COMMITTED;
+					}
+					if (dup_res->HasError()) {
+						return DurableCommitProbe::UNKNOWN;
+					}
+					return DurableCommitProbe::NOT_COMMITTED;
+				} catch (...) {
+					return DurableCommitProbe::UNKNOWN;
 				}
-				return false;
 			};
 
 			if (!sess) {
 				// Idempotent replay fallback after outcome-cache eviction: check durable write_log(-99)
-				// strictly scoped to (origin, principal_key, tx_id) (L9).
-				if (check_durable_tx_committed()) {
+				// strictly scoped to (origin, principal_key, tx_id) (L9 + R3-2).
+				const auto probe = probe_durable_tx_committed();
+				if (probe == DurableCommitProbe::COMMITTED) {
 					RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 					                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms,
 					                 NowEpochMs(), NowEpochMs(), 1, 0, "idempotent_replay");
 					gs->static_rows.push_back({Value("OK")});
 					return std::move(gs);
+				}
+				if (probe == DurableCommitProbe::UNKNOWN) {
+					throw InvalidInputException(
+					    "MESH_COMMIT_UNKNOWN(tx_id=%s): unable to verify durable commit status on '%s'",
+					    bind.env.tx_id, state.node_id);
 				}
 				if (found_tombstone) {
 					throw InvalidInputException("MESH_TX_ABORTED: transaction '%s' was rolled back on '%s'",
@@ -3076,12 +3097,13 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				                            bind.env.tx_id, state.node_id);
 			}
 
-			// B3: Immediately arm RAII scope guard after entering COMMITTING so ANY thrown exception
+			// B3 + R3-5: Immediately arm RAII scope guard after entering COMMITTING so ANY thrown exception
 			// (e.g. throwing MeshExecutionBinder or gate deadline) rolls back tx_conn, resets tx_conn,
-			// transitions tx_state = ABORTED + commit_error, and wakes all waiters!
+			// transitions tx_state = ABORTED with the captured real abort_reason, and wakes all waiters!
 			struct TxCommitCleanupGuard {
 				MeshInstanceState *state_ptr = nullptr;
 				std::shared_ptr<MeshOwnerTxSession> sess_ptr;
+				string abort_reason;
 				bool dismissed = false;
 
 				void Dismiss() {
@@ -3092,37 +3114,39 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					if (dismissed || !sess_ptr) {
 						return;
 					}
-					string abort_reason = "MESH_TX_ABORTED: TX_COMMIT aborted by exception";
-					if (auto eptr = std::current_exception()) {
-						try {
-							std::rethrow_exception(eptr);
-						} catch (const std::exception &ex) {
-							abort_reason = ex.what();
-							if (!IsStructuredMeshError(abort_reason)) {
-								abort_reason = "MESH_TX_ABORTED: " + abort_reason;
-							}
-						} catch (...) {
-						}
+					string reason =
+					    abort_reason.empty() ? "MESH_TX_ABORTED: TX_COMMIT aborted by exception" : abort_reason;
+					if (!IsStructuredMeshError(reason)) {
+						reason = "MESH_TX_ABORTED: " + reason;
 					}
-					InterruptAndRollbackTxSession(sess_ptr, abort_reason, /*force_committing=*/true);
+					InterruptAndRollbackTxSession(sess_ptr, reason, /*force_committing=*/true);
 					if (state_ptr) {
 						std::lock_guard<std::mutex> guard(state_ptr->active_txs_mu);
 						RecordFinishedTxOutcomeLocked(*state_ptr, sess_ptr->tx_id);
 					}
 				}
-			} commit_guard{&state, sess, false};
+			} commit_guard{&state, sess, "", false};
 
 			const int64_t eff_deadline = ComputeEffectiveOwnerDeadlineMs(context, bind.env.deadline_ms, sess.get());
 			string commit_err;
 			bool committed = false;
-			{
+			bool commit_unknown = false;
+			try {
 				// op_gate is declared INSIDE commit_guard's scope so on exception op_gate releases op_busy
 				// FIRST, and then commit_guard safely rolls back & frees tx_conn!
 				ScopedTxOpGate op_gate;
 				op_gate.Acquire(state, sess, eff_deadline, /*allow_committing=*/true);
 				if (sess->closed || !sess->tx_conn) {
-					commit_err = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
-					                                bind.env.tx_id, state.node_id);
+					std::lock_guard<std::mutex> sguard(sess->state_mu);
+					if (!sess->commit_error.empty()) {
+						commit_err = sess->commit_error;
+					} else if (sess->closing.load(std::memory_order_acquire)) {
+						commit_err = StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was aborted on '%s'",
+						                                bind.env.tx_id, state.node_id);
+					} else {
+						commit_err = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
+						                                bind.env.tx_id, state.node_id);
+					}
 				} else {
 					InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
 					// M11 + L7: Require non-empty signed write-set manifest and verify exact match!
@@ -3170,8 +3194,8 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 								} catch (...) {
 								}
 							} else {
-								// B4: commit_wd is DISARMED. Run COMMIT and determine outcome strictly
-								// from com->HasError() (verifying write_log(-99) on ambiguous error!).
+								// B4 + R3-2: commit_wd is DISARMED. Run COMMIT and determine outcome strictly
+								// from com->HasError() (using 3-way durable write_log(-99) probe on error!).
 								InvokeTxTestHook(state, "tx_commit_after_disarm", bind.env.tx_id);
 								auto com = sess->tx_conn->Query("COMMIT");
 								if (!com->HasError()) {
@@ -3182,8 +3206,15 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 										sess->tx_conn->Query("ROLLBACK");
 									} catch (...) {
 									}
-									if (check_durable_tx_committed()) {
+									const auto probe = probe_durable_tx_committed();
+									if (probe == DurableCommitProbe::COMMITTED) {
 										committed = true;
+									} else if (probe == DurableCommitProbe::UNKNOWN) {
+										commit_unknown = true;
+										commit_err = StringUtil::Format(
+										    "MESH_COMMIT_UNKNOWN(tx_id=%s): COMMIT errored and durable status could "
+										    "not be verified on '%s': %s",
+										    bind.env.tx_id, state.node_id, raw_com_err);
 									} else {
 										commit_err = "MESH_WRITE_ERROR: COMMIT failed: " + raw_com_err;
 									}
@@ -3198,8 +3229,18 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						sess->tx_conn.reset();
 					}
 				}
-				// B4 + L6: Set final tx_state = COMMITTED/ABORTED BEFORE releasing the commit gate!
-				{
+				// B4 + L6 + R3-2: Update state BEFORE releasing op_gate.
+				// If outcome is UNKNOWN, remove from active_txs instead of caching a false ABORTED
+				// while waking any in-flight waiters with MESH_COMMIT_UNKNOWN!
+				if (commit_unknown) {
+					std::lock_guard<std::mutex> guard(state.active_txs_mu);
+					state.active_txs.erase(bind.env.tx_id);
+					std::lock_guard<std::mutex> sguard(sess->state_mu);
+					sess->tx_state = MeshTxSessionState::ABORTED;
+					sess->commit_error = commit_err;
+					sess->finished_ms = NowEpochMs();
+					sess->state_cv.notify_all();
+				} else {
 					std::lock_guard<std::mutex> sguard(sess->state_mu);
 					if (committed) {
 						sess->tx_state = MeshTxSessionState::COMMITTED;
@@ -3212,8 +3253,12 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					sess->state_cv.notify_all();
 				}
 				commit_guard.Dismiss();
+			} catch (const std::exception &ex) {
+				// R3-5: Capture real exception text before stack unwinding runs ~TxCommitCleanupGuard.
+				commit_guard.abort_reason = ex.what();
+				throw;
 			}
-			{
+			if (!commit_unknown) {
 				std::lock_guard<std::mutex> guard(state.active_txs_mu);
 				RecordFinishedTxOutcomeLocked(state, bind.env.tx_id);
 			}
@@ -3273,23 +3318,37 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				}
 			}
 			if (committing_sess) {
-				std::unique_lock<std::mutex> sguard(committing_sess->state_mu);
-				while (committing_sess->tx_state == MeshTxSessionState::COMMITTING) {
-					if (rb_eff_deadline > 0) {
-						const int64_t rem = rb_eff_deadline - NowEpochMs();
-						if (rem <= 0) {
-							throw InvalidInputException(
-							    "MESH_DEADLINE: timed out waiting for in-flight TX_COMMIT during TX_ROLLBACK");
+				bool record_tombstone = false;
+				string unknown_commit_err;
+				{
+					std::unique_lock<std::mutex> sguard(committing_sess->state_mu);
+					while (committing_sess->tx_state == MeshTxSessionState::COMMITTING) {
+						if (rb_eff_deadline > 0) {
+							const int64_t rem = rb_eff_deadline - NowEpochMs();
+							if (rem <= 0) {
+								throw InvalidInputException(
+								    "MESH_DEADLINE: timed out waiting for in-flight TX_COMMIT during TX_ROLLBACK");
+							}
+							committing_sess->state_cv.wait_for(
+							    sguard, std::chrono::milliseconds(std::min<int64_t>(rem, 100)));
+						} else {
+							committing_sess->state_cv.wait_for(sguard, std::chrono::milliseconds(100));
 						}
-						committing_sess->state_cv.wait_for(
-						    sguard, std::chrono::milliseconds(std::min<int64_t>(rem, 100)));
+					}
+					if (committing_sess->tx_state == MeshTxSessionState::COMMITTED) {
+						already_committed = true;
+					} else if (committing_sess->commit_error.find("MESH_COMMIT_UNKNOWN") != string::npos) {
+						unknown_commit_err = committing_sess->commit_error;
 					} else {
-						committing_sess->state_cv.wait_for(sguard, std::chrono::milliseconds(100));
+						record_tombstone = true;
 					}
 				}
-				if (committing_sess->tx_state == MeshTxSessionState::COMMITTED) {
-					already_committed = true;
-				} else {
+				// R3-1: Release committing_sess->state_mu BEFORE locking state.active_txs_mu
+				// to preserve strict global lock order (active_txs_mu -> state_mu)!
+				if (!unknown_commit_err.empty()) {
+					throw InvalidInputException("%s", unknown_commit_err);
+				}
+				if (record_tombstone) {
 					std::lock_guard<std::mutex> guard(state.active_txs_mu);
 					RecordRolledBackTxTombstoneLocked(state, bind.env.origin, bind.env.tx_id, NowEpochMs());
 				}
@@ -3375,6 +3434,37 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 								                               bind.env.tx_id, state.node_id);
 							} else if (hit_deadline) {
 								write_err = "MESH_DEADLINE: write deadline exceeded";
+								// L8 + R3-4: Roll back, close, and reset tx_conn INSIDE op_gate before releasing
+								// op_busy so a queued TX_COMMIT waiting on op_gate cannot win the gate and
+								// commit an applied-but-unrecorded write!
+								sess->closing.store(true, std::memory_order_release);
+								unique_ptr<Connection> conn_to_drop;
+								{
+									std::lock_guard<std::mutex> conn_guard(sess->conn_mu);
+									if (!sess->closed && sess->tx_conn) {
+										sess->closed = true;
+										conn_to_drop = std::move(sess->tx_conn);
+									}
+								}
+								if (conn_to_drop) {
+									try {
+										conn_to_drop->Query("ROLLBACK");
+									} catch (...) {
+									}
+									conn_to_drop.reset();
+								}
+								{
+									std::lock_guard<std::mutex> sguard(sess->state_mu);
+									if (sess->commit_error.empty()) {
+										sess->commit_error =
+										    "MESH_TX_ABORTED: in-tx write exceeded deadline; transaction aborted";
+									}
+									if (sess->tx_state == MeshTxSessionState::ACTIVE) {
+										sess->tx_state = MeshTxSessionState::ABORTED;
+										sess->finished_ms = NowEpochMs();
+									}
+									sess->state_cv.notify_all();
+								}
 							} else if (exec_res->HasError()) {
 								write_err = exec_res->GetError();
 							} else {
@@ -3393,12 +3483,8 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						}
 					}
 				}
-				// L8: If in-tx write hit deadline, abort session cleanly (preserving ABORTED outcome in
-				// active_txs) so an applied-but-unrecorded write can never be committed later!
 				if (hit_deadline) {
 					in_flight_guard.Reset();
-					InterruptAndRollbackTxSession(sess,
-					                              "MESH_TX_ABORTED: in-tx write exceeded deadline; transaction aborted");
 					{
 						std::lock_guard<std::mutex> guard(state.active_txs_mu);
 						RecordFinishedTxOutcomeLocked(state, bind.env.tx_id);
@@ -3517,10 +3603,42 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 							user_conn.Query("ROLLBACK");
 							throw InvalidInputException("MESH_WRITE_ERROR: write_log insert failed: %s", wl_err);
 						}
+						InvokeTxTestHook(state, "autocommit_before_commit", bind.env.qid);
 						auto com = user_conn.Query("COMMIT");
 						if (com->HasError()) {
-							user_conn.Query("ROLLBACK");
-							throw InvalidInputException("MESH_WRITE_ERROR: COMMIT failed: %s", com->GetError());
+							const string raw_com_err = com->GetError();
+							try {
+								user_conn.Query("ROLLBACK");
+							} catch (...) {
+							}
+							// R3-2: Verify durable write_log on internal_conn before declaring COMMIT failed!
+							bool confirmed_committed = false;
+							bool confirmed_not_committed = false;
+							try {
+								InvokeTxTestHook(state, "autocommit_durable_probe", bind.env.qid);
+								auto verify_res = internal_conn.Query(StringUtil::Format(
+								    "SELECT rows FROM %s WHERE qid = %s AND batch = %d LIMIT 1", wl_tbl,
+								    SqlQuote(bind.env.qid), batch_i32));
+								if (verify_res && !verify_res->HasError()) {
+									if (auto vchunk = verify_res->Fetch(); vchunk && vchunk->size() > 0) {
+										affected_rows = vchunk->GetValue(0, 0).GetValue<int64_t>();
+										confirmed_committed = true;
+									} else if (!verify_res->HasError()) {
+										confirmed_not_committed = true;
+									}
+								}
+							} catch (...) {
+							}
+							if (confirmed_committed) {
+								// Durable COMMIT actually succeeded; proceed cleanly.
+							} else if (confirmed_not_committed) {
+								throw InvalidInputException("MESH_WRITE_ERROR: COMMIT failed: %s", raw_com_err);
+							} else {
+								throw InvalidInputException(
+								    "MESH_COMMIT_UNKNOWN(qid=%s): COMMIT errored and durable status could not be "
+								    "verified on '%s': %s",
+								    bind.env.qid, state.node_id, raw_com_err);
+							}
 						}
 						// Drop stage tables on internal_conn AFTER user_conn committed cleanly.
 						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
@@ -3937,9 +4055,9 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 			abort_on_deadline();
 		}
 		const string msg = ex.what();
-		if (gs.pool_lease && (IsRetryableMeshTransportError(msg) ||
-		                      msg.find("Transferred a partial file") != string::npos ||
-		                      msg.find("IO Error") != string::npos)) {
+		if (gs.pool_lease && !quack_mesh::IsSlotPreservingRemoteMeshError(msg) &&
+		    (IsRetryableMeshTransportError(msg) || msg.find("Transferred a partial file") != string::npos ||
+		     msg.find("IO Error") != string::npos)) {
 			MarkPooledLeaseUnhealthy(gs.pool_lease);
 		}
 		gs.ReleaseExecutionResources(false);
@@ -4512,9 +4630,10 @@ unique_ptr<QueryResult> ExecuteDispatchInfoMaterialized(DatabaseInstance &db, Me
 			const bool hit_deadline = wd.Triggered() || (fetch_err.find("MESH_DEADLINE") != string::npos);
 			wd.Reset();
 			if (!fetch_err.empty() || hit_deadline) {
-				if (hit_deadline || IsRetryableMeshTransportError(fetch_err) ||
-				    fetch_err.find("Transferred a partial file") != string::npos ||
-				    fetch_err.find("IO Error") != string::npos) {
+				if (hit_deadline || (!quack_mesh::IsSlotPreservingRemoteMeshError(fetch_err) &&
+				                     (IsRetryableMeshTransportError(fetch_err) ||
+				                      fetch_err.find("Transferred a partial file") != string::npos ||
+				                      fetch_err.find("IO Error") != string::npos))) {
 					MarkPooledLeaseUnhealthy(pooled_out.lease);
 				}
 				pooled_out.Reset();
@@ -4807,27 +4926,52 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 	// L10: Compute a single absolute deadline budget across primary + tunnel heal + failover retries.
 	const int64_t total_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
 	const int64_t overall_deadline_ms = NowEpochMs() + total_timeout_ms;
-	auto remaining_budget_ms = [&]() -> int64_t {
+	const bool is_tx_commit = (kind == quack_mesh::EnvelopeKind::TX_COMMIT);
+	auto remaining_budget_ms = [&](bool had_ambiguous_commit) -> int64_t {
 		const int64_t rem = overall_deadline_ms - NowEpochMs();
 		if (rem <= 0) {
+			if (had_ambiguous_commit) {
+				throw InvalidInputException("MESH_COMMIT_UNKNOWN(%s): TX_COMMIT deadline exceeded after ambiguous attempt",
+				                            dest_node);
+			}
 			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 		}
 		return rem;
+	};
+	// R3-3: Explicit owner outcomes proving a retried TX_COMMIT deterministically did NOT commit
+	// (excludes MESH_NOT_READY / MESH_AUTHN_FAILED / MESH_REVOKED / MESH_TX_NOT_FOUND, which say
+	// nothing about whether the initial ambiguous TX_COMMIT attempt succeeded!).
+	auto is_explicit_owner_abort_outcome = [](const string &err) -> bool {
+		if (err.find("MESH_COMMIT_UNKNOWN") != string::npos) {
+			return false;
+		}
+		return err.find("MESH_TX_ABORTED") != string::npos ||
+		       err.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
+		       err.find("MESH_TX_EXPIRED") != string::npos;
 	};
 
 	const string effective_qid = qid.empty() ? GenerateQid() : qid;
 	const vector<string> route = ResolveRouteWithPull(db, state, dest_node);
 	try {
-		const int64_t bud = remaining_budget_ms();
+		const int64_t bud = remaining_budget_ms(false);
 		const auto info =
 		    BuildRouteDispatchInfoForPath(state, route, kind, sql, schema_hash, effective_qid, batch, bud);
 		return ExecuteDispatchInfoMaterialized(db, state, info, bud);
 	} catch (std::exception &ex) {
 		const string msg = ex.what();
+		const bool retryable_or_dl =
+		    (msg.find("MESH_DEADLINE") != string::npos) || IsRetryableMeshTransportError(msg);
+		const bool had_ambiguous_commit = is_tx_commit && retryable_or_dl;
 		if (msg.find("MESH_DEADLINE") != string::npos || !IsRetryableMeshTransportError(msg) || route.size() < 2) {
+			if (had_ambiguous_commit) {
+				throw InvalidInputException("MESH_COMMIT_UNKNOWN(%s): %s", dest_node, msg);
+			}
 			throw;
 		}
 		if (NowEpochMs() >= overall_deadline_ms) {
+			if (had_ambiguous_commit) {
+				throw InvalidInputException("MESH_COMMIT_UNKNOWN(%s): %s", dest_node, msg);
+			}
 			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 		}
 		// Auto-heal a dropped managed via_tunnel import tunnel once before failing over.
@@ -4861,13 +5005,21 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 							}
 						}
 						EvictTransportPoolPeer(state, next_hop);
-						const int64_t heal_bud = remaining_budget_ms();
+						const int64_t heal_bud = remaining_budget_ms(had_ambiguous_commit);
 						const auto healed_info = BuildRouteDispatchInfoForPath(state, route, kind, sql, schema_hash,
 						                                                       effective_qid, batch, heal_bud);
 						return ExecuteDispatchInfoMaterialized(db, state, healed_info, heal_bud);
 					} catch (std::exception &heal_ex) {
-						if (string(heal_ex.what()).find("MESH_DEADLINE") != string::npos ||
-						    NowEpochMs() >= overall_deadline_ms) {
+						const string heal_msg = heal_ex.what();
+						if (had_ambiguous_commit && is_explicit_owner_abort_outcome(heal_msg)) {
+							throw;
+						}
+						if (heal_msg.find("MESH_DEADLINE") != string::npos || NowEpochMs() >= overall_deadline_ms) {
+							if (had_ambiguous_commit) {
+								throw InvalidInputException(
+								    "MESH_COMMIT_UNKNOWN(%s): initial TX_COMMIT ambiguous (%s); heal retry failed (%s)",
+								    dest_node, msg, heal_msg);
+							}
 							throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 						}
 						// Fall through to standard failover path.
@@ -4880,18 +5032,30 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 		MarkLinkSuspect(db, state, route[1]);
 		const vector<string> alt = FindAlternativeRoute(state, dest_node, route);
 		if (alt.empty()) {
+			if (had_ambiguous_commit) {
+				throw InvalidInputException("MESH_COMMIT_UNKNOWN(%s): %s", dest_node, msg);
+			}
 			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, msg);
 		}
-		const int64_t alt_bud = remaining_budget_ms();
-		const auto alt_info =
-		    BuildRouteDispatchInfoForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, alt_bud);
 		try {
+			const int64_t alt_bud = remaining_budget_ms(had_ambiguous_commit);
+			const auto alt_info =
+			    BuildRouteDispatchInfoForPath(state, alt, kind, sql, schema_hash, effective_qid, batch, alt_bud);
 			return ExecuteDispatchInfoMaterialized(db, state, alt_info, alt_bud);
 		} catch (std::exception &alt_ex) {
-			if (string(alt_ex.what()).find("MESH_DEADLINE") != string::npos) {
-				throw InvalidInputException("%s", alt_ex.what());
+			const string alt_msg = alt_ex.what();
+			if (had_ambiguous_commit) {
+				if (is_explicit_owner_abort_outcome(alt_msg)) {
+					throw;
+				}
+				throw InvalidInputException(
+				    "MESH_COMMIT_UNKNOWN(%s): initial TX_COMMIT ambiguous (%s); alternate-route retry failed (%s)",
+				    dest_node, msg, alt_msg);
 			}
-			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, alt_ex.what());
+			if (alt_msg.find("MESH_DEADLINE") != string::npos) {
+				throw InvalidInputException("%s", alt_msg);
+			}
+			throw InvalidInputException("MESH_OWNER_UNREACHABLE(%s): %s", dest_node, alt_msg);
 		}
 	}
 }

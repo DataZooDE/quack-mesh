@@ -165,10 +165,12 @@ inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 
 /// Returns true iff `err` is a recognized remote mesh error where the direct pooled session to the
 /// immediate next hop is still healthy and should NOT be detached/recycled (includes
-/// `MESH_OWNER_UNREACHABLE`, where a relay reported an unreachable downstream hop while the direct
-/// relay link stays healthy, yet outer route failover may still try an alternate route).
+/// `MESH_OWNER_UNREACHABLE`, `MESH_LINK_DOWN`, and `MESH_NO_LINK`, where a relay reported an
+/// unreachable downstream hop while the direct relay link stays healthy, yet outer route failover
+/// may still try an alternate route).
 inline bool IsSlotPreservingRemoteMeshError(const std::string &err) {
-	return HasRecognizedDeterministicMeshTag(err) || err.find("MESH_OWNER_UNREACHABLE") != std::string::npos;
+	return HasRecognizedDeterministicMeshTag(err) || err.find("MESH_OWNER_UNREACHABLE") != std::string::npos ||
+	       err.find("MESH_LINK_DOWN") != std::string::npos || err.find("MESH_NO_LINK") != std::string::npos;
 }
 
 /// Pure retryable transport-error text matcher shared by `ClassifyPooledQuackError` and `IsRetryableMeshTransportError`.
@@ -370,6 +372,9 @@ struct PoolSlotRecord {
 	bool disable_ssl = true;
 	std::string token;
 	bool attached = false;
+	/// R3-8: Track incomplete DETACH/DROP SECRET cleanup separately from `attached` so a
+	/// timed-out retired slot still queues background cleanup on release instead of leaking.
+	bool needs_cleanup = false;
 	bool in_use = false;
 	bool unhealthy = false;
 	bool retired = false;
@@ -418,37 +423,47 @@ public:
 		slot->disable_ssl = disable_ssl;
 		slot->token = token;
 		slot->attached = true;
+		slot->needs_cleanup = true;
 		slot->unhealthy = false;
 	}
 
-	void MarkDetached(const std::shared_ptr<PoolSlotRecord> &slot) {
+	void MarkDetached(const std::shared_ptr<PoolSlotRecord> &slot, bool cleanup_completed = true) {
 		if (!slot) {
 			return;
 		}
 		std::lock_guard<std::mutex> guard(mu_);
 		slot->attached = false;
+		slot->needs_cleanup = !cleanup_completed;
 	}
 
 	/// Two-phase release: keeps `slot->in_use = true` while caller detaches an unhealthy/retired catalog
 	/// so no other thread can race onto the same catalog during `DETACH`.
-	bool PrepareRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool mark_unhealthy) {
+	bool PrepareRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool mark_unhealthy,
+	                    bool *is_retired_out = nullptr) {
 		if (!slot) {
+			if (is_retired_out) {
+				*is_retired_out = false;
+			}
 			return false;
 		}
 		std::lock_guard<std::mutex> guard(mu_);
 		if (mark_unhealthy) {
 			slot->unhealthy = true;
 		}
-		return (slot->unhealthy || slot->retired) && slot->attached;
+		if (is_retired_out) {
+			*is_retired_out = slot->retired;
+		}
+		return (slot->unhealthy || slot->retired) && (slot->attached || slot->needs_cleanup);
 	}
 
-	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached) {
+	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached, bool cleanup_completed = true) {
 		if (!slot) {
 			return;
 		}
 		std::lock_guard<std::mutex> guard(mu_);
 		if (detached) {
 			slot->attached = false;
+			slot->needs_cleanup = !cleanup_completed;
 		}
 		if (slot->in_use) {
 			slot->in_use = false;
@@ -459,7 +474,7 @@ public:
 	}
 
 	/// Retires all slots for `peer_id` and bumps its monotonic generation counter (L3).
-	/// Returns idle attached slots to detach immediately; in-use slots stay marked `retired`
+	/// Returns idle attached/dirty slots to detach immediately; in-use slots stay marked `retired`
 	/// and detach themselves in `PrepareRelease`.
 	std::vector<std::shared_ptr<PoolSlotRecord>> EvictPeer(const std::string &peer_id) {
 		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
@@ -471,7 +486,7 @@ public:
 		}
 		for (auto &s : it->second) {
 			s->retired = true;
-			if (!s->in_use && s->attached) {
+			if (!s->in_use && (s->attached || s->needs_cleanup)) {
 				to_detach.push_back(s);
 			}
 		}
@@ -479,7 +494,7 @@ public:
 		return to_detach;
 	}
 
-	/// Retires all slots across all peers and refuses future acquires. Returns idle attached slots to detach.
+	/// Retires all slots across all peers and refuses future acquires. Returns idle attached/dirty slots to detach.
 	std::vector<std::shared_ptr<PoolSlotRecord>> Shutdown() {
 		std::vector<std::shared_ptr<PoolSlotRecord>> to_detach;
 		std::lock_guard<std::mutex> guard(mu_);
@@ -488,7 +503,7 @@ public:
 			++peer_generations_[kv.first];
 			for (auto &s : kv.second) {
 				s->retired = true;
-				if (!s->in_use && s->attached) {
+				if (!s->in_use && (s->attached || s->needs_cleanup)) {
 					to_detach.push_back(s);
 				}
 			}
@@ -567,7 +582,7 @@ private:
 				s->unhealthy = false;
 				++active_leases_;
 				out.slot = s;
-				out.needs_detach_before_attach = s->attached;
+				out.needs_detach_before_attach = s->attached || s->needs_cleanup;
 				out.needs_attach = true;
 				return true;
 			}

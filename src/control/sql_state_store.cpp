@@ -1529,10 +1529,10 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 	}
 
 	for (const auto &rev : revs_to_persist) {
-		EvictTransportPoolPeer(state, rev.revoked_node_id);
 		DeleteLinkRow(db, state, rev.revoked_node_id);
 		PersistRevocationRow(db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms, rev.reason,
 		                     rev.issuer_id.empty() ? state.node_id : rev.issuer_id, rev.issuer_sig);
+		EvictTransportPoolPeer(state, rev.revoked_node_id);
 	}
 	for (const auto &rec : to_persist) {
 		PersistLsaRow(db, state, rec);

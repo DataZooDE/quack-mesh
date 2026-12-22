@@ -581,9 +581,10 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 			if (gs.stream->HasError()) {
 				const string stream_err = gs.stream->GetError();
 				gs.deadline_watchdog.Reset();
-				if (IsRetryableMeshTransportError(stream_err) ||
-				    stream_err.find("Transferred a partial file") != string::npos ||
-				    stream_err.find("IO Error") != string::npos) {
+				if (!quack_mesh::IsSlotPreservingRemoteMeshError(stream_err) &&
+				    (IsRetryableMeshTransportError(stream_err) ||
+				     stream_err.find("Transferred a partial file") != string::npos ||
+				     stream_err.find("IO Error") != string::npos)) {
 					MarkPooledLeaseUnhealthy(gs.pool_lease);
 				}
 				gs.stream.reset();
@@ -598,9 +599,10 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 			    gs.deadline_watchdog.Triggered() || (gs.deadline_ms > 0 && NowEpochMs() >= gs.deadline_ms);
 			gs.deadline_watchdog.Reset();
 			const string ex_msg = ex.what();
-			if (hit_deadline || IsRetryableMeshTransportError(ex_msg) ||
-			    ex_msg.find("Transferred a partial file") != string::npos ||
-			    ex_msg.find("IO Error") != string::npos) {
+			if (hit_deadline || (!quack_mesh::IsSlotPreservingRemoteMeshError(ex_msg) &&
+			                     (IsRetryableMeshTransportError(ex_msg) ||
+			                      ex_msg.find("Transferred a partial file") != string::npos ||
+			                      ex_msg.find("IO Error") != string::npos))) {
 				MarkPooledLeaseUnhealthy(gs.pool_lease);
 			}
 			gs.stream.reset();
@@ -779,8 +781,9 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 			}
 			gs.deadline_watchdog.Reset();
 			const string msg = SanitizeMeshError(ex.what());
-			if (IsRetryableMeshTransportError(msg) || msg.find("Transferred a partial file") != string::npos ||
-			    msg.find("IO Error") != string::npos) {
+			if (!quack_mesh::IsSlotPreservingRemoteMeshError(msg) &&
+			    (IsRetryableMeshTransportError(msg) || msg.find("Transferred a partial file") != string::npos ||
+			     msg.find("IO Error") != string::npos)) {
 				MarkPooledLeaseUnhealthy(gs.pool_lease);
 			}
 			gs.stream.reset();
@@ -1487,6 +1490,10 @@ bool IsDeterministicTxBeginRejection(const string &msg) {
 }
 
 bool IsAmbiguousCommitError(const string &msg) {
+	// R3-3: Explicit MESH_COMMIT_UNKNOWN always takes precedence over any wrapped tags.
+	if (msg.find("MESH_COMMIT_UNKNOWN") != string::npos) {
+		return true;
+	}
 	// L10: Fail closed to MESH_COMMIT_UNKNOWN unless the error is a deterministic,
 	// structured owner rejection proving COMMIT did not apply.
 	if (msg.find("MESH_WRITE_ERROR") != string::npos || msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||

@@ -315,20 +315,25 @@ public:
 		JoinBackgroundDetaches();
 	}
 
-	void DetachSlot(const std::shared_ptr<DuckDB> &db, const std::shared_ptr<quack_mesh::PoolSlotRecord> &slot,
+	bool DetachSlot(const std::shared_ptr<DuckDB> &db, const std::shared_ptr<quack_mesh::PoolSlotRecord> &slot,
 	                MeshInstanceState *state = nullptr, int64_t deadline_ms = 0) {
 		if (!slot) {
-			return;
+			return true;
 		}
-		if (db) {
-			// H4 + L3: Per-slot mutex isolates DETACH I/O and bounds it to the caller's remaining deadline.
+		bool cleanup_completed = false;
+		if (!db) {
+			cleanup_completed = true;
+		} else {
+			// H4 + L3 + R3-8: Per-slot mutex isolates DETACH I/O and bounds it to the caller's remaining
+			// deadline, tracking whether DETACH + DROP SECRET actually completed so timed-out retired slots
+			// still queue background cleanup on release instead of leaking catalogs/secrets.
 			std::lock_guard<std::mutex> ddl_guard(slot->ddl_mu);
 			int64_t timeout_ms = 2000;
 			if (deadline_ms > 0) {
 				const int64_t rem_ms = deadline_ms - NowEpochMs();
 				if (rem_ms <= 0) {
-					slots_.MarkDetached(slot);
-					return;
+					slots_.MarkDetached(slot, /*cleanup_completed=*/false);
+					return false;
 				}
 				timeout_ms = std::clamp<int64_t>(rem_ms, 50, 2000);
 			}
@@ -338,18 +343,25 @@ public:
 				if (state && deadline_ms > 0) {
 					const int64_t eff_deadline = std::min<int64_t>(deadline_ms, NowEpochMs() + timeout_ms);
 					ScopedDeadlineWatchdog wd(*state, &c, eff_deadline);
-					c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
-					if (!wd.Triggered()) {
-						c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+					auto d_res = c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
+					if (!wd.Triggered() && d_res && !d_res->HasError()) {
+						auto s_res = c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+						if (!wd.Triggered() && s_res && !s_res->HasError()) {
+							cleanup_completed = true;
+						}
 					}
 				} else {
-					c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
-					c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+					auto d_res = c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
+					auto s_res = c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+					if (d_res && !d_res->HasError() && s_res && !s_res->HasError()) {
+						cleanup_completed = true;
+					}
 				}
 			} catch (...) {
 			}
 		}
-		slots_.MarkDetached(slot);
+		slots_.MarkDetached(slot, cleanup_completed);
+		return cleanup_completed;
 	}
 
 	bool AttachSlot(MeshInstanceState &state, const std::shared_ptr<DuckDB> &db,
@@ -377,7 +389,8 @@ public:
 			    QuoteMeshSqlIdentifier(slot->secret_name), SqlQuote(token), SqlQuote(uri));
 			auto sec_res = c.Query(sec_sql);
 			if (sec_res->HasError() || wd.Triggered()) {
-				c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				auto s_drop = c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				slots_.MarkDetached(slot, s_drop && !s_drop->HasError() && !wd.Triggered());
 				return false;
 			}
 
@@ -387,55 +400,36 @@ public:
 			    disable_ssl ? "true" : "false");
 			auto att_res = c.Query(att_sql);
 			if (att_res->HasError() || wd.Triggered()) {
-				c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
-				c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				auto d_res = c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
+				auto s_res = c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				const bool cleaned =
+				    d_res && !d_res->HasError() && s_res && !s_res->HasError() && !wd.Triggered();
+				slots_.MarkDetached(slot, cleaned);
 				return false;
 			}
 			slots_.MarkAttached(slot, uri, disable_ssl, token);
 			return true;
 		} catch (...) {
+			bool cleaned = false;
 			try {
 				Connection c(*db);
-				c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
-				c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				auto d_res = c.Query("DETACH IF EXISTS " + QuoteMeshSqlIdentifier(slot->catalog_name));
+				auto s_res = c.Query("DROP SECRET IF EXISTS " + QuoteMeshSqlIdentifier(slot->secret_name));
+				cleaned = d_res && !d_res->HasError() && s_res && !s_res->HasError();
 			} catch (...) {
 			}
+			slots_.MarkDetached(slot, cleaned);
 			return false;
 		}
 	}
 
-	void ReleaseLease(const std::shared_ptr<DuckDB> &db, const std::shared_ptr<quack_mesh::PoolSlotRecord> &slot,
-	                  bool mark_unhealthy) {
-		const bool must_detach = slots_.PrepareRelease(slot, mark_unhealthy);
-		if (must_detach) {
-			DetachSlot(db, slot);
-		}
-		slots_.CompleteRelease(slot, must_detach);
-	}
-
-	void EvictPeer(const string &peer_id) {
-		attach_backoff_.ClearPeer(peer_id);
-		auto idle_slots = slots_.EvictPeer(peer_id);
-		if (idle_slots.empty()) {
+	void DetachSlotsAsyncOrSync(const std::shared_ptr<DuckDB> &db,
+	                            std::vector<std::shared_ptr<quack_mesh::PoolSlotRecord>> slots_to_detach) {
+		if (!db || slots_to_detach.empty()) {
 			return;
 		}
-		for (const auto &slot : idle_slots) {
-			slots_.MarkDetached(slot);
-		}
-		std::shared_ptr<DuckDB> db;
-		{
-			std::lock_guard<std::mutex> guard(init_mu_);
-			db = pool_db_;
-		}
-		if (!db) {
-			return;
-		}
-		// L3: Offload evicted slot DETACH/DROP SECRET I/O to a background thread so callers
-		// (e.g. gossip thread or control RPCs) never stall behind slow/blackholed peers.
-		// Captured state is self-contained (shared_ptr<DuckDB> + idle_slots); Shutdown() joins cleanly.
-		auto done = std::make_shared<std::atomic<bool>>(false);
-		std::thread th([db = std::move(db), idle_slots = std::move(idle_slots), done]() {
-			for (const auto &slot : idle_slots) {
+		auto run_detach_batch = [db, slots_to_detach]() {
+			for (const auto &slot : slots_to_detach) {
 				if (!slot) {
 					continue;
 				}
@@ -448,26 +442,77 @@ public:
 				} catch (...) {
 				}
 			}
-			done->store(true, std::memory_order_release);
-		});
-		std::vector<std::thread> finished;
-		{
-			std::lock_guard<std::mutex> guard(bg_detach_mu_);
-			for (auto it = bg_detaches_.begin(); it != bg_detaches_.end();) {
-				if (it->done->load(std::memory_order_acquire)) {
-					finished.push_back(std::move(it->th));
-					it = bg_detaches_.erase(it);
-				} else {
-					++it;
+		};
+		if (shutdown_flag_.load(std::memory_order_acquire)) {
+			run_detach_batch();
+			return;
+		}
+		// R3-7: Catch std::system_error / thread creation failure and fall back to synchronous detach
+		// so peer eviction/revocation cleanup can never throw and abort caller persistence!
+		try {
+			auto done = std::make_shared<std::atomic<bool>>(false);
+			// Copy (do not move) run_detach_batch so the catch fallback still owns db & slots_to_detach
+			// if std::thread construction throws std::system_error.
+			std::thread th([run_detach_batch, done]() {
+				run_detach_batch();
+				done->store(true, std::memory_order_release);
+			});
+			std::vector<std::thread> finished;
+			{
+				std::lock_guard<std::mutex> guard(bg_detach_mu_);
+				for (auto it = bg_detaches_.begin(); it != bg_detaches_.end();) {
+					if (it->done->load(std::memory_order_acquire)) {
+						finished.push_back(std::move(it->th));
+						it = bg_detaches_.erase(it);
+					} else {
+						++it;
+					}
+				}
+				bg_detaches_.push_back(BgDetachTask{std::move(th), std::move(done)});
+			}
+			for (auto &t : finished) {
+				if (t.joinable()) {
+					t.join();
 				}
 			}
-			bg_detaches_.push_back(BgDetachTask{std::move(th), std::move(done)});
+		} catch (...) {
+			run_detach_batch();
 		}
-		for (auto &t : finished) {
-			if (t.joinable()) {
-				t.join();
-			}
+	}
+
+	void ReleaseLease(const std::shared_ptr<DuckDB> &db, const std::shared_ptr<quack_mesh::PoolSlotRecord> &slot,
+	                  bool mark_unhealthy) {
+		bool is_retired = false;
+		const bool must_detach = slots_.PrepareRelease(slot, mark_unhealthy, &is_retired);
+		if (must_detach && is_retired) {
+			// R3-8: Retired slot (including one whose earlier bounded DetachSlot timed out) queues
+			// cleanup on the background detach path so catalogs/secrets never leak until mesh_down!
+			slots_.CompleteRelease(slot, /*detached=*/true, /*cleanup_completed=*/true);
+			DetachSlotsAsyncOrSync(db, {slot});
+			return;
 		}
+		bool cleanup_completed = true;
+		if (must_detach) {
+			cleanup_completed = DetachSlot(db, slot);
+		}
+		slots_.CompleteRelease(slot, must_detach, cleanup_completed);
+	}
+
+	void EvictPeer(const string &peer_id) {
+		attach_backoff_.ClearPeer(peer_id);
+		auto idle_slots = slots_.EvictPeer(peer_id);
+		if (idle_slots.empty()) {
+			return;
+		}
+		for (const auto &slot : idle_slots) {
+			slots_.MarkDetached(slot, /*cleanup_completed=*/true);
+		}
+		std::shared_ptr<DuckDB> db;
+		{
+			std::lock_guard<std::mutex> guard(init_mu_);
+			db = pool_db_;
+		}
+		DetachSlotsAsyncOrSync(db, std::move(idle_slots));
 	}
 
 	void Shutdown() {

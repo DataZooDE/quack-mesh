@@ -155,6 +155,20 @@ TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, sessi
 	REQUIRE(IsRetryableTransportErrorText(relay_unreachable));
 	REQUIRE(IsRetryableTransportErrorText("MESH_OWNER_UNREACHABLE: no route to dest"));
 
+	// R3-6: Relay MESH_LINK_DOWN / MESH_NO_LINK also preserve the healthy relay slot while remaining
+	// retryable for outer route failover.
+	const std::string relay_link_down = "MESH_LINK_DOWN(relay->owner): IO Error: Connection refused";
+	REQUIRE_FALSE(HasRecognizedDeterministicMeshTag(relay_link_down));
+	REQUIRE(IsSlotPreservingRemoteMeshError(relay_link_down));
+	REQUIRE(ClassifyPooledQuackError(relay_link_down, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+	REQUIRE(IsRetryableTransportErrorText(relay_link_down));
+
+	const std::string relay_no_link = "MESH_NO_LINK: no active link from 'relay' to 'owner'";
+	REQUIRE_FALSE(HasRecognizedDeterministicMeshTag(relay_no_link));
+	REQUIRE(IsSlotPreservingRemoteMeshError(relay_no_link));
+	REQUIRE(ClassifyPooledQuackError(relay_no_link, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+	REQUIRE(IsRetryableTransportErrorText(relay_no_link));
+
 	// H3: Session-fatal quack errors classify as StaleSession
 	const std::string invalidated_db =
 	    "IO Error: Remote server invalidated its database, so this attached database is gone with it. Please DETACH and ATTACH again.";
@@ -348,6 +362,67 @@ TEST_CASE("PeerSlotTable enforces sequential reuse, capacity fallback, generatio
 	table.MarkDetached(fresh_gen.slot);
 	table.CompleteRelease(fresh_gen.slot, /*detached=*/true);
 	REQUIRE(table.ActiveLeaseCount() == 0);
+}
+
+TEST_CASE("PeerSlotTable retains needs_cleanup across bounded detach timeouts and retired releases (R3-8)",
+          "[transport_pool][slots][r3]") {
+	PeerSlotTable table;
+
+	// 1. Timed-out detach while in_use followed by EvictPeer: PrepareRelease MUST still request cleanup
+	//    and report is_retired == true so ReleaseLease queues background cleanup instead of leaking.
+	AcquiredSlot a1;
+	REQUIRE(table.Acquire("p1", "quack:127.0.0.1:9001", true, "tok1", 2, a1));
+	table.MarkAttached(a1.slot, "quack:127.0.0.1:9001", true, "tok1");
+	REQUIRE(a1.slot->needs_cleanup);
+
+	// Simulate bounded DetachSlot timing out before DETACH / DROP SECRET completed.
+	table.MarkDetached(a1.slot, /*cleanup_completed=*/false);
+	REQUIRE_FALSE(a1.slot->attached);
+	REQUIRE(a1.slot->needs_cleanup);
+
+	// Concurrent EvictPeer retires the in-use slot without detaching it yet.
+	auto evicted_while_in_use = table.EvictPeer("p1");
+	REQUIRE(evicted_while_in_use.empty());
+
+	bool is_retired = false;
+	REQUIRE(table.PrepareRelease(a1.slot, /*mark_unhealthy=*/false, &is_retired));
+	REQUIRE(is_retired);
+	table.CompleteRelease(a1.slot, /*detached=*/true, /*cleanup_completed=*/true);
+	REQUIRE_FALSE(a1.slot->needs_cleanup);
+	REQUIRE(table.ActiveLeaseCount() == 0);
+
+	// 2. Non-retired slot whose unhealthy release detach did not finish retains needs_cleanup:
+	//    next Acquire sees needs_detach_before_attach == true, and EvictPeer/Shutdown collect it when idle.
+	AcquiredSlot a2;
+	REQUIRE(table.Acquire("p2", "quack:127.0.0.1:9002", true, "tok2", 2, a2));
+	table.MarkAttached(a2.slot, "quack:127.0.0.1:9002", true, "tok2");
+	REQUIRE(table.PrepareRelease(a2.slot, /*mark_unhealthy=*/true, &is_retired));
+	REQUIRE_FALSE(is_retired);
+	table.MarkDetached(a2.slot, /*cleanup_completed=*/false);
+	table.CompleteRelease(a2.slot, /*detached=*/true, /*cleanup_completed=*/false);
+	REQUIRE_FALSE(a2.slot->attached);
+	REQUIRE(a2.slot->needs_cleanup);
+
+	AcquiredSlot reuse_dirty;
+	REQUIRE(table.Acquire("p2", "quack:127.0.0.1:9002", true, "tok2", 2, reuse_dirty));
+	REQUIRE(reuse_dirty.needs_detach_before_attach);
+	REQUIRE(reuse_dirty.needs_attach);
+	table.CompleteRelease(reuse_dirty.slot, /*detached=*/false);
+	REQUIRE(reuse_dirty.slot->needs_cleanup);
+
+	auto evicted_dirty = table.EvictPeer("p2");
+	REQUIRE(evicted_dirty.size() == 1);
+	REQUIRE(evicted_dirty[0]->catalog_name == reuse_dirty.slot->catalog_name);
+
+	// 3. Shutdown also collects idle unattached slots with needs_cleanup == true.
+	AcquiredSlot a3;
+	REQUIRE(table.Acquire("p3", "quack:127.0.0.1:9003", true, "tok3", 2, a3));
+	table.MarkAttached(a3.slot, "quack:127.0.0.1:9003", true, "tok3");
+	table.MarkDetached(a3.slot, /*cleanup_completed=*/false);
+	table.CompleteRelease(a3.slot, /*detached=*/true, /*cleanup_completed=*/false);
+	auto shutdown_dirty = table.Shutdown();
+	REQUIRE(shutdown_dirty.size() == 1);
+	REQUIRE(shutdown_dirty[0]->catalog_name == a3.slot->catalog_name);
 }
 
 TEST_CASE("PeerSlotTable guarantees exclusive slot ownership under 8-thread contention (zero superseded races)",
@@ -648,27 +723,54 @@ TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)"
 		REQUIRE(duckdb::GetTransportPoolAttachedSlotCount(state, "peer_x") == 0);
 	}
 
-	// H2: enable_external_access = false declines pooling before creating any pool entry.
+	// M2 + R3-9: Run BEFORE disabling enable_external_access so post-mesh_down rejection is strictly
+	// exercised by mesh_down() itself (non-vacuous!). First prove valid live submit creates the pool
+	// entry (`HasActiveTransportPool == true`), then verify `mesh_down()` tears it down and subsequent
+	// submits with `enable_external_access = true` never recreate it.
 	{
-		REQUIRE_FALSE(conn.Query("SET enable_external_access = false")->HasError());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
 		duckdb::PooledTransportResult out;
 		std::string err;
+		// Valid live link credentials pass all guards and register the pool entry before offline EnsurePoolDb/ATTACH.
+		(void)duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_issuer", "quack:127.0.0.1:19603", true,
+		                                        "out_i", "SELECT 1", 500, 4, out, err);
+		REQUIRE(duckdb::HasActiveTransportPool(state));
+
+		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+
+		err.clear();
 		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_issuer", "quack:127.0.0.1:19603",
 		                                                true, "out_i", "SELECT 1", 500, 4, out, err));
 		REQUIRE(err.empty());
 		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
 	}
 
-	// M2: mesh_down clears initialized BEFORE pool teardown; post-mesh_down submit never recreates pool.
+	// H2: enable_external_access = false declines pooling before creating any pool entry (independent DB instance).
 	{
-		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
-		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+		duckdb::DBConfig h2_cfg;
+		h2_cfg.SetOptionByName("allow_persistent_secrets", duckdb::Value::BOOLEAN(false));
+		duckdb::DuckDB h2_db(nullptr, &h2_cfg);
+		LoadMeshExtensionForTest(h2_db);
+		duckdb::Connection h2_conn(h2_db);
+		REQUIRE_FALSE(h2_conn.Query("CALL mesh_up(node_id := 'pool_h2_node', listen := '', "
+		                            "advertise := 'quack:127.0.0.1:19611', pull_interval := INTERVAL 0 SECOND)")
+		                  ->HasError());
+		REQUIRE_FALSE(h2_conn.Query("CALL mesh_link_add('peer_h2', 'quack:127.0.0.1:19612', "
+		                            "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', "
+		                            "inbound_token := 'in_h2', outbound_token := 'out_h2')")
+		                  ->HasError());
+		auto &h2_state = duckdb::GetMeshState(*h2_db.instance);
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(h2_state));
+
+		REQUIRE_FALSE(h2_conn.Query("SET enable_external_access = false")->HasError());
 		duckdb::PooledTransportResult out;
 		std::string err;
-		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_issuer", "quack:127.0.0.1:19603",
-		                                                true, "out_i", "SELECT 1", 500, 4, out, err));
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*h2_db.instance, h2_state, "peer_h2", "quack:127.0.0.1:19612",
+		                                                true, "out_h2", "SELECT 1", 500, 4, out, err));
 		REQUIRE(err.empty());
-		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(h2_state));
+		REQUIRE_FALSE(h2_conn.Query("CALL mesh_down()")->HasError());
 	}
 }
 

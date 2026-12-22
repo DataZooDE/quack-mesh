@@ -2091,9 +2091,9 @@ unique_ptr<GlobalTableFunctionState> MeshLinkDropInit(ClientContext &context, Ta
 	if (drop_tunnel_id >= 0) {
 		CloseManagedTunnel(*context.db, state, drop_tunnel_id);
 	}
-	EvictTransportPoolPeer(state, peer_id);
 	DeletePeerSecrets(context, state, peer_id);
 	DeleteLinkRow(*context.db, state, peer_id);
+	EvictTransportPoolPeer(state, peer_id);
 	PublishSelfLsa(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
@@ -2171,10 +2171,10 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	if (revoke_tunnel_id >= 0) {
 		CloseManagedTunnel(*context.db, state, revoke_tunnel_id);
 	}
-	EvictTransportPoolPeer(state, target_id);
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);
 	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);
+	EvictTransportPoolPeer(state, target_id);
 	PublishSelfLsa(*context.db, state);
 
 	auto gs = make_uniq<VectorRowsGlobalState>();
