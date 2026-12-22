@@ -124,6 +124,7 @@ inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 	    "MESH_MULTI_NODE_WRITE",
 	    "MESH_SCHEMA_CHANGED",
 	    "MESH_TX_NOT_FOUND",
+	    "MESH_TX_BUSY",
 	    "MESH_TX_ABORTED",
 	    "MESH_TX_EXPIRED",
 	    "MESH_TX_MANIFEST_MISMATCH",

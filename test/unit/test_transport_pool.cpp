@@ -108,6 +108,7 @@ TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, sessi
 	    "MESH_MULTI_NODE_WRITE: second remote node",
 	    "MESH_SCHEMA_CHANGED: schema mismatch",
 	    "MESH_TX_NOT_FOUND: transaction does not exist",
+	    "MESH_TX_BUSY: stream revoked by concurrent tx op",
 	    "MESH_TX_ABORTED: aborted",
 	    "MESH_TX_EXPIRED: lease expired",
 	    "MESH_TX_MANIFEST_MISMATCH: hash mismatch",
@@ -436,6 +437,7 @@ TEST_CASE("Quack streaming auto-tuning defaults match Feature A specification", 
 
 #if defined(QUACK_MESH_WITH_DUCKDB_POOL_TESTS)
 
+#include "core_functions_extension.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
@@ -490,9 +492,8 @@ void RegisterSyntheticQuackSecretType(duckdb::DatabaseInstance &db) {
 }
 
 void LoadMeshExtensionForTest(duckdb::DuckDB &db) {
-	duckdb::ExtensionLoader loader(*db.instance, "quack_mesh");
-	duckdb::QuackMeshExtension ext;
-	ext.Load(loader);
+	db.LoadStaticExtension<duckdb::CoreFunctionsExtension>();
+	db.LoadStaticExtension<duckdb::QuackMeshExtension>();
 }
 
 } // namespace

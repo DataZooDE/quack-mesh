@@ -107,7 +107,9 @@ if(QUACK_MESH_BUILD_TESTS)
         if(EXISTS "${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/core_functions/include/core_functions_extension.hpp")
             add_executable(quack_mesh_host_tests
                 test/host/test_mesh_host.cpp
+                test/unit/test_transport_pool.cpp
             )
+            target_compile_definitions(quack_mesh_host_tests PRIVATE QUACK_MESH_WITH_DUCKDB_POOL_TESTS)
             target_include_directories(quack_mesh_host_tests PRIVATE
                 "${CMAKE_CURRENT_LIST_DIR}/src/include"
                 "${CMAKE_CURRENT_LIST_DIR}/duckdb/extension/core_functions/include"
