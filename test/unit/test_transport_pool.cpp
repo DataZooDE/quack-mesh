@@ -99,6 +99,7 @@ TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, sessi
 
 	// All recognized deterministic MESH_* tags always classify as Deterministic even if they contain transport words
 	const std::vector<std::string> deterministic_msgs = {
+	    "MESH_QUERY_ERROR: Table foo does not exist (IO Error)",
 	    "MESH_WRITE_ERROR: Table foo does not exist",
 	    "MESH_AUTHZ_DENIED: Authorization failed for table",
 	    "MESH_AUTHN_FAILED: token invalid",
@@ -107,24 +108,51 @@ TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, sessi
 	    "MESH_MULTI_NODE_WRITE: second remote node",
 	    "MESH_SCHEMA_CHANGED: schema mismatch",
 	    "MESH_TX_NOT_FOUND: transaction does not exist",
-	    "MESH_TX_CONFLICT: write-write conflict",
 	    "MESH_TX_ABORTED: aborted",
 	    "MESH_TX_EXPIRED: lease expired",
 	    "MESH_TX_MANIFEST_MISMATCH: hash mismatch",
 	    "MESH_COMMIT_UNKNOWN: commit outcome uncertain",
 	    "MESH_OVERLOADED: max active txs reached",
 	    "MESH_NOT_READY: node not initialized",
-	    "MESH_INVALID_ENVELOPE: bad envelope",
-	    "MESH_LOOP_DETECTED: routing loop",
-	    "MESH_UNTRUSTED_ORIGIN: origin not trusted",
+	    "MESH_BAD_SIGNATURE: invalid ed25519 signature",
+	    "MESH_MALFORMED: bad envelope",
+	    "MESH_MISROUTED: wrong hop",
+	    "MESH_LOOP: routing loop",
+	    "MESH_TTL_EXCEEDED: max hops exceeded",
+	    "MESH_STREAM_ABORTED: mid-stream IO Error",
+	    "MESH_PAYLOAD_TOO_LARGE: envelope exceeded limit",
+	    "MESH_UNSUPPORTED_KIND: unsupported rpc",
+	    "MESH_PAIR_INVALID: invalid invite",
+	    "MESH_PAIR_EXPIRED: invite expired",
+	    "MESH_PAIR_EXHAUSTED: invite exhausted",
+	    "MESH_PAIR_CONFLICT: invite conflict",
+	    "MESH_PAIR_REJECTED: pairing rejected",
+	    "MESH_PAIR_UNKNOWN: unknown pending peer",
+	    "MESH_UNSUPPORTED_RETURNING: returning not supported",
+	    "MESH_UNSUPPORTED_MERGE: merge not supported",
+	    "MESH_TLS_CONFIG_MISSING: missing cert",
+	    "MESH_DNS_AUTH_REQUIRED: missing trust config",
+	    "MESH_TUNNEL_EXTENSION_MISSING: extension not loaded",
+	    "MESH_VIZ_EXTENSION_MISSING: extension not loaded",
+	    "MESH_UNKNOWN_NODE: peer not found",
 	    "Constraint Error: Duplicate key",
 	};
 	for (const auto &msg : deterministic_msgs) {
 		INFO("Checking deterministic error: " << msg);
 		REQUIRE(HasRecognizedDeterministicMeshTag(msg));
+		REQUIRE(IsSlotPreservingRemoteMeshError(msg));
 		REQUIRE(ClassifyPooledQuackError(msg, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
 		REQUIRE_FALSE(IsRetryableTransportErrorText(msg));
 	}
+
+	// L2 (F6): MESH_OWNER_UNREACHABLE from a relay keeps the healthy relay slot (Deterministic +
+	// IsSlotPreservingRemoteMeshError) while still allowing outer route failover (IsRetryableTransportErrorText).
+	const std::string relay_unreachable = "MESH_OWNER_UNREACHABLE(plant_17): IO Error: Could not connect";
+	REQUIRE_FALSE(HasRecognizedDeterministicMeshTag(relay_unreachable));
+	REQUIRE(IsSlotPreservingRemoteMeshError(relay_unreachable));
+	REQUIRE(ClassifyPooledQuackError(relay_unreachable, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+	REQUIRE(IsRetryableTransportErrorText(relay_unreachable));
+	REQUIRE(IsRetryableTransportErrorText("MESH_OWNER_UNREACHABLE: no route to dest"));
 
 	// H3: Session-fatal quack errors classify as StaleSession
 	const std::string invalidated_db =
@@ -405,3 +433,242 @@ TEST_CASE("Quack streaming auto-tuning defaults match Feature A specification", 
 	REQUIRE(kQuackStreamingTuningSpecs[3].factory_default == 0ULL);
 	REQUIRE(kQuackStreamingTuningSpecs[3].tuned_value == 2ULL);
 }
+
+#if defined(QUACK_MESH_WITH_DUCKDB_POOL_TESTS)
+
+#include "duckdb/main/database.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "quack_mesh/crypto_ed25519.hpp"
+#include "quack_mesh/mesh_host.hpp"
+#include "quack_mesh/mesh_state.hpp"
+#include "quack_mesh_extension.hpp"
+
+#include <nlohmann/json.hpp>
+
+namespace {
+
+bool FetchSingleBool(duckdb::unique_ptr<duckdb::QueryResult> res) {
+	REQUIRE(res != nullptr);
+	REQUIRE_FALSE(res->HasError());
+	auto chunk = res->Fetch();
+	REQUIRE(chunk != nullptr);
+	REQUIRE(chunk->size() == 1);
+	return chunk->GetValue(0, 0).GetValue<bool>();
+}
+
+duckdb::unique_ptr<duckdb::BaseSecret> CreateTestQuackSecret(duckdb::ClientContext &,
+                                                             duckdb::CreateSecretInput &input) {
+	auto sec = duckdb::make_uniq<duckdb::KeyValueSecret>(input.scope, input.type, input.provider, input.name);
+	for (const auto &kv : input.options) {
+		sec->secret_map[duckdb::Identifier(kv.first)] = kv.second;
+	}
+	return std::move(sec);
+}
+
+void RegisterSyntheticQuackSecretType(duckdb::DatabaseInstance &db) {
+	auto &sm = duckdb::SecretManager::Get(db);
+	duckdb::SecretType st;
+	st.name = "quack";
+	st.deserializer = duckdb::KeyValueSecret::Deserialize<duckdb::KeyValueSecret>;
+	st.default_provider = "config";
+	try {
+		sm.RegisterSecretType(st);
+	} catch (...) {
+	}
+	duckdb::CreateSecretFunction fn;
+	fn.secret_type = "quack";
+	fn.provider = "config";
+	fn.function = CreateTestQuackSecret;
+	fn.named_parameters["token"] = duckdb::LogicalType::VARCHAR;
+	fn.named_parameters["ssl_fingerprint"] = duckdb::LogicalType::VARCHAR;
+	fn.named_parameters["extra_http_headers"] = duckdb::LogicalType::VARCHAR;
+	try {
+		sm.RegisterSecretFunction(std::move(fn), duckdb::OnCreateConflict::IGNORE_ON_CONFLICT);
+	} catch (...) {
+	}
+}
+
+void LoadMeshExtensionForTest(duckdb::DuckDB &db) {
+	duckdb::ExtensionLoader loader(*db.instance, "quack_mesh");
+	duckdb::QuackMeshExtension ext;
+	ext.Load(loader);
+}
+
+} // namespace
+
+TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)", "[transport_pool][duckdb]") {
+	duckdb::DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", duckdb::Value::BOOLEAN(false));
+	duckdb::DuckDB db(nullptr, &cfg);
+	LoadMeshExtensionForTest(db);
+	RegisterSyntheticQuackSecretType(*db.instance);
+
+	duckdb::Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'pool_policy_node', listen := '', "
+	                         "advertise := 'quack:127.0.0.1:19601', pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_x', 'quack:127.0.0.1:19602', "
+	                         "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', "
+	                         "inbound_token := 'in_x', outbound_token := 'out_x_v1')")
+	                  ->HasError());
+
+	auto &state = duckdb::GetMeshState(*db.instance);
+	REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+
+	// M1: Runtime-committed scoped `quack` secret with `ssl_fingerprint` MUST be visible to
+	// OwnerHasCustomTlsOrSecretPolicy even while another connection holds an open transaction
+	// on the system catalog, declining pooling before creating a pool entry.
+	{
+		duckdb::Connection blocker(db);
+		REQUIRE_FALSE(blocker.Query("BEGIN")->HasError());
+		REQUIRE_FALSE(blocker.Query("SELECT count(*) FROM duckdb_secrets()")->HasError());
+
+		REQUIRE_FALSE(conn.Query("CREATE SECRET custom_fp (TYPE quack, TOKEN 'out_x_v1', "
+		                         "SSL_FINGERPRINT 'sha256:deadbeef', SCOPE 'quack:127.0.0.1:19602')")
+		                  ->HasError());
+
+		duckdb::PooledTransportResult out;
+		std::string err;
+		const bool ok = duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19602", true,
+		                                                  "out_x_v1", "SELECT 1", 500, 4, out, err);
+		REQUIRE_FALSE(ok);
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+
+		REQUIRE_FALSE(conn.Query("DROP SECRET custom_fp")->HasError());
+
+		// Also verify `extra_http_headers` triggers decline while blocker txn is still open.
+		REQUIRE_FALSE(conn.Query("CREATE SECRET custom_hdr (TYPE quack, TOKEN 'out_x_v1', "
+		                         "EXTRA_HTTP_HEADERS 'X-Tenant: alpha', SCOPE 'quack:127.0.0.1:19602')")
+		                  ->HasError());
+		const bool ok_hdr = duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19602",
+		                                                      true, "out_x_v1", "SELECT 1", 500, 4, out, err);
+		REQUIRE_FALSE(ok_hdr);
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+
+		REQUIRE_FALSE(conn.Query("DROP SECRET custom_hdr")->HasError());
+		REQUIRE_FALSE(blocker.Query("ROLLBACK")->HasError());
+	}
+
+	// M3: Dropped or rotated link credentials MUST decline pooling before creating any pool entry or slot.
+	{
+		duckdb::PooledTransportResult out;
+		std::string err;
+		// Wrong/rotated token declined
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19602", true,
+		                                                "out_x_STALE", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+		REQUIRE(duckdb::GetTransportPoolAttachedSlotCount(state, "peer_x") == 0);
+
+		// Wrong URI declined
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19999", true,
+		                                                "out_x_v1", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+
+		// Dropped link declined
+		REQUIRE_FALSE(conn.Query("CALL mesh_link_drop('peer_x')")->HasError());
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19602", true,
+		                                                "out_x_v1", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+		REQUIRE(duckdb::GetTransportPoolAttachedSlotCount(state, "peer_x") == 0);
+
+		// Re-add peer_x for subsequent tests
+		REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_x', 'quack:127.0.0.1:19602', "
+		                         "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', "
+		                         "inbound_token := 'in_x', outbound_token := 'out_x_v2')")
+		                  ->HasError());
+	}
+
+	// H1: host_execution_binder MUST block ATTACH catalog-introspection even for authenticated LINK sessions.
+	{
+		REQUIRE(FetchSingleBool(conn.Query("SELECT quack_mesh_check_token('sid_host_bind', 'in_x', '')")));
+
+		const std::string q_intro =
+		    "SELECT quack_mesh_check_authorization('sid_host_bind', "
+		    "'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL "
+		    "SELECT schema_oid, view_name, ''view'' FROM duckdb_views()')";
+
+		// Allowed without binder
+		REQUIRE(FetchSingleBool(conn.Query(q_intro)));
+
+		// Blocked with host_execution_binder installed
+		duckdb::SetMeshExecutionBinder(*db.instance,
+		                               [](duckdb::Connection &, const quack_mesh::Envelope &,
+		                                  const duckdb::MeshAuthResult &) {});
+		REQUIRE_FALSE(FetchSingleBool(conn.Query(q_intro)));
+
+		// Restored when binder is cleared
+		duckdb::SetMeshExecutionBinder(*db.instance, nullptr);
+		REQUIRE(FetchSingleBool(conn.Query(q_intro)));
+	}
+
+	// M6: Gossiped revocation via MergeLsdbSyncJson revokes peer_x and evicts it from pool cleanly.
+	{
+		quack_mesh::Ed25519KeyPair peer_keys;
+		std::string kerr;
+		REQUIRE(quack_mesh::GenerateEd25519KeyPair(peer_keys, kerr));
+		const std::string issuer_pub_b64 =
+		    quack_mesh::Base64UrlEncode(peer_keys.public_key.data(), peer_keys.public_key.size());
+		REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_issuer', 'quack:127.0.0.1:19603', '" + issuer_pub_b64 +
+		                         "', inbound_token := 'in_i', outbound_token := 'out_i')")
+		                  ->HasError());
+
+		quack_mesh::RevocationRecord rev;
+		rev.revoked_node_id = "peer_x";
+		rev.revoked_pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+		rev.revoked_at_ms = 1700000000000LL;
+		rev.reason = "gossiped test revocation";
+		rev.issuer_id = "peer_issuer";
+		REQUIRE(quack_mesh::SignRevocation(rev, peer_keys.private_key, kerr));
+
+		nlohmann::json sync = nlohmann::json::object();
+		sync["lsas"] = nlohmann::json::array();
+		sync["revocations"] = nlohmann::json::array({nlohmann::json{
+		    {"revoked_node_id", rev.revoked_node_id},
+		    {"revoked_pubkey", rev.revoked_pubkey},
+		    {"revoked_at_ms", rev.revoked_at_ms},
+		    {"reason", rev.reason},
+		    {"issuer_id", rev.issuer_id},
+		    {"issuer_sig", rev.issuer_sig},
+		}});
+		duckdb::MergeLsdbSyncJson(*db.instance, state, sync.dump());
+
+		// After gossiped revocation, peer_x is rejected before touching pool registry.
+		duckdb::PooledTransportResult out;
+		std::string err;
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_x", "quack:127.0.0.1:19602", true,
+		                                                "out_x_v2", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE(duckdb::GetTransportPoolAttachedSlotCount(state, "peer_x") == 0);
+	}
+
+	// H2: enable_external_access = false declines pooling before creating any pool entry.
+	{
+		REQUIRE_FALSE(conn.Query("SET enable_external_access = false")->HasError());
+		duckdb::PooledTransportResult out;
+		std::string err;
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_issuer", "quack:127.0.0.1:19603",
+		                                                true, "out_i", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+	}
+
+	// M2: mesh_down clears initialized BEFORE pool teardown; post-mesh_down submit never recreates pool.
+	{
+		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+		duckdb::PooledTransportResult out;
+		std::string err;
+		REQUIRE_FALSE(duckdb::TrySubmitPooledQuackQuery(*db.instance, state, "peer_issuer", "quack:127.0.0.1:19603",
+		                                                true, "out_i", "SELECT 1", 500, 4, out, err));
+		REQUIRE(err.empty());
+		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
+	}
+}
+
+#endif // defined(QUACK_MESH_WITH_DUCKDB_POOL_TESTS)

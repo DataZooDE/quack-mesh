@@ -78,7 +78,7 @@ SELECT mesh_bloom_contains(''::BLOB, 'MAT-0001');
 
 ## 4. Fan-In `UNION ALL` Partial-Aggregate Pushdown (UC3)
 
-When aggregating over `UNION ALL` across multiple plants, `MeshOptimizerExtension` pushes partial aggregates down to every plant concurrently (bounded by `mesh_max_inflight`, default `16`):
+When aggregating over `UNION ALL` across multiple plants, `MeshOptimizerExtension` pushes partial aggregates down to every plant concurrently (bounded by `mesh_max_inflight`, default `256`):
 
 - `COUNT(*)`, `COUNT(x)`, `SUM(x)`, `MIN(x)`, `MAX(x)` run on each plant and combine on the coordinator.
 - `AVG(x)` expands to partial `SUM(x)` + `COUNT(x)` per plant and combines as `SUM(partial_sum) / NULLIF(SUM(partial_cnt), 0)` on the coordinator.

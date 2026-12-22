@@ -111,7 +111,9 @@ Declaratively reconciles live mesh state against desired-link and decision SQL t
 
 ### `mesh_down()`
 
-Stops the background gossip agent thread (`std::thread::join`), stops the local Quack listener, and marks the node `DOWN`.
+Marks the node `DOWN`, stops the local Quack listener, rolls back and closes any active owner-side transactions, stops the background gossip agent thread (`std::thread::join`) and mDNS responder, shuts down the persistent transport pool, and closes managed tunnels.
+
+> **File-backed databases:** Always call `CALL mesh_down();` before closing and immediately reopening a file-backed DuckDB database that hosted active owner transactions so transaction handles and storage locks release synchronously before file reopen.
 
 **Returns:** `node_id VARCHAR, status VARCHAR` (`'DOWN'`)
 
@@ -282,26 +284,29 @@ Gathers per-hop trace records from local `_quack_mesh.trace_local` and fans out 
 | `mesh_bloom_contains(blob, key)` | `(BLOB, ANY \| TINYINT \| SMALLINT \| INTEGER \| BIGINT \| VARCHAR) -> BOOLEAN` | Portable SipHash-2-4 Bloom filter probe evaluated at the owner during `(c2)` Bloom semi-joins. |
 | `quack_mesh_version()` | `() -> VARCHAR` | Extension version string. |
 | `quack_mesh_check_token(session_id, auth_string, token)` | `(VARCHAR, VARCHAR, VARCHAR) -> BOOLEAN` | Quack server authentication callback validating per-link tokens and active invite nonces. |
-| `quack_mesh_check_authorization(session_id, query_string)` | `(VARCHAR, VARCHAR) -> BOOLEAN` | Quack server authorization callback enforcing `FROM mesh_exec('<literal>')` only, `route[hop-1] == session.id`, and `PAIR_HELLO`/`PAIR_STATUS` restriction for invite sessions — plus a narrow exact-match read-only allowlist for the two `ATTACH ... (TYPE quack)` catalog-introspection queries strictly for authenticated non-OAuth `LINK` sessions or `cluster_token`-authenticated `CLUSTER` sessions when no `host_execution_binder` is installed. |
+| `quack_mesh_check_authorization(session_id, query_string)` | `(VARCHAR, VARCHAR) -> BOOLEAN` | Quack server authorization callback enforcing `FROM mesh_exec('<literal>')` only, `route[hop-1] == session.id`, and `PAIR_HELLO`/`PAIR_STATUS` restriction for invite sessions — plus a narrow exact-match read-only allowlist for the two `ATTACH ... (TYPE quack)` catalog-introspection queries strictly for authenticated non-OAuth `LINK` sessions or `cluster_token`-verified `CLUSTER` sessions (`dns_trust = 'tofu'` with no active revocations) when no `host_execution_binder` is installed. |
 
 ---
 
-## 4. Configuration Settings (`GLOBAL`-scoped)
+## 4. Configuration Settings
 
-| Setting | Type | Default | Description |
-|---|---|---|---|
-| `mesh_allow_writes` | `BOOLEAN` | `false` | Allow remote writes on this owner in `mesh_key` mode. Deny-by-default per HLD §8.7. |
-| `mesh_auth_mode` | `VARCHAR` | `'mesh_key'` | Default authentication mode (`'mesh_key'` or `'quack_oauth'`). |
-| `mesh_in_list_max` | `UBIGINT` | `50000` | Maximum distinct build keys for `(c1)` runtime `IN (...)` filter before switching to `(c2)` Bloom semi-join. |
-| `mesh_inline_limit` | `UBIGINT` | `4194304` (4 MiB) | Maximum serialized bytes for inline semi-join predicates and `WRITE_STAGE` batches. |
-| `mesh_max_active_txs` | `UBIGINT` | `32` | Maximum concurrent owner-side active explicit transactions (`GLOBAL`; per-caller quota also bounds any single `(origin, principal)`). |
-| `mesh_max_inflight` | `UBIGINT` | `256` | Maximum concurrent remote `MeshFragmentScan` streams on a coordinator. |
-| `mesh_parallel_union_max_concurrency` | `UBIGINT` | `8` | Maximum concurrent shard worker threads in `MeshParallelUnionScan` (`>= 1`, bounded by shard count and DuckDB `threads`). |
-| `mesh_pool_size_per_peer` | `UBIGINT` | `4` | Maximum persistent keep-alive `ATTACH (TYPE quack)` transport slots per peer (`0` disables pooling; capped at `64`; falls back seamlessly to ephemeral `quack_query`). |
-| `mesh_principal_token` | `VARCHAR` | `''` | Caller bearer JWT forwarded in signed envelopes when `auth_mode = 'quack_oauth'`. (Set per session via `SET mesh_principal_token = '...'`; global assignment is rejected to prevent cross-session JWT leakage.) |
-| `mesh_query_timeout` | `UBIGINT` | `60000` | Default remote query deadline in milliseconds (clamped `[50, 86400000]`). |
-| `mesh_tune_quack_streaming` | `BOOLEAN` | `true` | Auto-tune `quack` wide-row streaming defaults on `mesh_up` (`quack_prepare_inline_rows` `24576→1024`, `quack_target_batch_bytes` `32 MiB→4 MiB`, `quack_server_stream_buffer_bytes` `256 MiB→32 MiB`, `quack_fetch_read_ahead` `0→2`), only when still at factory default and `!lock_configuration`. |
-| `mesh_tx_timeout_ms` | `BIGINT` | `60000` | Idle lease timeout in milliseconds for owner-side explicit transactions (clamped `[1000, 600000]`). |
+| Setting | Type | Default | Scope | Description |
+|---|---|---|---|---|
+| `mesh_allow_writes` | `BOOLEAN` | `false` | `GLOBAL` | Allow remote writes on this owner in `mesh_key` mode. Deny-by-default per HLD §8.7. |
+| `mesh_auth_mode` | `VARCHAR` | `'mesh_key'` | `GLOBAL` | Default authentication mode (`'mesh_key'` or `'quack_oauth'`). |
+| `mesh_in_list_max` | `UBIGINT` | `50000` | `GLOBAL` | Maximum distinct build keys for `(c1)` runtime `IN (...)` filter before switching to `(c2)` Bloom semi-join. |
+| `mesh_inline_limit` | `UBIGINT` | `4194304` (4 MiB) | `GLOBAL` | Maximum serialized bytes for inline semi-join predicates and `WRITE_STAGE` batches. |
+| `mesh_max_active_txs` | `UBIGINT` | `32` | `GLOBAL` | Maximum concurrent owner-side active explicit transactions (per-caller quota also bounds any single `(origin, principal)`). |
+| `mesh_max_inflight` | `UBIGINT` | `256` | `GLOBAL` | Maximum concurrent remote `MeshFragmentScan` streams on a coordinator. |
+| `mesh_parallel_union` | `BOOLEAN` | `true` | `GLOBAL` | Execute multi-shard `UNION ALL` scans in parallel via `MeshParallelUnionScan`. |
+| `mesh_parallel_union_max_concurrency` | `UBIGINT` | `8` | `AUTOMATIC` | Maximum concurrent shard worker threads in `MeshParallelUnionScan` (`>= 1`, bounded by shard count and DuckDB `threads`). |
+| `mesh_partial_results` | `BOOLEAN` | `false` | `GLOBAL` | Opt-in degraded mode: skip unreachable shards in `MeshParallelUnionScan` instead of aborting. |
+| `mesh_pool_size_per_peer` | `UBIGINT` | `4` | `AUTOMATIC` | Maximum persistent keep-alive `ATTACH (TYPE quack)` transport slots per peer (`0` disables pooling; capped at `64`; falls back seamlessly to ephemeral `quack_query`). |
+| `mesh_principal_token` | `VARCHAR` | `''` | `SESSION` | Caller bearer JWT forwarded in signed envelopes when `auth_mode = 'quack_oauth'`. (Set per session via `SET mesh_principal_token = '...'`; global assignment is rejected to prevent cross-session JWT leakage.) |
+| `mesh_query_timeout` | `UBIGINT` | `60000` | `AUTOMATIC` | Default remote query deadline in milliseconds (clamped `[50, 86400000]`). |
+| `mesh_stats_ttl_ms` | `BIGINT` | `1500` | `AUTOMATIC` | TTL in milliseconds for cached remote zone-map statistics (negative disables TTL refresh). |
+| `mesh_tune_quack_streaming` | `BOOLEAN` | `true` | `AUTOMATIC` | Auto-tune `quack` wide-row streaming defaults on `mesh_up` (`quack_prepare_inline_rows` `24576→1024`, `quack_target_batch_bytes` `32 MiB→4 MiB`, `quack_server_stream_buffer_bytes` `256 MiB→32 MiB`, `quack_fetch_read_ahead` `0→2`), only when still at factory default and `!lock_configuration`. |
+| `mesh_tx_timeout_ms` | `BIGINT` | `60000` | `AUTOMATIC` | Idle lease timeout in milliseconds for owner-side explicit transactions (clamped `[1000, 600000]`). |
 
 ---
 

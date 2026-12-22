@@ -111,7 +111,8 @@ enum class PooledQuackErrorKind {
 	Transport
 };
 
-/// Returns true iff `err` contains a recognized deterministic remote `MESH_*` / SQL constraint tag.
+/// Returns true iff `err` contains a recognized deterministic remote `MESH_*` / SQL constraint tag
+/// that must NOT trigger route failover or ephemeral retry.
 inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 	static constexpr const char *kDeterministicTags[] = {
 	    "MESH_QUERY_ERROR",
@@ -123,22 +124,33 @@ inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 	    "MESH_MULTI_NODE_WRITE",
 	    "MESH_SCHEMA_CHANGED",
 	    "MESH_TX_NOT_FOUND",
-	    "MESH_TX_CONFLICT",
 	    "MESH_TX_ABORTED",
 	    "MESH_TX_EXPIRED",
 	    "MESH_TX_MANIFEST_MISMATCH",
 	    "MESH_COMMIT_UNKNOWN",
 	    "MESH_OVERLOADED",
 	    "MESH_NOT_READY",
-	    "MESH_INVALID_ENVELOPE",
-	    "MESH_LOOP_DETECTED",
-	    "MESH_UNTRUSTED_ORIGIN",
 	    "MESH_BAD_SIGNATURE",
 	    "MESH_MALFORMED",
 	    "MESH_MISROUTED",
 	    "MESH_LOOP",
 	    "MESH_TTL_EXCEEDED",
 	    "MESH_STREAM_ABORTED",
+	    "MESH_PAYLOAD_TOO_LARGE",
+	    "MESH_UNSUPPORTED_KIND",
+	    "MESH_PAIR_INVALID",
+	    "MESH_PAIR_EXPIRED",
+	    "MESH_PAIR_EXHAUSTED",
+	    "MESH_PAIR_CONFLICT",
+	    "MESH_PAIR_REJECTED",
+	    "MESH_PAIR_UNKNOWN",
+	    "MESH_UNSUPPORTED_RETURNING",
+	    "MESH_UNSUPPORTED_MERGE",
+	    "MESH_TLS_CONFIG_MISSING",
+	    "MESH_DNS_AUTH_REQUIRED",
+	    "MESH_TUNNEL_EXTENSION_MISSING",
+	    "MESH_VIZ_EXTENSION_MISSING",
+	    "MESH_UNKNOWN_NODE",
 	    "Transferred a partial file",
 	    "Constraint Error",
 	};
@@ -150,12 +162,21 @@ inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 	return false;
 }
 
+/// Returns true iff `err` is a recognized remote mesh error where the direct pooled session to the
+/// immediate next hop is still healthy and should NOT be detached/recycled (includes
+/// `MESH_OWNER_UNREACHABLE`, where a relay reported an unreachable downstream hop while the direct
+/// relay link stays healthy, yet outer route failover may still try an alternate route).
+inline bool IsSlotPreservingRemoteMeshError(const std::string &err) {
+	return HasRecognizedDeterministicMeshTag(err) || err.find("MESH_OWNER_UNREACHABLE") != std::string::npos;
+}
+
 /// Pure retryable transport-error text matcher shared by `ClassifyPooledQuackError` and `IsRetryableMeshTransportError`.
 inline bool IsRetryableTransportErrorText(const std::string &err) {
 	if (HasRecognizedDeterministicMeshTag(err)) {
 		return false;
 	}
 	static constexpr const char *kTransportMarkers[] = {
+	    "MESH_OWNER_UNREACHABLE",
 	    "MESH_LINK_DOWN",
 	    "MESH_NO_LINK",
 	    "MESH_DEADLINE",
@@ -182,17 +203,18 @@ inline bool IsRetryableTransportErrorText(const std::string &err) {
 }
 
 /// Classifies an error returned by `quack_query_by_name` on a pooled slot:
-/// 1. Recognized deterministic `MESH_*` tags ALWAYS return `Deterministic` first (never confused with
-///    bare `"does not exist"` on a missing-table `MESH_QUERY_ERROR`!).
+/// 1. Recognized deterministic `MESH_*` tags and `MESH_OWNER_UNREACHABLE` ALWAYS return `Deterministic`
+///    first (never confused with bare `"does not exist"` on a missing-table `MESH_QUERY_ERROR`, and
+///    never needlessly recycling a healthy relay slot on downstream `MESH_OWNER_UNREACHABLE`).
 /// 2. Session-fatal `quack` errors (`Invalid connection id`, `DETACH and ATTACH again`,
 ///    `invalidated its database`, `Connection heartbeat lease expired`, reused-slot `Authorization failed`,
 ///    or `"does not exist"` accompanied by `slot_catalog_alias`) return `StaleSession`.
 /// 3. Retryable link/network/timeout errors return `Transport`.
-/// 4. Untagged unknown errors return `Deterministic` (callers check `HasRecognizedDeterministicMeshTag`
+/// 4. Untagged unknown errors return `Deterministic` (callers check `IsSlotPreservingRemoteMeshError`
 ///    and defensively mark the slot unhealthy while surfacing `err_out` without blind duplicate execution).
 inline PooledQuackErrorKind ClassifyPooledQuackError(const std::string &err, const std::string &slot_catalog_alias,
                                                      bool reused_existing_slot = true) {
-	if (HasRecognizedDeterministicMeshTag(err)) {
+	if (IsSlotPreservingRemoteMeshError(err)) {
 		return PooledQuackErrorKind::Deterministic;
 	}
 	if (err.find("Invalid connection id") != std::string::npos ||

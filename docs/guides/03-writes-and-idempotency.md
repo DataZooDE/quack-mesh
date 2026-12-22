@@ -105,6 +105,7 @@ Key transaction guarantees and limits:
 - **Large staged writes (`> 4 MiB`):** `WRITE_STAGE` + `WRITE_COMMIT` run inside the same owner transaction, and `ROLLBACK` cleanly reverts all staged data and removes `mesh_tmp` staging tables.
 - **Signed write-set manifest:** `TX_COMMIT` carries a canonical SHA-256 manifest of all applied `(qid, batch)` writes inside the Ed25519-signed envelope; any mismatch aborts and rolls back with `MESH_TX_MANIFEST_MISMATCH`.
 - **Lease timeout & capacity bounds:** Idle owner transactions automatically roll back after `mesh_tx_timeout_ms` (default `60000`, clamped `[1000, 600000]`). Concurrent active owner transactions are bounded by `mesh_max_active_txs` (default `32`, plus a per-caller `(origin, principal)` quota), throwing `MESH_OVERLOADED` when exhausted.
+- **Clean file-backed shutdown:** Call `CALL mesh_down();` before closing and immediately reopening a file-backed database that had active owner transactions so owner transaction handles release synchronously before reopen.
 
 ---
 

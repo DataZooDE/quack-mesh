@@ -200,5 +200,118 @@ SELECT quack_mesh_check_authorization('sid_net_anon', 'SELECT schema_oid, sql, '
 ----
 false
 
+# ===========================================================================
+# 6. M4: CLUSTER introspection enforces revocation, dns_trust='tofu', and
+#    invalidates old CLUSTER sessions on cluster_token / dns_trust change
+# ===========================================================================
+
+# 6a) Upgrading an existing 'network' node to 'cluster_token' MUST NOT upgrade old 'sid_net_anon'
+statement ok
+CALL mesh_up(node_id := 'nettrust_srv', listen := '', advertise := 'quack:nettrust_srv:9509', auth_mode := 'mesh_key', dns_domain := 'mesh.local', cluster_token := 'tok_upgraded_1');
+
+query T
+SELECT quack_mesh_check_authorization('sid_net_anon', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false
+
+# Freshly authenticated cluster_token session succeeds while dns_trust='tofu' and revocations is empty
+query T
+SELECT quack_mesh_check_token('sid_tok_v1', 'tok_upgraded_1', '');
+----
+true
+
+query T
+SELECT quack_mesh_check_authorization('sid_tok_v1', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+true
+
+# Rotating cluster_token invalidates prior CLUSTER session 'sid_tok_v1'
+statement ok
+CALL mesh_up(node_id := 'nettrust_srv', listen := '', advertise := 'quack:nettrust_srv:9509', auth_mode := 'mesh_key', dns_domain := 'mesh.local', cluster_token := 'tok_upgraded_2');
+
+query T
+SELECT quack_mesh_check_authorization('sid_tok_v1', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false
+
+# Re-authenticating with rotated token succeeds until any revocation is recorded
+query T
+SELECT quack_mesh_check_token('sid_tok_v2', 'tok_upgraded_2', '');
+----
+true
+
+query T
+SELECT quack_mesh_check_authorization('sid_tok_v2', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+true
+
+# 6b) Recording any revocation closes anonymous shared-token CLUSTER introspection immediately
+statement ok
+CALL mesh_revoke('revoked_flat_peer', reason := 'compromised', force := true);
+
+query T
+SELECT quack_mesh_check_authorization('sid_tok_v2', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false
+
 statement ok
 CALL mesh_down();
+
+statement ok
+DROP SCHEMA IF EXISTS _quack_mesh CASCADE;
+
+# 6c) dns_trust := 'dns_txt' WITH a cluster_token MUST STILL reject CLUSTER introspection
+statement ok
+CALL mesh_up(node_id := 'dnstxt_tok_srv', listen := '', advertise := 'quack:dnstxt_tok_srv:9510', auth_mode := 'mesh_key', dns_domain := 'mesh.local', dns_trust := 'dns_txt', cluster_token := 'tok_dnstxt_shared');
+
+query T
+SELECT quack_mesh_check_token('sid_dnstxt_tok', 'tok_dnstxt_shared', '');
+----
+true
+
+query T
+SELECT quack_mesh_check_authorization('sid_dnstxt_tok', 'SELECT schema_oid, sql, ''table'' FROM duckdb_tables() UNION ALL SELECT schema_oid, view_name, ''view'' FROM duckdb_views()');
+----
+false
+
+statement ok
+CALL mesh_down();
+
+# ===========================================================================
+# 7. L5: Verify registered extension setting defaults match docs/reference.md
+# ===========================================================================
+query TT
+SELECT name, value
+FROM duckdb_settings()
+WHERE name LIKE 'mesh_%'
+ORDER BY name;
+----
+mesh_allow_writes	false
+mesh_auth_mode	mesh_key
+mesh_in_list_max	50000
+mesh_inline_limit	4194304
+mesh_max_active_txs	32
+mesh_max_inflight	256
+mesh_parallel_union	true
+mesh_parallel_union_max_concurrency	8
+mesh_partial_results	false
+mesh_pool_size_per_peer	4
+mesh_principal_token	(empty)
+mesh_query_timeout	60000
+mesh_stats_ttl_ms	1500
+mesh_tune_quack_streaming	true
+mesh_tx_timeout_ms	60000
+
+# Verify AUTOMATIC setting accepts session-local override while GLOBAL/SESSION enforce scopes
+statement ok
+SET mesh_pool_size_per_peer = 2;
+
+query TT
+SELECT value, scope FROM duckdb_settings() WHERE name = 'mesh_pool_size_per_peer';
+----
+2	LOCAL
+
+statement error
+SET GLOBAL mesh_principal_token = 'should_fail';
+----
+mesh_principal_token cannot be set globally

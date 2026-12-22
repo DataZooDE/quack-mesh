@@ -231,6 +231,11 @@ void DropSecretIfExists(ClientContext &context, const string &name) {
 } // namespace
 
 MeshInstanceState::~MeshInstanceState() {
+	{
+		std::lock_guard<std::mutex> guard(mu);
+		initialized = false;
+		has_lazy_discovery.store(false, std::memory_order_release);
+	}
 	StopDeadlineWatchdog(*this);
 	CloseAllOwnerTxs(*this);
 	StopBackgroundGossipAgent(*this);

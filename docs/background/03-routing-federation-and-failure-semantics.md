@@ -131,7 +131,7 @@ sequenceDiagram
 
 > **Schema drift protection:** Every remote scan attaches the cached `schema_hash` of the target table. If the owner ran `ALTER TABLE` since the coordinator last refreshed metadata, the owner rejects the query immediately with `MESH_SCHEMA_CHANGED` rather than silently misaligning columns or returning corrupt types.
 
-Concurrency on each node is also explicitly bounded by **`mesh_max_inflight`** (default **`16`**) via the RAII `MeshInflightGuard`, and every envelope carries a hard **`deadline_ms`** derived from **`mesh_query_timeout`** (default **`60,000 ms`**), preventing runaway retries or stalled relays from exhausting worker threads.
+Concurrency on each node is also explicitly bounded by **`mesh_max_inflight`** (default **`256`**) via the RAII `MeshInflightGuard`, and every envelope carries a hard **`deadline_ms`** derived from **`mesh_query_timeout`** (default **`60,000 ms`**), preventing runaway retries or stalled relays from exhausting worker threads.
 
 ---
 
