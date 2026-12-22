@@ -1494,18 +1494,18 @@ bool IsAmbiguousCommitError(const string &msg) {
 	if (msg.find("MESH_COMMIT_UNKNOWN") != string::npos) {
 		return true;
 	}
-	// L10: Fail closed to MESH_COMMIT_UNKNOWN unless the error is a deterministic,
-	// structured owner rejection proving COMMIT did not apply.
+	// L10 + F1: Fail closed to MESH_COMMIT_UNKNOWN unless the error is a deterministic,
+	// owner-level transaction rejection proving COMMIT did not apply. Excludes MESH_NOT_READY /
+	// MESH_REVOKED / MESH_AUTHN_FAILED so a pooled resend or ephemeral fallback after a dropped
+	// connection cannot mask ambiguity from attempt 1.
 	if (msg.find("MESH_WRITE_ERROR") != string::npos || msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
 	    msg.find("MESH_TX_NOT_FOUND") != string::npos || msg.find("MESH_TX_EXPIRED") != string::npos ||
 	    msg.find("MESH_TX_ABORTED") != string::npos || msg.find("MESH_TX_BUSY") != string::npos ||
-	    msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_AUTHN_FAILED") != string::npos ||
-	    msg.find("MESH_WRITE_DENIED") != string::npos || msg.find("MESH_SCHEMA_CHANGED") != string::npos ||
-	    msg.find("MESH_REVOKED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
+	    msg.find("MESH_AUTHZ_DENIED") != string::npos || msg.find("MESH_WRITE_DENIED") != string::npos ||
+	    msg.find("MESH_SCHEMA_CHANGED") != string::npos || msg.find("MESH_BAD_SIGNATURE") != string::npos ||
 	    msg.find("MESH_MALFORMED") != string::npos || msg.find("MESH_MISROUTED") != string::npos ||
 	    msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
-	    msg.find("MESH_NOT_READY") != string::npos || msg.find("MESH_OVERLOADED") != string::npos ||
-	    msg.find("MESH_MULTI_NODE_WRITE") != string::npos) {
+	    msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_MULTI_NODE_WRITE") != string::npos) {
 		return false;
 	}
 	return true;

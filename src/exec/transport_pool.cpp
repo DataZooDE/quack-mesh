@@ -487,7 +487,7 @@ public:
 		if (must_detach && is_retired) {
 			// R3-8: Retired slot (including one whose earlier bounded DetachSlot timed out) queues
 			// cleanup on the background detach path so catalogs/secrets never leak until mesh_down!
-			slots_.CompleteRelease(slot, /*detached=*/true, /*cleanup_completed=*/true);
+			(void)slots_.CompleteRelease(slot, /*detached=*/true, /*cleanup_completed=*/true);
 			DetachSlotsAsyncOrSync(db, {slot});
 			return;
 		}
@@ -495,7 +495,11 @@ public:
 		if (must_detach) {
 			cleanup_completed = DetachSlot(db, slot);
 		}
-		slots_.CompleteRelease(slot, must_detach, cleanup_completed);
+		// F3: If EvictPeer/Shutdown retired this slot between PrepareRelease and CompleteRelease
+		// while still attached/dirty, CompleteRelease hands cleanup ownership back here.
+		if (slots_.CompleteRelease(slot, must_detach, cleanup_completed)) {
+			DetachSlotsAsyncOrSync(db, {slot});
+		}
 	}
 
 	void EvictPeer(const string &peer_id) {

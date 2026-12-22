@@ -169,6 +169,14 @@ TEST_CASE("ClassifyPooledQuackError separates deterministic MESH_* errors, sessi
 	REQUIRE(ClassifyPooledQuackError(relay_no_link, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
 	REQUIRE(IsRetryableTransportErrorText(relay_no_link));
 
+	// F2: Bare truncated HTTP transfer ("Transferred a partial file") is deterministic (never blindly retried),
+	// but MUST NOT be treated as slot-preserving so the broken pooled connection is recycled.
+	const std::string partial_file = "IO Error: Transferred a partial file";
+	REQUIRE(HasRecognizedDeterministicMeshTag(partial_file));
+	REQUIRE_FALSE(IsSlotPreservingRemoteMeshError(partial_file));
+	REQUIRE(ClassifyPooledQuackError(partial_file, "__qm_p_3", true) == PooledQuackErrorKind::Deterministic);
+	REQUIRE_FALSE(IsRetryableTransportErrorText(partial_file));
+
 	// H3: Session-fatal quack errors classify as StaleSession
 	const std::string invalidated_db =
 	    "IO Error: Remote server invalidated its database, so this attached database is gone with it. Please DETACH and ATTACH again.";
@@ -423,6 +431,21 @@ TEST_CASE("PeerSlotTable retains needs_cleanup across bounded detach timeouts an
 	auto shutdown_dirty = table.Shutdown();
 	REQUIRE(shutdown_dirty.size() == 1);
 	REQUIRE(shutdown_dirty[0]->catalog_name == a3.slot->catalog_name);
+
+	// 4. F3: EvictPeer racing between PrepareRelease returning false and CompleteRelease:
+	//    CompleteRelease returns true so ReleaseLease queues background detach instead of leaking until mesh_down.
+	PeerSlotTable f3_table;
+	AcquiredSlot f3_acq;
+	REQUIRE(f3_table.Acquire("p_race", "quack:127.0.0.1:9004", true, "tok4", 2, f3_acq));
+	f3_table.MarkAttached(f3_acq.slot, "quack:127.0.0.1:9004", true, "tok4");
+	REQUIRE_FALSE(f3_table.PrepareRelease(f3_acq.slot, /*mark_unhealthy=*/false, &is_retired));
+	REQUIRE_FALSE(is_retired);
+	// EvictPeer runs BEFORE CompleteRelease clears in_use -> returns empty list, sets retired = true.
+	REQUIRE(f3_table.EvictPeer("p_race").empty());
+	REQUIRE(f3_table.CompleteRelease(f3_acq.slot, /*detached=*/false));
+	REQUIRE_FALSE(f3_acq.slot->attached);
+	REQUIRE_FALSE(f3_acq.slot->needs_cleanup);
+	REQUIRE(f3_table.ActiveLeaseCount() == 0);
 }
 
 TEST_CASE("PeerSlotTable guarantees exclusive slot ownership under 8-thread contention (zero superseded races)",

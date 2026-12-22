@@ -2103,6 +2103,20 @@ TEST_CASE("R2-L10 & L11: Unrecognized commit error surfaces MESH_COMMIT_UNKNOWN;
 	INFO("L10 commit error: " << com_res->GetError());
 	REQUIRE(com_res->GetError().find("MESH_COMMIT_UNKNOWN") != std::string::npos);
 
+	// F1: MESH_NOT_READY / MESH_REVOKED / MESH_AUTHN_FAILED at TX_COMMIT also surface MESH_COMMIT_UNKNOWN
+	// so a pooled resend or ephemeral fallback after a connection reset never masks attempt-1 ambiguity.
+	SetMeshExecutionBinder(*db.instance, [](Connection &, const quack_mesh::Envelope &env, const MeshAuthResult &) {
+		if (env.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+			throw InvalidInputException("MESH_NOT_READY: owner restarting during commit retry");
+		}
+	});
+	REQUIRE_FALSE(pre_conn.Query("BEGIN")->HasError());
+	REQUIRE_FALSE(pre_conn.Query("INSERT INTO hub_l11_r.main.l10_t VALUES (2)")->HasError());
+	auto f1_res = pre_conn.Query("COMMIT");
+	REQUIRE(f1_res->HasError());
+	INFO("F1 commit error: " << f1_res->GetError());
+	REQUIRE(f1_res->GetError().find("MESH_COMMIT_UNKNOWN") != std::string::npos);
+
 	REQUIRE_FALSE(pre_conn.Query("CALL mesh_down()")->HasError());
 }
 

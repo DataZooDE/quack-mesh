@@ -167,10 +167,17 @@ inline bool HasRecognizedDeterministicMeshTag(const std::string &err) {
 /// immediate next hop is still healthy and should NOT be detached/recycled (includes
 /// `MESH_OWNER_UNREACHABLE`, `MESH_LINK_DOWN`, and `MESH_NO_LINK`, where a relay reported an
 /// unreachable downstream hop while the direct relay link stays healthy, yet outer route failover
-/// may still try an alternate route).
+/// may still try an alternate route). Excludes bare truncated transfers (`Transferred a partial file`)
+/// unaccompanied by a structured `MESH_*` tag so the broken pooled connection is recycled (F2).
 inline bool IsSlotPreservingRemoteMeshError(const std::string &err) {
-	return HasRecognizedDeterministicMeshTag(err) || err.find("MESH_OWNER_UNREACHABLE") != std::string::npos ||
-	       err.find("MESH_LINK_DOWN") != std::string::npos || err.find("MESH_NO_LINK") != std::string::npos;
+	if (err.find("MESH_OWNER_UNREACHABLE") != std::string::npos || err.find("MESH_LINK_DOWN") != std::string::npos ||
+	    err.find("MESH_NO_LINK") != std::string::npos) {
+		return true;
+	}
+	if (err.find("Transferred a partial file") != std::string::npos && err.find("MESH_") == std::string::npos) {
+		return false;
+	}
+	return HasRecognizedDeterministicMeshTag(err);
 }
 
 /// Pure retryable transport-error text matcher shared by `ClassifyPooledQuackError` and `IsRetryableMeshTransportError`.
@@ -456,14 +463,23 @@ public:
 		return (slot->unhealthy || slot->retired) && (slot->attached || slot->needs_cleanup);
 	}
 
-	void CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached, bool cleanup_completed = true) {
+	/// Completes release of `slot`. Returns true if `EvictPeer`/`Shutdown` concurrently retired the
+	/// slot while it was still attached or dirty between `PrepareRelease` and `CompleteRelease` (F3),
+	/// transferring final cleanup ownership to the caller.
+	bool CompleteRelease(const std::shared_ptr<PoolSlotRecord> &slot, bool detached, bool cleanup_completed = true) {
 		if (!slot) {
-			return;
+			return false;
 		}
 		std::lock_guard<std::mutex> guard(mu_);
 		if (detached) {
 			slot->attached = false;
 			slot->needs_cleanup = !cleanup_completed;
+		}
+		bool late_retired_detach = false;
+		if (slot->retired && (slot->attached || slot->needs_cleanup)) {
+			slot->attached = false;
+			slot->needs_cleanup = false;
+			late_retired_detach = true;
 		}
 		if (slot->in_use) {
 			slot->in_use = false;
@@ -471,6 +487,7 @@ public:
 				--active_leases_;
 			}
 		}
+		return late_retired_detach;
 	}
 
 	/// Retires all slots for `peer_id` and bumps its monotonic generation counter (L3).
