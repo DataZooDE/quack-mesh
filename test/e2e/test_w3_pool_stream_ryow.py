@@ -53,13 +53,10 @@ def _wait_reachable(node: NodeHandle, wanted: list[str], timeout_s: float = 20.0
     raise TimeoutError(f"Timed out waiting for {wanted} on {node.node_id}")
 
 
-def _count_port_time_wait(ports: set[int]) -> int:
-    """Count loopback TCP sockets in TIME_WAIT (state 06) involving any port in `ports`."""
-    try:
-        lines = Path("/proc/net/tcp").read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
-    except OSError:
-        return -1
-    cnt = 0
+def _snapshot_port_time_wait(ports: set[int]) -> set[tuple[str, str]]:
+    """Return the set of distinct loopback TCP TIME_WAIT (state 06) 4-tuples involving `ports`."""
+    lines = Path("/proc/net/tcp").read_text(encoding="utf-8").splitlines()[1:]
+    tuples: set[tuple[str, str]] = set()
     for line in lines:
         parts = line.split()
         if len(parts) < 4 or parts[3] != "06":
@@ -71,8 +68,8 @@ def _count_port_time_wait(ports: set[int]) -> int:
         lp = int(local_port_hex, 16)
         rp = int(rem_port_hex, 16)
         if lp in ports or rp in ports:
-            cnt += 1
-    return cnt
+            tuples.add((parts[1], parts[2]))
+    return tuples
 
 
 # ===========================================================================
@@ -138,7 +135,7 @@ def test_w3_transport_pool_zero_time_wait_and_recovery() -> None:
                 assert f.result()["rows"][0][0] == 4000
 
         shard_ports = {s.port for s in shards}
-        tw_before = _count_port_time_wait(shard_ports)
+        tw_before = _snapshot_port_time_wait(shard_ports)
 
         # 100 sequential queries against pooled keep-alive slots
         for _ in range(100):
@@ -164,9 +161,11 @@ def test_w3_transport_pool_zero_time_wait_and_recovery() -> None:
                 f.result()
 
         assert not errors, f"Storm errors (expected 0, no superseded): {errors[:5]}"
-        tw_after = _count_port_time_wait(shard_ports)
-        tw_delta = tw_after - tw_before
-        assert tw_delta <= 4, f"Expected pooled TIME_WAIT delta <= 4 across 300 queries (1200 shard RPCs), got {tw_delta}"
+        tw_after = _snapshot_port_time_wait(shard_ports)
+        new_tw_sockets = tw_after - tw_before
+        assert len(new_tw_sockets) <= 4, (
+            f"Expected <= 4 new pooled TIME_WAIT sockets across 300 queries (1200 shard RPCs), got {len(new_tw_sockets)}"
+        )
 
         # Verify 0 __qm_p_* / __qm_s_* pollution in user-visible DBs, tables, and secrets
         dbs = [str(r[0]) for r in query_peer.sql("SHOW DATABASES")["rows"]]
@@ -178,15 +177,16 @@ def test_w3_transport_pool_zero_time_wait_and_recovery() -> None:
         secrets = [str(r[0]) for r in query_peer.sql("SELECT name FROM duckdb_secrets()")["rows"]]
         assert not any(s.startswith("__qm_s_") for s in secrets), f"Pool secret leaked into duckdb_secrets(): {secrets}"
 
-        # Compare ephemeral mode (mesh_pool_size_per_peer = 0): creates many TIME_WAIT sockets
+        # Compare ephemeral mode (mesh_pool_size_per_peer = 0): creates many new TIME_WAIT sockets
         query_peer.sql("SET GLOBAL mesh_pool_size_per_peer = 0", use_root_conn=True)
-        tw_eph_before = _count_port_time_wait(shard_ports)
+        tw_eph_before = _snapshot_port_time_wait(shard_ports)
         for _ in range(30):
             r = query_peer.sql("SELECT count(*)::BIGINT FROM main.all_events")
             assert r["rows"][0][0] == 4000
-        tw_eph_after = _count_port_time_wait(shard_ports)
-        assert (tw_eph_after - tw_eph_before) >= 20, (
-            f"Expected ephemeral mode (pool=0) to create >=20 TIME_WAIT sockets, got {tw_eph_after - tw_eph_before}"
+        tw_eph_after = _snapshot_port_time_wait(shard_ports)
+        new_eph_tw = tw_eph_after - tw_eph_before
+        assert len(new_eph_tw) >= 20, (
+            f"Expected ephemeral mode (pool=0) to create >=20 new TIME_WAIT sockets, got {len(new_eph_tw)}"
         )
 
         # Re-enable pool and test shard SIGKILL + clean restart recovery on pooled queries
@@ -223,7 +223,7 @@ def test_w3_transport_pool_zero_time_wait_and_recovery() -> None:
             con.execute(
                 f"CREATE SECRET oauth_att_sec (TYPE quack, TOKEN 'oauth-link-tok', SCOPE '{oauth_node.endpoint}')"
             )
-            with pytest.raises(Exception):
+            with pytest.raises(Exception, match=r"(?i)(auth|denied|forbid|oauth|permission|unauthorized|401|403|not allowed|reject)"):
                 con.execute(
                     f"ATTACH '{oauth_node.endpoint}' AS oauth_att (TYPE quack, SECRET oauth_att_sec, DISABLE_SSL true)"
                 )
@@ -535,9 +535,15 @@ def test_w3_ryow_transactions_1hop_and_2hop_relay() -> None:
         hub.sql("SET mesh_tx_timeout_ms = 1000", use_root_conn=True)
         hub.sql("BEGIN", use_root_conn=True)
         hub.sql("INSERT INTO owner.main.accounts VALUES (7777, 77, 'lease_abandoned')", use_root_conn=True)
+        assert owner.sql("SELECT mesh_active_tx_count()")["rows"][0][0] == 1
         assert hub.sql("SELECT count(*)::BIGINT FROM owner.main.accounts WHERE id = 7777", use_root_conn=True)["rows"][0][0] == 1
 
         time.sleep(1.4)
+
+        # M15: Verify background reaper itself cleared active_txs on owner BEFORE any mesh RPC arrives!
+        assert owner.sql("SELECT mesh_active_tx_count()")["rows"][0][0] == 0, (
+            "Expected background reaper to clear expired tx before next mesh RPC"
+        )
 
         exp_res = hub.sql(
             "SELECT count(*)::BIGINT FROM owner.main.accounts WHERE id = 7777",
@@ -556,6 +562,41 @@ def test_w3_ryow_transactions_1hop_and_2hop_relay() -> None:
         hub.sql("INSERT INTO owner.main.accounts VALUES (8888, 88, 'after_reap_ok')", use_root_conn=True)
         hub.sql("COMMIT", use_root_conn=True)
         assert owner.sql("SELECT count(*)::BIGINT FROM main.accounts WHERE id = 8888")["rows"][0][0] == 1
+
+        # ---- (f) M14: Streaming wide-row SELECT inside an explicit tx ----
+        hub.sql("BEGIN", use_root_conn=True)
+        hub.sql(
+            "INSERT INTO owner.main.big_stage SELECT i::INTEGER, repeat('S', 2048) FROM range(2500) t(i)",
+            use_root_conn=True,
+        )
+        stream_in_tx = hub.sql(
+            "COPY (SELECT id, payload FROM owner.main.big_stage) TO '/dev/null' (FORMAT CSV, HEADER false)",
+            use_root_conn=True,
+            timeout_s=60.0,
+        )
+        assert int(stream_in_tx["rows"][0][0]) == 2500
+        hub.sql("ROLLBACK", use_root_conn=True)
+        assert owner.sql("SELECT count(*)::BIGINT FROM main.big_stage")["rows"][0][0] == 0
+
+        # ---- (g) M4/M15: Mid-tx owner SIGKILL surfaces MESH_COMMIT_UNKNOWN / error & cleanly recovers ----
+        hub.sql("BEGIN", use_root_conn=True)
+        hub.sql("INSERT INTO owner2.main.accounts VALUES (6666, 66, 'crash_mid_tx')", use_root_conn=True)
+        assert hub.sql("SELECT count(*)::BIGINT FROM owner2.main.accounts WHERE id = 6666", use_root_conn=True)["rows"][0][0] == 1
+        owner2.kill(signal.SIGKILL)
+        commit_res = hub.sql("COMMIT", use_root_conn=True, check=False)
+        assert not commit_res.get("ok"), f"Expected COMMIT against killed owner2 to fail, got {commit_res}"
+        assert "MESH_COMMIT_UNKNOWN" in str(commit_res.get("error")) or "MESH_" in str(commit_res.get("error")), (
+            f"Expected structured commit error after owner SIGKILL, got {commit_res}"
+        )
+        owner2.start()
+        owner2.sql("CALL mesh_up()")
+        owner2.sql("SET GLOBAL mesh_allow_writes = true", use_root_conn=True)
+        _wait_reachable(hub, ["owner2"], timeout_s=20.0)
+        assert owner2.sql("SELECT count(*)::BIGINT FROM main.accounts WHERE id = 6666")["rows"][0][0] == 0
+        hub.sql("BEGIN", use_root_conn=True)
+        hub.sql("INSERT INTO owner2.main.accounts VALUES (6667, 67, 'post_crash_ok')", use_root_conn=True)
+        hub.sql("COMMIT", use_root_conn=True)
+        assert owner2.sql("SELECT count(*)::BIGINT FROM main.accounts WHERE id = 6667")["rows"][0][0] == 1
     finally:
         for n in all_nodes:
             n.stop()

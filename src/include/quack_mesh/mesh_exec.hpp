@@ -114,6 +114,16 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
 void InvalidateBindSchemaCache(MeshInstanceState &state);
 
+/// Closes and rolls back all active owner-side explicit transactions and joins the tx reaper (C1).
+/// Must be called on `mesh_down()` / host shutdown to break the `DatabaseInstance <-> tx_conn` cycle.
+void CloseAllOwnerTxs(MeshInstanceState &state);
+
+/// Re-enables owner-side explicit transaction acceptance on `mesh_up()` after `CloseAllOwnerTxs` (C1).
+void ResetOwnerTxManager(MeshInstanceState &state);
+
+/// Computes canonical signed write-set manifest for `TX_COMMIT` (`manifest_sha256=<hex>;count=<N>`) (M11).
+string ComputeTxWriteSetManifest(const vector<string> &ordered_write_keys);
+
 /// Cleans up expired `mesh_tmp.q_*` staging tables older than `ttl_ms` (default 1 hour).
 void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t ttl_ms = 3600000);
 
