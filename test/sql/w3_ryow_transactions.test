@@ -332,11 +332,22 @@ statement ok
 INSERT INTO hub_r.main.ryow_t VALUES (7777, 77, 'lease_expire_me');
 
 query I
+SELECT mesh_active_tx_count();
+----
+1
+
+query I
 SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 7777;
 ----
 1
 
 sleep 1300 millisecond
+
+# M15: Verify background reaper thread cleared active_txs WITHOUT sending any mesh RPC first!
+query I
+SELECT mesh_active_tx_count();
+----
+0
 
 statement error
 SELECT count(*)::BIGINT FROM hub_r.main.ryow_t WHERE id = 7777;
@@ -410,6 +421,122 @@ ROLLBACK;
 
 statement ok
 SET mesh_parallel_union_max_concurrency = 8;
+
+# ===========================================================================
+# 10. H5: Concurrent explicit UPDATE n = n + 1 triggers MVCC conflict (no silent lost update)
+# ===========================================================================
+statement ok
+CREATE TABLE main.ryow_conc (id INTEGER PRIMARY KEY, n BIGINT);
+
+statement ok
+INSERT INTO main.ryow_conc VALUES (1, 10);
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+UPDATE hub_r.main.ryow_conc SET n = n + 1 WHERE id = 1;
+
+statement ok con2
+BEGIN;
+
+statement error con2
+UPDATE hub_r.main.ryow_conc SET n = n + 1 WHERE id = 1;
+----
+Conflict
+
+statement ok con2
+ROLLBACK;
+
+statement ok con1
+COMMIT;
+
+query I
+SELECT n FROM main.ryow_conc WHERE id = 1;
+----
+11
+
+# ===========================================================================
+# 11. H6: Transaction-scoped private catalog overlay (Trace A & Trace B)
+# ===========================================================================
+# Trace A: Uncommitted CTAS in con1 must NOT leak into con2's duckdb_tables()
+# or cause con2's CREATE TABLE IF NOT EXISTS to silently no-op!
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE TABLE hub_r.main.ryow_priv_ctas AS SELECT 42 AS v;
+
+query I con1
+SELECT v FROM hub_r.main.ryow_priv_ctas;
+----
+42
+
+query I con2
+SELECT count(*)::BIGINT FROM duckdb_tables()
+WHERE database_name = 'hub_r' AND table_name = 'ryow_priv_ctas';
+----
+0
+
+# con2's CREATE TABLE IF NOT EXISTS must NOT silently no-op against con1's uncommitted table;
+# it executes on the owner and hits DuckDB's genuine MVCC catalog write-write conflict!
+statement error con2
+CREATE TABLE IF NOT EXISTS hub_r.main.ryow_priv_ctas AS SELECT 99 AS v;
+----
+Catalog write-write conflict
+
+statement ok con1
+ROLLBACK;
+
+# After con1 rolls back, con2 can cleanly create the table with 99
+statement ok con2
+CREATE TABLE IF NOT EXISTS hub_r.main.ryow_priv_ctas AS SELECT 99 AS v;
+
+query I con2
+SELECT v FROM hub_r.main.ryow_priv_ctas;
+----
+99
+
+query I
+SELECT v FROM main.ryow_priv_ctas;
+----
+99
+
+# Trace B: Uncommitted CREATE OR REPLACE in con1 must NOT corrupt con2's schema_hash
+statement ok
+CREATE TABLE main.ryow_replace_t (id INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO main.ryow_replace_t VALUES (1, 'orig');
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
+
+statement ok con1
+BEGIN;
+
+statement ok con1
+CREATE OR REPLACE TABLE hub_r.main.ryow_replace_t AS SELECT 1 AS id, 123::BIGINT AS num;
+
+query II con1
+SELECT id, num FROM hub_r.main.ryow_replace_t;
+----
+1	123
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
+
+statement ok con1
+ROLLBACK;
+
+query IT con2
+SELECT id, v FROM hub_r.main.ryow_replace_t;
+----
+1	orig
 
 statement ok
 CALL mesh_down();

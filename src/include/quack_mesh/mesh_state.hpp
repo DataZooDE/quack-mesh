@@ -70,30 +70,66 @@ struct MeshWatchdogEntry {
 	std::shared_ptr<std::atomic<bool>> triggered;
 };
 
+enum class MeshTxSessionState : uint8_t {
+	ACTIVE = 0,
+	COMMITTING = 1,
+	COMMITTED = 2,
+	ABORTED = 3
+};
+
 struct MeshOwnerTxSession {
 	~MeshOwnerTxSession();
 
 	string tx_id;
 	string origin;
 	string principal_key;
+
+	// conn_mu guards tx_conn pointer lifetime so Interrupt() can be called safely
+	// while another thread holds exec_mu (M10). Lock order: exec_mu -> conn_mu.
+	std::mutex conn_mu;
 	unique_ptr<Connection> tx_conn;
+
+	// Serializes statements on tx_conn.
 	std::mutex exec_mu;
+
+	// Commit/abort state transition signaling for concurrent/retried TX_COMMIT (M4).
+	std::mutex state_mu;
+	std::condition_variable state_cv;
+	MeshTxSessionState tx_state = MeshTxSessionState::ACTIVE;
+	string commit_error;
+	int64_t finished_ms = 0;
+
 	int64_t created_ms = 0;
 	int64_t last_activity_ms = 0;
 	int64_t lease_timeout_ms = 60000;
+	int64_t max_lifetime_ms = 600000;
+
+	// H7: Guarded by MeshInstanceState::active_txs_mu. Reaper skips sessions with in_flight > 0.
+	size_t in_flight = 0;
+	// M10: Set before Interrupt() to stop new operations on a closing session.
+	std::atomic<bool> closing{false};
+
 	vector<string> stage_tables;
+	// M11: Ordered write-set keys ("qid:batch") for signed TX_COMMIT manifest verification.
+	vector<string> applied_write_order;
 	std::unordered_map<string, int64_t> applied_write_rows;
 	bool closed = false;
+};
+
+struct MeshTxReaperShared {
+	std::mutex mu;
+	std::condition_variable cv;
+	std::atomic<bool> stop{false};
+	bool started = false;
+	uint64_t wake_epoch = 0;
+	std::thread worker;
+	weak_ptr<DatabaseInstance> db_weak;
 };
 
 struct MeshTxReaper {
 	~MeshTxReaper();
 
-	std::mutex mu;
-	std::condition_variable cv;
-	std::thread thread;
-	bool started = false;
-	bool stop = false;
+	std::shared_ptr<MeshTxReaperShared> shared = std::make_shared<MeshTxReaperShared>();
 };
 
 struct MeshKeyRotationProof {
@@ -304,9 +340,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::unordered_map<uint64_t, MeshWatchdogEntry> active_deadlines;
 
 	// Owner-side leased multi-statement DuckDB transactions (Wave 3 Feature C).
-	// Declaration order guarantees tx_reaper stops and joins before active_txs are rolled back & destroyed.
+	// Declaration order guarantees tx_reaper stops before active_txs are rolled back & destroyed.
 	std::mutex active_txs_mu;
+	bool tx_accepting = true;
 	std::unordered_map<string, std::shared_ptr<MeshOwnerTxSession>> active_txs;
+	// M12: Bounded short-lived tombstones preventing late TX_BEGIN after out-of-order TX_ROLLBACK.
+	std::unordered_map<string, int64_t> rolled_back_tx_tombstones;
 	MeshTxReaper tx_reaper;
 
 	// Host-injectable C++ hooks (never SQL-writable)

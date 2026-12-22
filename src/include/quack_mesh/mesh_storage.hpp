@@ -56,6 +56,11 @@ struct PendingMeshWrite {
 	bool invalidates_catalog = false;
 };
 
+struct MeshTxCatalogOverlay {
+	bool loaded = false;
+	case_insensitive_map_t<unique_ptr<MeshSchemaEntry>> schemas;
+};
+
 class MeshTransaction : public Transaction {
 public:
 	MeshTransaction(TransactionManager &manager, ClientContext &context);
@@ -67,6 +72,13 @@ public:
 	bool remote_tx_open = false;
 	bool remote_tx_invalidates_catalog = false;
 	std::unordered_set<string> dirtied_tables;
+
+	// M11: Ordered applied write keys ("qid:batch") for signed TX_COMMIT manifest verification.
+	vector<string> applied_write_keys;
+	std::unordered_set<string> applied_write_key_set;
+
+	// H6: Transaction-scoped private catalog overlay (never pollutes shared MeshCatalog::schemas).
+	std::unordered_map<string, unique_ptr<MeshTxCatalogOverlay>> tx_catalog_overlays;
 
 	// Saved session metadata for best-effort TX_ROLLBACK inside RollbackTransaction(Transaction &)
 	DatabaseInstance *db = nullptr;
@@ -112,7 +124,9 @@ private:
 
 class MeshSchemaEntry : public SchemaCatalogEntry {
 public:
-	MeshSchemaEntry(Catalog &catalog, CreateSchemaInfo &info);
+	MeshSchemaEntry(Catalog &catalog, CreateSchemaInfo &info, bool is_tx_overlay_p = false);
+
+	const bool is_tx_overlay = false;
 
 	void AddOrReplaceTable(unique_ptr<MeshTableEntry> entry);
 	void ClearTables();
@@ -188,6 +202,10 @@ public:
 	/// Lazily fetches remote CATALOG if uncached, LSDB catalog_digest changed, or `(schema, table)` is missing.
 	void EnsureCatalogLoaded(ClientContext &context, const string &requested_schema = "",
 	                         const string &requested_table = "");
+	/// H6: Lazily fetches tx-scoped CATALOG into `tx`'s private overlay (never touches shared `schemas`).
+	MeshTxCatalogOverlay &EnsureTxCatalogOverlayLoaded(ClientContext &context, MeshTransaction &tx,
+	                                                   const string &requested_schema = "",
+	                                                   const string &requested_table = "");
 	void InvalidateCache();
 	void InvalidateStatsCache();
 

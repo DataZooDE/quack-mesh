@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace duckdb;
@@ -81,6 +82,7 @@ struct BinderProbeState final : public ClientContextState {
 
 struct BinderRecord {
 	Connection *conn = nullptr;
+	quack_mesh::EnvelopeKind kind = quack_mesh::EnvelopeKind::QUERY;
 	std::string qid;
 	std::string sql;
 	std::string principal;
@@ -92,7 +94,8 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
                            const std::string &principal = "", const std::string &origin_override = "",
                            const std::vector<std::string> &route_override = {},
                            const quack_mesh::Ed25519KeyPair *signer_override = nullptr,
-                           const std::string &qid_override = "") {
+                           const std::string &qid_override = "", const std::string &tx_id = "",
+                           int64_t deadline_ms_override = 0) {
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = qid_override.empty() ? GenerateQid() : qid_override;
@@ -100,15 +103,36 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
 	env.origin = origin_override.empty() ? state.node_id : origin_override;
 	env.route = route_override.empty() ? std::vector<std::string>{state.node_id} : route_override;
 	env.hop = route_override.empty() ? 0 : 1;
-	env.deadline_ms = NowEpochMs() + 30000;
+	env.deadline_ms = deadline_ms_override > 0 ? deadline_ms_override : (NowEpochMs() + 30000);
 	env.sql = sql;
 	env.principal = principal;
+	env.tx_id = tx_id;
 
 	auto keys = SnapshotIdentityKeys(state);
 	const auto &priv = signer_override ? signer_override->private_key : keys->private_key;
 	std::string err;
 	REQUIRE(quack_mesh::SignEnvelope(env, priv, err));
 	return quack_mesh::EncodeEnvelopeWire(env);
+}
+
+void RegisterTestSleepMsFunction(DatabaseInstance &db) {
+	ExtensionLoader loader(db, "test_sleep");
+	auto sleep_fn = [](DataChunk &args, ExpressionState &expr_state, Vector &result) {
+		auto &ctx = expr_state.GetContext();
+		const int64_t total_ms = args.GetValue(0, 0).GetValue<int64_t>();
+		const auto end_tp = std::chrono::steady_clock::now() + std::chrono::milliseconds(total_ms);
+		while (std::chrono::steady_clock::now() < end_tp) {
+			if (ctx.IsInterrupted()) {
+				throw InterruptException();
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(15));
+		}
+		result.SetVectorType(VectorType::CONSTANT_VECTOR);
+		ConstantVector::GetData<int64_t>(result)[0] = total_ms;
+	};
+	ScalarFunction fn("test_sleep_ms", {LogicalType::BIGINT}, LogicalType::BIGINT, sleep_fn);
+	fn.SetVolatile();
+	loader.RegisterFunction(fn);
 }
 
 unique_ptr<BaseSecret> CreateStubTunnelSecret(ClientContext &, CreateSecretInput &input) {
@@ -383,7 +407,8 @@ TEST_CASE("Injected IMeshAuthorizer, MeshExecutionBinder (prep+stream), and Host
 		                       probe->principal = auth.principal;
 		                       c.context->registered_state->Insert("test_binder_probe", probe);
 		                       std::lock_guard<std::mutex> guard(rec_mu);
-		                       binder_records.push_back({&c, env.qid, env.sql, auth.principal, auth.roles, auth.scopes});
+		                       binder_records.push_back(
+		                           {&c, env.kind, env.qid, env.sql, auth.principal, auth.roles, auth.scopes});
 	                       });
 
 	Connection conn(db);
@@ -525,5 +550,508 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "s_dns", "dns-mesh"));
 	RemoveMeshPeerSession(*db.instance, "s_dns");
 
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("C1: Owner tx CloseAllOwnerTxs and background reaper release DatabaseInstance without cycle or std::terminate",
+          "[mesh_host][tx][c1]") {
+	// (a) Explicit CloseAllOwnerTxs immediately releases DatabaseInstance when external handles drop.
+	{
+		weak_ptr<DatabaseInstance> db_weak;
+		{
+			auto db = make_uniq<DuckDB>(nullptr);
+			db->LoadStaticExtension<CoreFunctionsExtension>();
+			db->LoadStaticExtension<QuackMeshExtension>();
+			db_weak = db->instance;
+			{
+				Connection conn(*db);
+				REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'owner_c1a', listen := '', "
+				                         "advertise := 'quack:owner_c1a:9500', host_managed_listener := true)")
+				                  ->HasError());
+				REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+				auto &state = GetMeshState(*db->instance);
+				const std::string beg_wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+				                                            R"({"lease_timeout_ms":1000})", "", "", {}, nullptr, "",
+				                                            "tx-c1-explicit");
+				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire) + ")")->HasError());
+				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
+
+				CloseAllOwnerTxs(state);
+				REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+				// ResetOwnerTxManager re-enables tx acceptance cleanly.
+				ResetOwnerTxManager(state);
+				const std::string beg_wire2 = MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+				                                             R"({"lease_timeout_ms":1000})", "", "", {}, nullptr, "",
+				                                             "tx-c1-reopened");
+				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire2) + ")")->HasError());
+				CloseAllOwnerTxs(state);
+				REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+			}
+		}
+		REQUIRE(db_weak.expired());
+	}
+
+	// (b) Dropping DatabaseInstance WITHOUT CloseAllOwnerTxs while a 1s-lease tx is open:
+	// reaper thread must expire tx, drop tx_conn, trigger ~DatabaseInstance() on reaper thread
+	// with detach() (NO self-join std::terminate()), and expire db_weak cleanly.
+	{
+		weak_ptr<DatabaseInstance> db_weak;
+		{
+			auto db = make_uniq<DuckDB>(nullptr);
+			db->LoadStaticExtension<CoreFunctionsExtension>();
+			db->LoadStaticExtension<QuackMeshExtension>();
+			db_weak = db->instance;
+			{
+				Connection conn(*db);
+				REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'owner_c1b', listen := '', "
+				                         "advertise := 'quack:owner_c1b:9500', host_managed_listener := true)")
+				                  ->HasError());
+				REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+				auto &state = GetMeshState(*db->instance);
+				const std::string beg_wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+				                                            R"({"lease_timeout_ms":1000})", "", "", {}, nullptr, "",
+				                                            "tx-c1-leaked");
+				REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(beg_wire) + ")")->HasError());
+				REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+			}
+		}
+		// Wait up to 3.5s for the 1s lease to be reaped on the background thread and break the cycle.
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3500);
+		while (!db_weak.expired() && std::chrono::steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+		REQUIRE(db_weak.expired());
+	}
+}
+
+TEST_CASE("M1: Connection::RelationFromQuery with attached mesh catalog throws CatalogException, not InternalException",
+          "[mesh_host][m1]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m1', listen := '', advertise := 'quack:hub_m1:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("ATTACH 'mesh:hub_m1' AS hub_r (TYPE mesh)")->HasError());
+
+	bool threw_catalog = false;
+	bool threw_internal = false;
+	std::string err_msg;
+	try {
+		auto rel = conn.RelationFromQuery("SELECT * FROM definitely_missing_table_m1");
+		(void)rel;
+	} catch (const duckdb::Exception &ex) {
+		ErrorData ed(ex);
+		err_msg = ed.Message();
+		if (ed.Type() == ExceptionType::CATALOG) {
+			threw_catalog = true;
+		} else if (ed.Type() == ExceptionType::INTERNAL) {
+			threw_internal = true;
+		}
+	}
+	INFO("M1 RelationFromQuery exception: " << err_msg);
+	REQUIRE(threw_catalog);
+	REQUIRE_FALSE(threw_internal);
+	REQUIRE(err_msg.find("definitely_missing_table_m1") != std::string::npos);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("M16: Owner tx_conn does NOT receive HostConnectionMarker and invokes MeshExecutionBinder on all tx stages",
+          "[mesh_host][hooks][m16]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	std::mutex hook_mu;
+	std::unordered_set<Connection *> marked_conns;
+	std::vector<BinderRecord> binder_records;
+	SetMeshHostConnectionMarker(*db.instance, [&](Connection &c) {
+		std::lock_guard<std::mutex> g(hook_mu);
+		marked_conns.insert(&c);
+	});
+	SetMeshExecutionBinder(*db.instance,
+	                       [&](Connection &c, const quack_mesh::Envelope &env, const MeshAuthResult &auth) {
+		                       std::lock_guard<std::mutex> g(hook_mu);
+		                       binder_records.push_back(
+		                           {&c, env.kind, env.qid, env.sql, auth.principal, auth.roles, auth.scopes});
+	                       });
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_m16', listen := '', advertise := 'quack:hub_m16:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.m16_t (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	{
+		std::lock_guard<std::mutex> g(hook_mu);
+		marked_conns.clear();
+		binder_records.clear();
+	}
+
+	const std::string tx_id = "tx-m16-1";
+	const std::string qid_w = "q-m16-w1";
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "", {},
+	                                                 nullptr, "", tx_id)) +
+	                         ")")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+	                                                 "INSERT INTO main.m16_t VALUES (42)", "", "", {}, nullptr, qid_w,
+	                                                 tx_id)) +
+	                         ")")
+	                  ->HasError());
+	auto qres = conn.Query("SELECT * FROM mesh_exec(" +
+	                       SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+	                                               "SELECT id FROM main.m16_t", "", "", {}, nullptr, "", tx_id)) +
+	                       ")");
+	REQUIRE_FALSE(qres->HasError());
+	REQUIRE(qres->Fetch()->GetValue(0, 0).GetValue<int32_t>() == 42);
+
+	const std::string manifest = ComputeTxWriteSetManifest({qid_w + ":0"});
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" +
+	                         SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, manifest, "", "", {},
+	                                                 nullptr, "", tx_id)) +
+	                         ")")
+	                  ->HasError());
+
+	{
+		std::lock_guard<std::mutex> g(hook_mu);
+		bool saw_begin = false, saw_write = false, saw_query = false, saw_commit = false;
+		Connection *tx_conn_ptr = nullptr;
+		for (const auto &rec : binder_records) {
+			if (!tx_conn_ptr) {
+				tx_conn_ptr = rec.conn;
+			}
+			REQUIRE(rec.conn == tx_conn_ptr);
+			REQUIRE(marked_conns.count(rec.conn) == 0);
+			if (rec.kind == quack_mesh::EnvelopeKind::TX_BEGIN) {
+				saw_begin = true;
+			} else if (rec.kind == quack_mesh::EnvelopeKind::WRITE) {
+				saw_write = true;
+			} else if (rec.kind == quack_mesh::EnvelopeKind::QUERY) {
+				saw_query = true;
+			} else if (rec.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+				saw_commit = true;
+			}
+		}
+		REQUIRE(saw_begin);
+		REQUIRE(saw_write);
+		REQUIRE(saw_query);
+		REQUIRE(saw_commit);
+	}
+
+	CloseAllOwnerTxs(state);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quotas, tombstones, in-flight & deadline",
+          "[mesh_host][tx][hardening]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	RegisterTestSleepMsFunction(*db.instance);
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'owner_h', listen := '', advertise := 'quack:owner_h:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_allow_writes = true")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.ht (id INTEGER)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+
+	// Register two remote peers: peer_a and peer_b
+	quack_mesh::Ed25519KeyPair keys_a, keys_b;
+	std::string kerr;
+	REQUIRE(quack_mesh::GenerateEd25519KeyPair(keys_a, kerr));
+	REQUIRE(quack_mesh::GenerateEd25519KeyPair(keys_b, kerr));
+	const std::string pub_a = quack_mesh::Base64UrlEncode(keys_a.public_key.data(), keys_a.public_key.size());
+	const std::string pub_b = quack_mesh::Base64UrlEncode(keys_b.public_key.data(), keys_b.public_key.size());
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_a', 'quack:peer_a:9500', " + SqlQuote(pub_a) +
+	                         ", inbound_token := 'tok-a', outbound_token := 'out-a')")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_b', 'quack:peer_b:9500', " + SqlQuote(pub_b) +
+	                         ", inbound_token := 'tok-b', outbound_token := 'out-b')")
+	                  ->HasError());
+
+	auto exec_wire = [&](const std::string &wire) {
+		return conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	};
+
+	// --- M11: Manifest mismatch aborts commit & leaves 0 rows; valid manifest commits & M4 retry returns OK ---
+	{
+		const std::string tx_bad = "tx-manifest-bad";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_bad))
+		                  ->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                       "INSERT INTO main.ht VALUES (101)", "", "peer_a", {"peer_a", "owner_h"},
+		                                       &keys_a, "q-bad-1", tx_bad))
+		                  ->HasError());
+		auto bad_com = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+		                                        "manifest_sha256=deadbeef;count=99", "", "peer_a",
+		                                        {"peer_a", "owner_h"}, &keys_a, "", tx_bad));
+		REQUIRE(bad_com->HasError());
+		REQUIRE(bad_com->GetError().find("MESH_TX_MANIFEST_MISMATCH") != std::string::npos);
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.ht WHERE id = 101")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 0);
+
+		const std::string tx_ok = "tx-manifest-ok";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_ok))
+		                  ->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
+		                                       "INSERT INTO main.ht VALUES (102)", "", "peer_a", {"peer_a", "owner_h"},
+		                                       &keys_a, "q-ok-1", tx_ok))
+		                  ->HasError());
+		const std::string good_manifest = ComputeTxWriteSetManifest({"q-ok-1:0"});
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, good_manifest, "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_ok))
+		                  ->HasError());
+		// M4: Retrying TX_COMMIT immediately hits durable COMMITTED outcome cache and returns OK cleanly.
+		auto retry_com = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT, good_manifest, "",
+		                                          "peer_a", {"peer_a", "owner_h"}, &keys_a, "", tx_ok));
+		REQUIRE_FALSE(retry_com->HasError());
+		REQUIRE(retry_com->Fetch()->GetValue(0, 0).ToString() == "OK");
+		REQUIRE(conn.Query("SELECT count(*)::BIGINT FROM main.ht WHERE id = 102")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+	}
+
+	// --- Cross-origin hijack blocked on QUERY / WRITE / TX_COMMIT / TX_ROLLBACK ---
+	{
+		const std::string tx_hijack = "tx-owned-by-a";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_hijack))
+		                  ->HasError());
+		for (auto kind : {quack_mesh::EnvelopeKind::QUERY, quack_mesh::EnvelopeKind::WRITE,
+		                  quack_mesh::EnvelopeKind::TX_COMMIT, quack_mesh::EnvelopeKind::TX_ROLLBACK}) {
+			const std::string sql = (kind == quack_mesh::EnvelopeKind::QUERY)
+			                            ? "SELECT 1"
+			                            : ((kind == quack_mesh::EnvelopeKind::WRITE) ? "INSERT INTO main.ht VALUES (9)"
+			                                                                         : "");
+			auto res = exec_wire(
+			    MakeSignedWire(state, kind, sql, "", "peer_b", {"peer_b", "owner_h"}, &keys_b, "", tx_hijack));
+			REQUIRE(res->HasError());
+			REQUIRE(res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+		}
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_hijack))
+		                  ->HasError());
+	}
+
+	// --- M13: Per-caller active tx quota isolation (max=4 -> per_caller_cap=2) ---
+	{
+		REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_max_active_txs = 4")->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", "tx-qa-1"))
+		                  ->HasError());
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", "tx-qa-2"))
+		                  ->HasError());
+		auto over_a = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", "tx-qa-3"));
+		REQUIRE(over_a->HasError());
+		REQUIRE(over_a->GetError().find("MESH_OVERLOADED") != std::string::npos);
+
+		// peer_b MUST still succeed because peer_a cannot starve the global pool!
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_b",
+		                                       {"peer_b", "owner_h"}, &keys_b, "", "tx-qb-1"))
+		                  ->HasError());
+		for (const auto &tid : {"tx-qa-1", "tx-qa-2"}) {
+			REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+			                                       {"peer_a", "owner_h"}, &keys_a, "", tid))
+			                  ->HasError());
+		}
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_b",
+		                                       {"peer_b", "owner_h"}, &keys_b, "", "tx-qb-1"))
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("SET GLOBAL mesh_max_active_txs = 32")->HasError());
+	}
+
+	// --- M13: Max lifetime cap expires tx even under repeated TX_BEGIN heartbeats ---
+	{
+		const std::string tx_life = "tx-max-life";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+		                                       R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life))
+		                  ->HasError());
+		for (int i = 0; i < 3; ++i) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(250));
+			(void)exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+			                               R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+			                               {"peer_a", "owner_h"}, &keys_a, "", tx_life));
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(400));
+		auto life_res = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+		                                         R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+		                                         {"peer_a", "owner_h"}, &keys_a, "", tx_life));
+		// Once max_lifetime_ms elapses, either reaper already evicted it or TX_BEGIN rejects with MESH_TX_EXPIRED.
+		if (!life_res->HasError()) {
+			// If reaper already evicted it right before TX_BEGIN, the fresh retry shouldn't happen on QUERY; verify via
+			// a second lifetime-capped tx checked via QUERY.
+			REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+			                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life))
+			                  ->HasError());
+		} else {
+			REQUIRE(life_res->GetError().find("MESH_TX_EXPIRED") != std::string::npos);
+		}
+		const std::string tx_life2 = "tx-max-life-query";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+		                                       R"({"lease_timeout_ms":5000,"max_lifetime_ms":1000})", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life2))
+		                  ->HasError());
+		std::this_thread::sleep_for(std::chrono::milliseconds(600));
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_life2))
+		                  ->HasError());
+		std::this_thread::sleep_for(std::chrono::milliseconds(600));
+		auto q_exp = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "", "peer_a",
+		                                      {"peer_a", "owner_h"}, &keys_a, "", tx_life2));
+		REQUIRE(q_exp->HasError());
+		REQUIRE((q_exp->GetError().find("MESH_TX_EXPIRED") != std::string::npos ||
+		         q_exp->GetError().find("MESH_TX_NOT_FOUND") != std::string::npos));
+	}
+
+	// --- M12: Out-of-order TX_ROLLBACK tombstone blocks late TX_BEGIN ---
+	{
+		const std::string tx_late = "tx-late-tombstone";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_late))
+		                  ->HasError());
+		auto late_beg = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                         {"peer_a", "owner_h"}, &keys_a, "", tx_late));
+		REQUIRE(late_beg->HasError());
+		REQUIRE(late_beg->GetError().find("MESH_TX_ABORTED") != std::string::npos);
+	}
+
+	// --- H7: In-flight long QUERY survives past lease_timeout_ms & does not block 2nd caller TX_BEGIN ---
+	{
+		const std::string tx_slow = "tx-inflight-h7";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN,
+		                                       R"({"lease_timeout_ms":1000,"max_lifetime_ms":10000})", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_slow))
+		                  ->HasError());
+		std::atomic<bool> slow_ok{false};
+		std::string slow_err;
+		std::thread slow_thr([&]() {
+			Connection c2(db);
+			auto res = c2.Query("SELECT * FROM mesh_exec(" +
+			                    SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
+			                                            "SELECT test_sleep_ms(1350)", "", "peer_a",
+			                                            {"peer_a", "owner_h"}, &keys_a, "", tx_slow)) +
+			                    ")");
+			if (res->HasError()) {
+				slow_err = res->GetError();
+			} else {
+				auto ch = res->Fetch();
+				slow_ok.store(ch && ch->size() == 1 && ch->GetValue(0, 0).GetValue<int64_t>() == 1350);
+			}
+		});
+		// Wait until slow query is in flight past the 1s lease, then verify peer_b's TX_BEGIN is NOT blocked.
+		std::this_thread::sleep_for(std::chrono::milliseconds(250));
+		const auto t0 = std::chrono::steady_clock::now();
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_b",
+		                                       {"peer_b", "owner_h"}, &keys_b, "", "tx-fast-peer-b"))
+		                  ->HasError());
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(elapsed_ms < 500);
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_b",
+		                                       {"peer_b", "owner_h"}, &keys_b, "", "tx-fast-peer-b"))
+		                  ->HasError());
+		slow_thr.join();
+		INFO("H7 slow_err: " << slow_err);
+		REQUIRE(slow_ok.load());
+		// Transaction must still be alive and committable after the 1.35s in-flight op!
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
+		                                       ComputeTxWriteSetManifest({}), "", "peer_a", {"peer_a", "owner_h"},
+		                                       &keys_a, "", tx_slow))
+		                  ->HasError());
+	}
+
+	// --- M10: In-tx WRITE respects ScopedDeadlineWatchdog ---
+	{
+		const std::string tx_dl = "tx-deadline-m10";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_dl))
+		                  ->HasError());
+		const auto t0 = std::chrono::steady_clock::now();
+		auto dl_res = exec_wire(MakeSignedWire(
+		    state, quack_mesh::EnvelopeKind::WRITE, "INSERT INTO main.ht SELECT test_sleep_ms(3000)::INTEGER", "",
+		    "peer_a", {"peer_a", "owner_h"}, &keys_a, "q-m10-dl", tx_dl, NowEpochMs() + 180));
+		const auto elapsed_ms =
+		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+		REQUIRE(dl_res->HasError());
+		REQUIRE(dl_res->GetError().find("MESH_DEADLINE") != std::string::npos);
+		REQUIRE(elapsed_ms < 1500);
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "", "peer_a",
+		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_dl))
+		                  ->HasError());
+	}
+
+	// --- M13 OAuth read-only TX_BEGIN rejection + cross-principal hijack + L4 expired-JWT TX_ROLLBACK ---
+	{
+		struct PolicyAuthorizer final : public IMeshAuthorizer {
+			MeshAuthResult Authorize(DatabaseInstance &, MeshInstanceState &, const quack_mesh::Envelope &env,
+			                         bool verify_sql_policy) const override {
+				if (env.principal == "tok-expired") {
+					throw InvalidInputException("MESH_AUTHN_FAILED: token expired");
+				}
+				if (env.principal == "tok-readonly") {
+					if (verify_sql_policy && StringUtil::Lower(env.sql).find("insert") != std::string::npos) {
+						throw InvalidInputException("MESH_AUTHZ_DENIED: read-only principal cannot write");
+					}
+					return {"readonly-user", {"reader"}, {"read"}};
+				}
+				if (env.principal == "tok-writer-b") {
+					return {"writer-b", {"writer"}, {"write"}};
+				}
+				return {"writer-a", {"writer"}, {"write"}};
+			}
+		};
+		auto authz = std::make_shared<PolicyAuthorizer>();
+		SetMeshAuthorizer(*db.instance, authz);
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.auth_mode = "quack_oauth";
+		}
+
+		// Read-only principal rejected on TX_BEGIN
+		auto ro_beg = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "tok-readonly",
+		                                       "peer_a", {"peer_a", "owner_h"}, &keys_a, "", "tx-ro-denied"));
+		REQUIRE(ro_beg->HasError());
+		REQUIRE(ro_beg->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+		// Writer A opens tx
+		const std::string tx_oa = "tx-oauth-a";
+		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "tok-writer-a",
+		                                       "peer_a", {"peer_a", "owner_h"}, &keys_a, "", tx_oa))
+		                  ->HasError());
+
+		// Same origin (peer_a) but different principal (writer-b) must be blocked!
+		auto hijack_p = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT 1", "tok-writer-b",
+		                                         "peer_a", {"peer_a", "owner_h"}, &keys_a, "", tx_oa));
+		REQUIRE(hijack_p->HasError());
+		REQUIRE(hijack_p->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+		// L4: Expired JWT on TX_ROLLBACK from verified origin peer_a MUST succeed!
+		auto exp_rb = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "tok-expired",
+		                                       "peer_a", {"peer_a", "owner_h"}, &keys_a, "", tx_oa));
+		REQUIRE_FALSE(exp_rb->HasError());
+		REQUIRE(exp_rb->Fetch()->GetValue(0, 0).ToString() == "OK");
+		REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
+	}
+
+	CloseAllOwnerTxs(state);
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }

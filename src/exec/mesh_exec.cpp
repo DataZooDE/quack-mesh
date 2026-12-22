@@ -346,7 +346,8 @@ bool IsStructuredMeshError(const string &msg) {
 	       msg.find("MESH_LOOP") != string::npos || msg.find("MESH_TTL_EXCEEDED") != string::npos ||
 	       msg.find("MESH_OVERLOADED") != string::npos || msg.find("MESH_NOT_READY") != string::npos ||
 	       msg.find("MESH_TX_NOT_FOUND") != string::npos || msg.find("MESH_TX_EXPIRED") != string::npos ||
-	       msg.find("MESH_MULTI_NODE_WRITE") != string::npos;
+	       msg.find("MESH_TX_ABORTED") != string::npos || msg.find("MESH_TX_MANIFEST_MISMATCH") != string::npos ||
+	       msg.find("MESH_COMMIT_UNKNOWN") != string::npos || msg.find("MESH_MULTI_NODE_WRITE") != string::npos;
 }
 
 string ExtractCleanMeshError(const string &raw) {
@@ -458,20 +459,108 @@ string ComputeTxPrincipalKey(const MeshInstanceState &state, const quack_mesh::E
 	return "tok:" + HexEncodeTxSha256(digest);
 }
 
-void RollbackAndCloseTxSession(const std::shared_ptr<MeshOwnerTxSession> &session) {
+constexpr int64_t kOwnerTxOutcomeRetentionMs = 60000;
+constexpr size_t kMaxRolledBackTxTombstones = 4096;
+
+void InterruptAndRollbackTxSession(const std::shared_ptr<MeshOwnerTxSession> &session,
+                                   const string &abort_reason = "MESH_TX_ABORTED: transaction aborted") {
 	if (!session) {
 		return;
 	}
-	std::lock_guard<std::mutex> exec_guard(session->exec_mu);
-	if (!session->closed && session->tx_conn) {
-		session->closed = true;
-		try {
-			session->tx_conn->Query("ROLLBACK");
-		} catch (...) {
+	session->closing.store(true, std::memory_order_release);
+	{
+		std::lock_guard<std::mutex> conn_guard(session->conn_mu);
+		if (session->tx_conn) {
+			try {
+				session->tx_conn->Interrupt();
+			} catch (...) {
+			}
+		}
+	}
+	{
+		std::lock_guard<std::mutex> exec_guard(session->exec_mu);
+		std::lock_guard<std::mutex> conn_guard(session->conn_mu);
+		if (!session->closed && session->tx_conn) {
+			session->closed = true;
+			try {
+				session->tx_conn->Query("ROLLBACK");
+			} catch (...) {
+			}
 		}
 		session->tx_conn.reset();
 	}
+	{
+		std::lock_guard<std::mutex> state_guard(session->state_mu);
+		if (session->tx_state == MeshTxSessionState::ACTIVE ||
+		    session->tx_state == MeshTxSessionState::COMMITTING) {
+			session->tx_state = MeshTxSessionState::ABORTED;
+			if (session->commit_error.empty()) {
+				session->commit_error = abort_reason;
+			}
+			session->finished_ms = NowEpochMs();
+		}
+		session->state_cv.notify_all();
+	}
 }
+
+void RecordRolledBackTxTombstoneLocked(MeshInstanceState &state, const string &tx_id, int64_t now_ms) {
+	if (state.rolled_back_tx_tombstones.size() >= kMaxRolledBackTxTombstones) {
+		for (auto it = state.rolled_back_tx_tombstones.begin(); it != state.rolled_back_tx_tombstones.end();) {
+			if ((now_ms - it->second) >= kOwnerTxOutcomeRetentionMs) {
+				it = state.rolled_back_tx_tombstones.erase(it);
+			} else {
+				++it;
+			}
+		}
+		if (state.rolled_back_tx_tombstones.size() >= kMaxRolledBackTxTombstones) {
+			state.rolled_back_tx_tombstones.erase(state.rolled_back_tx_tombstones.begin());
+		}
+	}
+	state.rolled_back_tx_tombstones[tx_id] = now_ms;
+}
+
+class ScopedTxInFlightGuard {
+public:
+	ScopedTxInFlightGuard() = default;
+	ScopedTxInFlightGuard(MeshInstanceState *state, std::shared_ptr<MeshOwnerTxSession> sess)
+	    : state_(state), sess_(std::move(sess)) {
+	}
+	~ScopedTxInFlightGuard() {
+		Reset();
+	}
+	ScopedTxInFlightGuard(const ScopedTxInFlightGuard &) = delete;
+	ScopedTxInFlightGuard &operator=(const ScopedTxInFlightGuard &) = delete;
+	ScopedTxInFlightGuard(ScopedTxInFlightGuard &&other) noexcept
+	    : state_(other.state_), sess_(std::move(other.sess_)) {
+		other.state_ = nullptr;
+	}
+	ScopedTxInFlightGuard &operator=(ScopedTxInFlightGuard &&other) noexcept {
+		if (this != &other) {
+			Reset();
+			state_ = other.state_;
+			sess_ = std::move(other.sess_);
+			other.state_ = nullptr;
+		}
+		return *this;
+	}
+
+	void Reset() {
+		if (state_ && sess_) {
+			const int64_t now_ms = NowEpochMs();
+			std::lock_guard<std::mutex> guard(state_->active_txs_mu);
+			if (sess_->in_flight > 0) {
+				sess_->in_flight--;
+			}
+			sess_->last_activity_ms = now_ms;
+		}
+		state_ = nullptr;
+		sess_.reset();
+	}
+
+private:
+	MeshInstanceState *state_ = nullptr;
+	std::shared_ptr<MeshOwnerTxSession> sess_;
+};
 
 void ReapExpiredOwnerTxs(MeshInstanceState &state) {
 	const int64_t now_ms = NowEpochMs();
@@ -484,99 +573,282 @@ void ReapExpiredOwnerTxs(MeshInstanceState &state) {
 				it = state.active_txs.erase(it);
 				continue;
 			}
-			if ((now_ms - sess->last_activity_ms) >= sess->lease_timeout_ms) {
+			MeshTxSessionState st;
+			int64_t finished_ms = 0;
+			{
+				std::lock_guard<std::mutex> sguard(sess->state_mu);
+				st = sess->tx_state;
+				finished_ms = sess->finished_ms;
+			}
+			if (st == MeshTxSessionState::COMMITTING) {
+				++it;
+				continue;
+			}
+			if (st == MeshTxSessionState::COMMITTED || st == MeshTxSessionState::ABORTED) {
+				if ((now_ms - finished_ms) >= kOwnerTxOutcomeRetentionMs) {
+					it = state.active_txs.erase(it);
+				} else {
+					++it;
+				}
+				continue;
+			}
+			// ACTIVE session: H7 requires skipping sessions with active in-flight operations.
+			if (sess->in_flight > 0) {
+				++it;
+				continue;
+			}
+			const bool idle_expired = (now_ms - sess->last_activity_ms) >= sess->lease_timeout_ms;
+			const bool lifetime_expired = (now_ms - sess->created_ms) >= sess->max_lifetime_ms;
+			if (idle_expired || lifetime_expired) {
 				expired.push_back(std::move(sess));
 				it = state.active_txs.erase(it);
 			} else {
 				++it;
 			}
 		}
+		for (auto it = state.rolled_back_tx_tombstones.begin(); it != state.rolled_back_tx_tombstones.end();) {
+			if ((now_ms - it->second) >= kOwnerTxOutcomeRetentionMs) {
+				it = state.rolled_back_tx_tombstones.erase(it);
+			} else {
+				++it;
+			}
+		}
 	}
 	for (auto &sess : expired) {
-		RollbackAndCloseTxSession(sess);
+		InterruptAndRollbackTxSession(sess, "MESH_TX_EXPIRED: transaction lease expired");
 	}
 }
 
-void TxReaperLoop(MeshInstanceState *state) {
+void TxReaperLoop(std::shared_ptr<MeshTxReaperShared> self) {
 	while (true) {
+		if (self->stop.load(std::memory_order_acquire)) {
+			break;
+		}
+		uint64_t seen_epoch = 0;
 		{
-			std::unique_lock<std::mutex> lock(state->tx_reaper.mu);
-			if (state->tx_reaper.stop) {
+			std::lock_guard<std::mutex> lock(self->mu);
+			if (self->stop.load(std::memory_order_acquire)) {
 				break;
 			}
-			bool empty = false;
+			seen_epoch = self->wake_epoch;
+		}
+
+		auto db_pin = self->db_weak.lock();
+		if (!db_pin) {
+			break;
+		}
+
+		int64_t wait_ms = -1;
+		{
+			auto &state = GetMeshState(*db_pin);
+			bool should_reap = false;
+			bool has_entries = false;
 			int64_t earliest_expiry = std::numeric_limits<int64_t>::max();
+			const int64_t now_ms = NowEpochMs();
 			{
-				std::lock_guard<std::mutex> tx_lock(state->active_txs_mu);
-				empty = state->active_txs.empty();
-				for (const auto &kv : state->active_txs) {
-					if (kv.second) {
-						earliest_expiry =
-						    std::min(earliest_expiry, kv.second->last_activity_ms + kv.second->lease_timeout_ms);
+				std::lock_guard<std::mutex> tx_lock(state.active_txs_mu);
+				has_entries = !state.active_txs.empty() || !state.rolled_back_tx_tombstones.empty();
+				for (const auto &kv : state.active_txs) {
+					const auto &sess = kv.second;
+					if (!sess) {
+						should_reap = true;
+						break;
+					}
+					MeshTxSessionState st;
+					int64_t finished_ms = 0;
+					{
+						std::lock_guard<std::mutex> sguard(sess->state_mu);
+						st = sess->tx_state;
+						finished_ms = sess->finished_ms;
+					}
+					if (st == MeshTxSessionState::ACTIVE) {
+						if (sess->in_flight > 0) {
+							earliest_expiry = std::min(earliest_expiry, now_ms + 200);
+							continue;
+						}
+						const int64_t idle_exp = sess->last_activity_ms + sess->lease_timeout_ms;
+						const int64_t life_exp = sess->created_ms + sess->max_lifetime_ms;
+						const int64_t exp = std::min(idle_exp, life_exp);
+						if (exp <= now_ms) {
+							should_reap = true;
+							break;
+						}
+						earliest_expiry = std::min(earliest_expiry, exp);
+					} else if (st == MeshTxSessionState::COMMITTING) {
+						earliest_expiry = std::min(earliest_expiry, now_ms + 200);
+					} else {
+						const int64_t evict_at = finished_ms + kOwnerTxOutcomeRetentionMs;
+						if (evict_at <= now_ms) {
+							should_reap = true;
+							break;
+						}
+						earliest_expiry = std::min(earliest_expiry, evict_at);
+					}
+				}
+				if (!should_reap) {
+					for (const auto &kv : state.rolled_back_tx_tombstones) {
+						const int64_t evict_at = kv.second + kOwnerTxOutcomeRetentionMs;
+						if (evict_at <= now_ms) {
+							should_reap = true;
+							break;
+						}
+						earliest_expiry = std::min(earliest_expiry, evict_at);
 					}
 				}
 			}
-			if (empty) {
-				state->tx_reaper.cv.wait(lock, [&]() {
-					if (state->tx_reaper.stop) {
-						return true;
-					}
-					std::lock_guard<std::mutex> tx_lock(state->active_txs_mu);
-					return !state->active_txs.empty();
-				});
-				continue;
-			}
-			const int64_t now_ms = NowEpochMs();
-			if (earliest_expiry > now_ms) {
-				const int64_t wait_ms = std::clamp<int64_t>(earliest_expiry - now_ms, 10, 200);
-				state->tx_reaper.cv.wait_for(lock, std::chrono::milliseconds(wait_ms));
-				continue;
+			if (should_reap) {
+				ReapExpiredOwnerTxs(state);
+				wait_ms = 0;
+			} else if (has_entries && earliest_expiry < std::numeric_limits<int64_t>::max()) {
+				wait_ms = std::clamp<int64_t>(earliest_expiry - now_ms, 10, 200);
 			}
 		}
-		ReapExpiredOwnerTxs(*state);
+
+		// C1: Drop db_pin BEFORE sleeping. If reaping closed the last tx_conn keeping
+		// DatabaseInstance alive, db_pin.reset() triggers ~DatabaseInstance() -> ~MeshTxReaper(),
+		// which detaches this thread cleanly and sets self->stop = true.
+		db_pin.reset();
+		if (self->stop.load(std::memory_order_acquire)) {
+			break;
+		}
+		if (wait_ms == 0) {
+			continue;
+		}
+
+		std::unique_lock<std::mutex> lock(self->mu);
+		if (self->stop.load(std::memory_order_acquire)) {
+			break;
+		}
+		if (self->wake_epoch != seen_epoch) {
+			continue;
+		}
+		if (wait_ms < 0) {
+			self->cv.wait(lock, [&]() {
+				return self->stop.load(std::memory_order_acquire) || self->wake_epoch != seen_epoch;
+			});
+		} else {
+			self->cv.wait_for(lock, std::chrono::milliseconds(wait_ms), [&]() {
+				return self->stop.load(std::memory_order_acquire) || self->wake_epoch != seen_epoch;
+			});
+		}
 	}
 }
 
-void EnsureTxReaperStarted(MeshInstanceState &state) {
-	std::lock_guard<std::mutex> lock(state.tx_reaper.mu);
-	if (state.tx_reaper.stop) {
+void EnsureTxReaperStarted(DatabaseInstance &db, MeshInstanceState &state) {
+	auto self = state.tx_reaper.shared;
+	if (!self) {
 		return;
 	}
-	if (!state.tx_reaper.started) {
-		state.tx_reaper.thread = std::thread(TxReaperLoop, &state);
-		state.tx_reaper.started = true;
+	{
+		std::lock_guard<std::mutex> lock(self->mu);
+		if (self->stop.load(std::memory_order_acquire)) {
+			return;
+		}
+		if (self->db_weak.expired()) {
+			self->db_weak = db.shared_from_this();
+		}
+		if (!self->started) {
+			self->worker = std::thread(TxReaperLoop, self);
+			self->started = true;
+		}
+		self->wake_epoch++;
 	}
-	state.tx_reaper.cv.notify_one();
+	self->cv.notify_one();
 }
 
-std::shared_ptr<MeshOwnerTxSession> LookupOwnerTxSession(MeshInstanceState &state, const string &tx_id,
-                                                         const string &origin, const string &principal_key) {
+void StopTxReaper(MeshInstanceState &state) {
+	auto self = state.tx_reaper.shared;
+	if (!self) {
+		return;
+	}
+	std::thread to_join;
+	{
+		std::lock_guard<std::mutex> lock(self->mu);
+		self->stop.store(true, std::memory_order_release);
+		self->started = false;
+		if (self->worker.joinable()) {
+			to_join = std::move(self->worker);
+		}
+	}
+	self->cv.notify_all();
+	if (to_join.joinable()) {
+		if (to_join.get_id() == std::this_thread::get_id()) {
+			to_join.detach();
+		} else {
+			to_join.join();
+		}
+	}
+}
+
+std::shared_ptr<MeshOwnerTxSession> LookupAndAcquireOwnerTxSession(MeshInstanceState &state, const string &tx_id,
+                                                                   const string &origin, const string &principal_key,
+                                                                   ScopedTxInFlightGuard &guard_out) {
 	ReapExpiredOwnerTxs(state);
 	const int64_t now_ms = NowEpochMs();
 	std::shared_ptr<MeshOwnerTxSession> sess;
+	std::shared_ptr<MeshOwnerTxSession> expired_sess;
+	string err_msg;
 	{
 		std::lock_guard<std::mutex> guard(state.active_txs_mu);
 		auto it = state.active_txs.find(tx_id);
 		if (it == state.active_txs.end() || !it->second) {
-			throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' not found or expired on '%s'", tx_id,
-			                            state.node_id);
+			if (state.rolled_back_tx_tombstones.count(tx_id) > 0) {
+				err_msg = StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was rolled back on '%s'", tx_id,
+				                             state.node_id);
+			} else {
+				err_msg = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' not found or expired on '%s'", tx_id,
+				                             state.node_id);
+			}
+		} else {
+			auto candidate = it->second;
+			if (candidate->origin != origin || candidate->principal_key != principal_key) {
+				err_msg = StringUtil::Format("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
+				                             tx_id, origin);
+			} else {
+				MeshTxSessionState st;
+				string commit_err;
+				{
+					std::lock_guard<std::mutex> sguard(candidate->state_mu);
+					st = candidate->tx_state;
+					commit_err = candidate->commit_error;
+				}
+				if (st == MeshTxSessionState::ABORTED || candidate->closing.load(std::memory_order_acquire)) {
+					err_msg = commit_err.empty()
+					              ? StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was aborted on '%s'", tx_id,
+					                                   state.node_id)
+					              : commit_err;
+				} else if (st != MeshTxSessionState::ACTIVE) {
+					err_msg = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' is no longer active on '%s'",
+					                             tx_id, state.node_id);
+				} else if ((now_ms - candidate->created_ms) >= candidate->max_lifetime_ms) {
+					if (candidate->in_flight == 0) {
+						expired_sess = std::move(candidate);
+						state.active_txs.erase(it);
+					}
+					err_msg = StringUtil::Format("MESH_TX_EXPIRED: transaction '%s' exceeded maximum lifetime on '%s'",
+					                             tx_id, state.node_id);
+				} else if (candidate->in_flight == 0 &&
+				           (now_ms - candidate->last_activity_ms) >= candidate->lease_timeout_ms) {
+					expired_sess = std::move(candidate);
+					state.active_txs.erase(it);
+					err_msg = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' expired on '%s'", tx_id,
+					                             state.node_id);
+				} else {
+					candidate->in_flight++;
+					candidate->last_activity_ms = now_ms;
+					sess = std::move(candidate);
+				}
+			}
 		}
-		sess = it->second;
-		if (sess->origin != origin || sess->principal_key != principal_key) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'", tx_id,
-			                            origin);
-		}
-		sess->last_activity_ms = now_ms;
 	}
+	if (expired_sess) {
+		InterruptAndRollbackTxSession(expired_sess, "MESH_TX_EXPIRED: transaction expired");
+	}
+	if (!err_msg.empty()) {
+		throw InvalidInputException("%s", err_msg);
+	}
+	guard_out = ScopedTxInFlightGuard(&state, sess);
 	return sess;
-}
-
-void RefreshOwnerTxActivity(MeshInstanceState &state, const string &tx_id) {
-	std::lock_guard<std::mutex> guard(state.active_txs_mu);
-	auto it = state.active_txs.find(tx_id);
-	if (it != state.active_txs.end() && it->second) {
-		it->second->last_activity_ms = NowEpochMs();
-	}
 }
 
 void VerifySchemaHashOnTxConn(Connection &tx_conn, MeshInstanceState &state, const string &schema_hash_spec) {
@@ -814,6 +1086,10 @@ struct MeshExecBindData : public TableFunctionData {
 
 struct MeshExecGlobalState : public GlobalTableFunctionState {
 	~MeshExecGlobalState() override {
+		ReleaseExecutionResources(true);
+	}
+
+	void ReleaseExecutionResources(bool interrupt_conn) {
 		deadline_watchdog.Reset();
 		if (stream) {
 			try {
@@ -821,24 +1097,42 @@ struct MeshExecGlobalState : public GlobalTableFunctionState {
 			} catch (...) {
 			}
 		}
-		if (stream_conn) {
-			try {
-				stream_conn->Interrupt();
-			} catch (...) {
+		if (interrupt_conn) {
+			if (tx_session) {
+				std::lock_guard<std::mutex> cguard(tx_session->conn_mu);
+				if (tx_session->tx_conn) {
+					try {
+						tx_session->tx_conn->Interrupt();
+					} catch (...) {
+					}
+				}
+			} else if (stream_conn) {
+				try {
+					stream_conn->Interrupt();
+				} catch (...) {
+				}
 			}
 		}
 		stream.reset();
-		materialized_res.reset();
 		stream_conn.reset();
 		pool_lease.reset();
+		if (tx_exec_lock.owns_lock()) {
+			tx_exec_lock.unlock();
+		}
+		tx_in_flight_guard.Reset();
+		tx_session.reset();
 	}
 
 	unique_ptr<Connection> stream_conn;
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
-	unique_ptr<QueryResult> materialized_res;
 	unique_ptr<DataChunk> current_chunk;
 	std::shared_ptr<void> pool_lease;
 	ScopedDeadlineWatchdog deadline_watchdog;
+
+	// M14: Streaming owner-side in-tx QUERY holds tx_session + in-flight guard + exec_mu until EOF/close.
+	std::shared_ptr<MeshOwnerTxSession> tx_session;
+	ScopedTxInFlightGuard tx_in_flight_guard;
+	std::unique_lock<std::mutex> tx_exec_lock;
 
 	vector<vector<Value>> static_rows;
 	idx_t static_offset = 0;
@@ -1393,7 +1687,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		if (!env.tx_id.empty()) {
 			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
-			bind_data->tx_session = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
+			ScopedTxInFlightGuard bind_guard;
+			bind_data->tx_session = LookupAndAcquireOwnerTxSession(state, env.tx_id, env.origin, pkey, bind_guard);
 		}
 		return_types = {LogicalType::VARCHAR};
 		names = {"catalog_json"};
@@ -1421,25 +1716,35 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 				throw InvalidInputException("MESH_WRITE_DENIED(%s): remote writes are disabled by host policy",
 				                            state.node_id);
 			}
-		}
-		if (state.auth_mode == "quack_oauth") {
-			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			bind_data->has_auth_result = true;
-			maybe_pin_after_oauth();
-		} else if (env.kind != quack_mesh::EnvelopeKind::TX_ROLLBACK) {
-			Value aw_val;
-			bool allow_writes = false;
-			if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
-				allow_writes = aw_val.GetValue<bool>();
+			if (state.auth_mode == "quack_oauth") {
+				if (env.kind == quack_mesh::EnvelopeKind::TX_BEGIN) {
+					// M13: Enforce write-capability SQL policy on TX_BEGIN so read-only OAuth principals
+					// cannot reserve owner transaction slots or connections.
+					quack_mesh::Envelope write_probe = env;
+					write_probe.sql = "INSERT INTO main._quack_mesh_tx_begin_authz VALUES (1)";
+					bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, write_probe, true);
+				} else {
+					bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+				}
+				bind_data->has_auth_result = true;
+				maybe_pin_after_oauth();
+			} else {
+				Value aw_val;
+				bool allow_writes = false;
+				if (context.TryGetCurrentSetting(Identifier("mesh_allow_writes"), aw_val) && !aw_val.IsNull()) {
+					allow_writes = aw_val.GetValue<bool>();
+				}
+				const auto dec = quack_mesh::EvaluateMeshKeyFallback(true, allow_writes, true);
+				if (!dec.allowed) {
+					throw InvalidInputException(
+					    "MESH_WRITE_DENIED(%s): remote writes are disabled by default in mesh_key mode; "
+					    "run SET GLOBAL mesh_allow_writes = true on owner '%s' to enable",
+					    state.node_id, state.node_id);
+				}
 			}
-			const auto dec = quack_mesh::EvaluateMeshKeyFallback(true, allow_writes, true);
-			if (!dec.allowed) {
-				throw InvalidInputException(
-				    "MESH_WRITE_DENIED(%s): remote writes are disabled by default in mesh_key mode; "
-				    "run SET GLOBAL mesh_allow_writes = true on owner '%s' to enable",
-				    state.node_id, state.node_id);
-			}
 		}
+		// L4: TX_ROLLBACK intentionally skips OAuth JWT expiry validation (Ed25519 origin signature
+		// was already verified by VerifyOriginForMeshExec above) so expired JWTs can still roll back cleanly.
 		return_types = {LogicalType::VARCHAR};
 		names = {"status"};
 		return std::move(bind_data);
@@ -1456,11 +1761,15 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		// Wave 3 Feature C: Execute QUERY inside the owner's leased explicit DuckDB transaction
 		// session (bypassing bind_schema_cache so uncommitted DDL/DML in the tx is immediately visible).
 		if (!env.tx_id.empty()) {
+			if (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms) {
+				throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+			}
 			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
-			auto sess = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
+			ScopedTxInFlightGuard bind_guard;
+			auto sess = LookupAndAcquireOwnerTxSession(state, env.tx_id, env.origin, pkey, bind_guard);
 			{
 				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-				if (sess->closed || !sess->tx_conn) {
+				if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
 					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", env.tx_id,
 					                            state.node_id);
 				}
@@ -1469,8 +1778,15 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 				}
 				ApplyPerConnectionTimeZone(*sess->tx_conn, env.tz);
 				InvokeMeshExecutionBinder(state, *sess->tx_conn, env, bind_data->auth_result);
+				ScopedDeadlineWatchdog prep_wd(state, sess->tx_conn.get(), env.deadline_ms);
 				auto prep = sess->tx_conn->Prepare(env.sql);
-				if (prep->HasError()) {
+				const bool hit_deadline =
+				    prep_wd.Triggered() || (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms);
+				prep_wd.Reset();
+				if (prep->HasError() || hit_deadline) {
+					if (hit_deadline) {
+						throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+					}
 					throw InvalidInputException("MESH_QUERY_ERROR: %s", prep->GetError());
 				}
 				return_types = prep->GetTypes();
@@ -1481,7 +1797,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 					names.emplace_back(col_name);
 				}
 			}
-			RefreshOwnerTxActivity(state, env.tx_id);
 			bind_data->downstream_sql = env.sql;
 			bind_data->tx_session = std::move(sess);
 			return std::move(bind_data);
@@ -1646,11 +1961,12 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		}
 		if (!env.tx_id.empty()) {
 			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
-			auto sess = LookupOwnerTxSession(state, env.tx_id, env.origin, pkey);
+			ScopedTxInFlightGuard bind_guard;
+			auto sess = LookupAndAcquireOwnerTxSession(state, env.tx_id, env.origin, pkey, bind_guard);
 			if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
 			    !env.schema_hash.empty()) {
 				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-				if (sess->closed || !sess->tx_conn) {
+				if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
 					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", env.tx_id,
 					                            state.node_id);
 				}
@@ -1888,17 +2204,18 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
 			if (!bind.env.tx_id.empty()) {
 				const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
-				auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
+				ScopedTxInFlightGuard in_flight_guard;
+				auto sess =
+				    LookupAndAcquireOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey, in_flight_guard);
 				string cat_json;
 				{
 					std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-					if (sess->closed || !sess->tx_conn) {
+					if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
 						throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
 						                            bind.env.tx_id, state.node_id);
 					}
 					cat_json = ComputeCatalogJsonOnTxConn(*sess->tx_conn, state);
 				}
-				RefreshOwnerTxActivity(state, bind.env.tx_id);
 				gs->static_rows.push_back({Value(std::move(cat_json))});
 				return std::move(gs);
 			}
@@ -1910,37 +2227,122 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_BEGIN) {
+			if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
+				throw InvalidInputException("MESH_DEADLINE: TX_BEGIN deadline exceeded");
+			}
 			ReapExpiredOwnerTxs(state);
 			const uint64_t max_active = std::max<uint64_t>(1, GetMeshConfigUInt64(context, "mesh_max_active_txs", 32));
+			const uint64_t per_caller_cap =
+			    (max_active <= 2) ? max_active : std::max<uint64_t>(2, max_active / 2);
 			int64_t lease_timeout_ms =
 			    std::clamp<int64_t>(GetMeshConfigInt64(context, "mesh_tx_timeout_ms", 60000), 1000, 600000);
+			int64_t max_lifetime_ms = std::min<int64_t>(3600000, std::max<int64_t>(lease_timeout_ms * 10, 5000));
 			if (!bind.env.sql.empty()) {
 				Json opts = Json::parse(bind.env.sql, nullptr, false);
-				if (opts.is_object() && opts.contains("lease_timeout_ms") &&
-				    opts["lease_timeout_ms"].is_number_integer()) {
-					const int64_t req_ms =
-					    std::clamp<int64_t>(opts["lease_timeout_ms"].get<int64_t>(), 1000, 600000);
-					lease_timeout_ms = std::min(lease_timeout_ms, req_ms);
+				if (opts.is_object()) {
+					if (opts.contains("lease_timeout_ms") && opts["lease_timeout_ms"].is_number_integer()) {
+						const int64_t req_ms =
+						    std::clamp<int64_t>(opts["lease_timeout_ms"].get<int64_t>(), 1000, 600000);
+						lease_timeout_ms = std::min(lease_timeout_ms, req_ms);
+						max_lifetime_ms = std::min<int64_t>(3600000, std::max<int64_t>(lease_timeout_ms * 10, 5000));
+					}
+					if (opts.contains("max_lifetime_ms") && opts["max_lifetime_ms"].is_number_integer()) {
+						const int64_t req_life =
+						    std::clamp<int64_t>(opts["max_lifetime_ms"].get<int64_t>(), 1000, max_lifetime_ms);
+						max_lifetime_ms = std::min(max_lifetime_ms, req_life);
+					}
 				}
 			}
 			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
 			const int64_t now_ms = NowEpochMs();
+
+			auto count_active_locked = [&]() -> std::pair<uint64_t, uint64_t> {
+				uint64_t total_active = 0;
+				uint64_t caller_active = 0;
+				for (const auto &kv : state.active_txs) {
+					const auto &s = kv.second;
+					if (!s) {
+						continue;
+					}
+					MeshTxSessionState st;
+					{
+						std::lock_guard<std::mutex> sguard(s->state_mu);
+						st = s->tx_state;
+					}
+					if (st == MeshTxSessionState::ACTIVE) {
+						total_active++;
+						if (s->origin == bind.env.origin && s->principal_key == pkey) {
+							caller_active++;
+						}
+					}
+				}
+				return {total_active, caller_active};
+			};
+
+			std::shared_ptr<MeshOwnerTxSession> expired_existing;
+			string precheck_err;
+			bool already_active = false;
 			{
 				std::lock_guard<std::mutex> guard(state.active_txs_mu);
-				auto existing = state.active_txs.find(bind.env.tx_id);
-				if (existing != state.active_txs.end() && existing->second) {
-					if (existing->second->origin != bind.env.origin || existing->second->principal_key != pkey) {
-						throw InvalidInputException(
-						    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
+				if (!state.tx_accepting) {
+					precheck_err = StringUtil::Format("MESH_NOT_READY: node '%s' is shutting down transactions",
+					                                  state.node_id);
+				} else if (state.rolled_back_tx_tombstones.count(bind.env.tx_id) > 0) {
+					precheck_err = StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was rolled back on '%s'",
+					                                  bind.env.tx_id, state.node_id);
+				} else {
+					auto existing = state.active_txs.find(bind.env.tx_id);
+					if (existing != state.active_txs.end() && existing->second) {
+						auto &ex = existing->second;
+						if (ex->origin != bind.env.origin || ex->principal_key != pkey) {
+							precheck_err = StringUtil::Format(
+							    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
+						} else {
+							MeshTxSessionState st;
+							{
+								std::lock_guard<std::mutex> sguard(ex->state_mu);
+								st = ex->tx_state;
+							}
+							if (st != MeshTxSessionState::ACTIVE || ex->closing.load(std::memory_order_acquire)) {
+								precheck_err = StringUtil::Format(
+								    "MESH_TX_ABORTED: transaction '%s' is no longer open on '%s'", bind.env.tx_id,
+								    state.node_id);
+							} else if ((now_ms - ex->created_ms) >= ex->max_lifetime_ms) {
+								if (ex->in_flight == 0) {
+									expired_existing = std::move(ex);
+									state.active_txs.erase(existing);
+								}
+								precheck_err = StringUtil::Format(
+								    "MESH_TX_EXPIRED: transaction '%s' exceeded maximum lifetime on '%s'",
+								    bind.env.tx_id, state.node_id);
+							} else {
+								ex->last_activity_ms = now_ms;
+								already_active = true;
+							}
+						}
+					} else {
+						const auto [total_active, caller_active] = count_active_locked();
+						if (total_active >= max_active) {
+							precheck_err = StringUtil::Format(
+							    "MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
+							    static_cast<unsigned long long>(max_active), state.node_id);
+						} else if (caller_active >= per_caller_cap) {
+							precheck_err = StringUtil::Format(
+							    "MESH_OVERLOADED: caller '%s' reached per-caller active transaction cap (%llu) on '%s'",
+							    bind.env.origin, static_cast<unsigned long long>(per_caller_cap), state.node_id);
+						}
 					}
-					existing->second->last_activity_ms = now_ms;
-					gs->static_rows.push_back({Value("OK")});
-					return std::move(gs);
 				}
-				if (state.active_txs.size() >= max_active) {
-					throw InvalidInputException("MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
-					                            static_cast<unsigned long long>(max_active), state.node_id);
-				}
+			}
+			if (expired_existing) {
+				InterruptAndRollbackTxSession(expired_existing, "MESH_TX_EXPIRED: max lifetime exceeded");
+			}
+			if (!precheck_err.empty()) {
+				throw InvalidInputException("%s", precheck_err);
+			}
+			if (already_active) {
+				gs->static_rows.push_back({Value("OK")});
+				return std::move(gs);
 			}
 
 			// Ensure mesh_tmp schema exists before tx_conn starts its MVCC snapshot so >4 MiB staged writes
@@ -1967,36 +2369,81 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			sess->created_ms = NowEpochMs();
 			sess->last_activity_ms = sess->created_ms;
 			sess->lease_timeout_ms = lease_timeout_ms;
+			sess->max_lifetime_ms = max_lifetime_ms;
 			sess->tx_conn = make_uniq<Connection>(*context.db);
-			InvokeMeshHostConnectionMarker(state, *sess->tx_conn);
+			// M16: tx_conn runs remote user SQL and MUST NOT receive HostConnectionMarker (internal bypass);
+			// instead bind execution context via MeshExecutionBinder.
 			ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+			InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
 			auto beg = sess->tx_conn->Query("BEGIN TRANSACTION");
 			if (beg->HasError()) {
 				throw InvalidInputException("MESH_WRITE_ERROR: TX_BEGIN failed: %s", beg->GetError());
 			}
 
 			bool inserted = false;
+			string insert_err;
 			{
 				std::lock_guard<std::mutex> guard(state.active_txs_mu);
-				auto existing = state.active_txs.find(bind.env.tx_id);
-				if (existing != state.active_txs.end() && existing->second) {
-					if (existing->second->origin != bind.env.origin || existing->second->principal_key != pkey) {
-						throw InvalidInputException(
-						    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
-					}
-					existing->second->last_activity_ms = NowEpochMs();
-				} else if (state.active_txs.size() >= max_active) {
-					throw InvalidInputException("MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
-					                            static_cast<unsigned long long>(max_active), state.node_id);
+				const int64_t ins_now_ms = NowEpochMs();
+				// M12: Recheck shutdown, deadline, and rollback tombstones right before publishing session.
+				if (!state.tx_accepting) {
+					insert_err = StringUtil::Format("MESH_NOT_READY: node '%s' is shutting down transactions",
+					                                state.node_id);
+				} else if (bind.env.deadline_ms > 0 && ins_now_ms >= bind.env.deadline_ms) {
+					insert_err = "MESH_DEADLINE: TX_BEGIN deadline exceeded";
+				} else if (state.rolled_back_tx_tombstones.count(bind.env.tx_id) > 0) {
+					insert_err = StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was rolled back on '%s'",
+					                                bind.env.tx_id, state.node_id);
 				} else {
-					state.active_txs.emplace(bind.env.tx_id, sess);
-					inserted = true;
+					auto existing = state.active_txs.find(bind.env.tx_id);
+					if (existing != state.active_txs.end() && existing->second) {
+						auto &ex = existing->second;
+						if (ex->origin != bind.env.origin || ex->principal_key != pkey) {
+							insert_err = StringUtil::Format(
+							    "MESH_AUTHZ_DENIED: transaction '%s' already owned by another caller", bind.env.tx_id);
+						} else {
+							MeshTxSessionState st;
+							{
+								std::lock_guard<std::mutex> sguard(ex->state_mu);
+								st = ex->tx_state;
+							}
+							if (st != MeshTxSessionState::ACTIVE || ex->closing.load(std::memory_order_acquire)) {
+								insert_err = StringUtil::Format(
+								    "MESH_TX_ABORTED: transaction '%s' is no longer open on '%s'", bind.env.tx_id,
+								    state.node_id);
+							} else if ((ins_now_ms - ex->created_ms) >= ex->max_lifetime_ms) {
+								insert_err = StringUtil::Format(
+								    "MESH_TX_EXPIRED: transaction '%s' exceeded maximum lifetime on '%s'",
+								    bind.env.tx_id, state.node_id);
+							} else {
+								ex->last_activity_ms = ins_now_ms;
+							}
+						}
+					} else {
+						const auto [total_active, caller_active] = count_active_locked();
+						if (total_active >= max_active) {
+							insert_err = StringUtil::Format(
+							    "MESH_OVERLOADED: maximum active transactions (%llu) reached on '%s'",
+							    static_cast<unsigned long long>(max_active), state.node_id);
+						} else if (caller_active >= per_caller_cap) {
+							insert_err = StringUtil::Format(
+							    "MESH_OVERLOADED: caller '%s' reached per-caller active transaction cap (%llu) on '%s'",
+							    bind.env.origin, static_cast<unsigned long long>(per_caller_cap), state.node_id);
+						} else {
+							state.active_txs.emplace(bind.env.tx_id, sess);
+							inserted = true;
+						}
+					}
 				}
 			}
+			if (!insert_err.empty()) {
+				InterruptAndRollbackTxSession(sess, insert_err);
+				throw InvalidInputException("%s", insert_err);
+			}
 			if (!inserted) {
-				RollbackAndCloseTxSession(sess);
+				InterruptAndRollbackTxSession(sess, "duplicate TX_BEGIN");
 			} else {
-				EnsureTxReaperStarted(state);
+				EnsureTxReaperStarted(*context.db, state);
 			}
 			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
@@ -2005,25 +2452,89 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_COMMIT) {
+			if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
+				throw InvalidInputException("MESH_DEADLINE: TX_COMMIT deadline exceeded");
+			}
 			ReapExpiredOwnerTxs(state);
 			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
 			std::shared_ptr<MeshOwnerTxSession> sess;
+			bool wait_for_committing = false;
+			bool already_committed = false;
+			bool found_tombstone = false;
+			string prior_abort_err;
 			{
 				std::lock_guard<std::mutex> guard(state.active_txs_mu);
 				auto it = state.active_txs.find(bind.env.tx_id);
 				if (it != state.active_txs.end() && it->second) {
-					if (it->second->origin != bind.env.origin || it->second->principal_key != pkey) {
+					auto candidate = it->second;
+					if (candidate->origin != bind.env.origin || candidate->principal_key != pkey) {
 						throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
 						                            bind.env.tx_id, bind.env.origin);
 					}
-					sess = std::move(it->second);
-					state.active_txs.erase(it);
+					std::lock_guard<std::mutex> sguard(candidate->state_mu);
+					if (candidate->tx_state == MeshTxSessionState::COMMITTED) {
+						already_committed = true;
+					} else if (candidate->tx_state == MeshTxSessionState::ABORTED) {
+						prior_abort_err = candidate->commit_error.empty()
+						                      ? StringUtil::Format("MESH_TX_ABORTED: transaction '%s' was aborted on '%s'",
+						                                           bind.env.tx_id, state.node_id)
+						                      : candidate->commit_error;
+					} else if (candidate->tx_state == MeshTxSessionState::COMMITTING) {
+						sess = std::move(candidate);
+						wait_for_committing = true;
+					} else {
+						// M4: Keep sess in active_txs in COMMITTING state until durable outcome is recorded.
+						if (candidate->closing.load(std::memory_order_acquire)) {
+							prior_abort_err = StringUtil::Format("MESH_TX_ABORTED: transaction '%s' is closing on '%s'",
+							                                     bind.env.tx_id, state.node_id);
+						} else {
+							candidate->tx_state = MeshTxSessionState::COMMITTING;
+							sess = std::move(candidate);
+						}
+					}
+				} else if (state.rolled_back_tx_tombstones.count(bind.env.tx_id) > 0) {
+					found_tombstone = true;
 				}
 			}
+			if (already_committed) {
+				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
+				                 NowEpochMs(), 1, 0, "idempotent_replay");
+				gs->static_rows.push_back({Value("OK")});
+				return std::move(gs);
+			}
+			if (!prior_abort_err.empty()) {
+				throw InvalidInputException("%s", prior_abort_err);
+			}
+			if (wait_for_committing && sess) {
+				std::unique_lock<std::mutex> sguard(sess->state_mu);
+				while (sess->tx_state == MeshTxSessionState::COMMITTING) {
+					if (bind.env.deadline_ms > 0) {
+						const int64_t rem = bind.env.deadline_ms - NowEpochMs();
+						if (rem <= 0) {
+							throw InvalidInputException("MESH_DEADLINE: timed out waiting for in-flight TX_COMMIT");
+						}
+						sess->state_cv.wait_for(sguard, std::chrono::milliseconds(std::min<int64_t>(rem, 100)));
+					} else {
+						sess->state_cv.wait_for(sguard, std::chrono::milliseconds(100));
+					}
+				}
+				if (sess->tx_state == MeshTxSessionState::COMMITTED) {
+					RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
+					                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms,
+					                 NowEpochMs(), NowEpochMs(), 1, 0, "idempotent_replay");
+					gs->static_rows.push_back({Value("OK")});
+					return std::move(gs);
+				}
+				throw InvalidInputException(
+				    "%s", sess->commit_error.empty()
+				              ? StringUtil::Format("MESH_TX_ABORTED: transaction '%s' failed to commit", bind.env.tx_id)
+				              : sess->commit_error);
+			}
+
 			const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
 			if (!sess) {
-				// Idempotent replay check: if (tx_id, -99) is already in write_log, succeed cleanly.
-				bool already_committed = false;
+				// Idempotent replay fallback after 60s outcome-cache eviction: check durable write_log(-99).
 				{
 					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
 					Connection check_conn(*context.db);
@@ -2043,47 +2554,103 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					gs->static_rows.push_back({Value("OK")});
 					return std::move(gs);
 				}
+				if (found_tombstone) {
+					throw InvalidInputException("MESH_TX_ABORTED: transaction '%s' was rolled back on '%s'",
+					                            bind.env.tx_id, state.node_id);
+				}
 				throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' not found or expired on '%s'",
 				                            bind.env.tx_id, state.node_id);
 			}
 
 			string commit_err;
+			bool manifest_mismatch = false;
+			bool hit_deadline = false;
 			{
 				std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-				if (sess->closed || !sess->tx_conn) {
-					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
-					                            bind.env.tx_id, state.node_id);
-				}
-				for (const auto &stbl : sess->stage_tables) {
-					sess->tx_conn->Query("DROP TABLE IF EXISTS " + QualifiedMeshTmpTable(state, stbl));
-				}
-				auto log_res = sess->tx_conn->Query(StringUtil::Format(
-				    "INSERT INTO %s (qid, batch, applied_at, rows) VALUES (%s, -99, TIMESTAMP %s, 0)", wl_tbl,
-				    SqlQuote(bind.env.tx_id), SqlQuote(FormatEpochMsUtc(NowEpochMs()))));
-				if (log_res->HasError()) {
-					commit_err = "write_log insert failed: " + log_res->GetError();
-					try {
-						sess->tx_conn->Query("ROLLBACK");
-					} catch (...) {
-					}
+				if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
+					commit_err = StringUtil::Format("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
+					                                bind.env.tx_id, state.node_id);
 				} else {
-					auto com = sess->tx_conn->Query("COMMIT");
-					if (com->HasError()) {
-						commit_err = "COMMIT failed: " + com->GetError();
-						try {
-							sess->tx_conn->Query("ROLLBACK");
-						} catch (...) {
+					InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
+					// M11: Verify signed write-set manifest before committing.
+					if (!bind.env.sql.empty()) {
+						const string expected_manifest = ComputeTxWriteSetManifest(sess->applied_write_order);
+						if (bind.env.sql != expected_manifest) {
+							manifest_mismatch = true;
+							commit_err = StringUtil::Format(
+							    "MESH_TX_MANIFEST_MISMATCH: expected '%s', got '%s' for transaction '%s'",
+							    expected_manifest, bind.env.sql, bind.env.tx_id);
+							try {
+								sess->tx_conn->Query("ROLLBACK");
+							} catch (...) {
+							}
 						}
 					}
+					if (commit_err.empty()) {
+						ScopedDeadlineWatchdog commit_wd(state, sess->tx_conn.get(), bind.env.deadline_ms);
+						for (const auto &stbl : sess->stage_tables) {
+							sess->tx_conn->Query("DROP TABLE IF EXISTS " + QualifiedMeshTmpTable(state, stbl));
+						}
+						auto log_res = sess->tx_conn->Query(StringUtil::Format(
+						    "INSERT INTO %s (qid, batch, applied_at, rows) VALUES (%s, -99, TIMESTAMP %s, 0)", wl_tbl,
+						    SqlQuote(bind.env.tx_id), SqlQuote(FormatEpochMsUtc(NowEpochMs()))));
+						if (commit_wd.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
+							hit_deadline = true;
+							commit_err = "MESH_DEADLINE: TX_COMMIT deadline exceeded";
+							try {
+								sess->tx_conn->Query("ROLLBACK");
+							} catch (...) {
+							}
+						} else if (log_res->HasError()) {
+							commit_err = "MESH_WRITE_ERROR: write_log insert failed: " + log_res->GetError();
+							try {
+								sess->tx_conn->Query("ROLLBACK");
+							} catch (...) {
+							}
+						} else {
+							auto com = sess->tx_conn->Query("COMMIT");
+							if (commit_wd.Triggered()) {
+								hit_deadline = true;
+								commit_err = "MESH_DEADLINE: TX_COMMIT deadline exceeded";
+								try {
+									sess->tx_conn->Query("ROLLBACK");
+								} catch (...) {
+								}
+							} else if (com->HasError()) {
+								commit_err = "MESH_WRITE_ERROR: COMMIT failed: " + com->GetError();
+								try {
+									sess->tx_conn->Query("ROLLBACK");
+								} catch (...) {
+								}
+							}
+						}
+						commit_wd.Reset();
+					}
+					{
+						std::lock_guard<std::mutex> conn_guard(sess->conn_mu);
+						sess->closed = true;
+						sess->tx_conn.reset();
+					}
 				}
-				sess->closed = true;
-				sess->tx_conn.reset();
+			}
+			{
+				std::lock_guard<std::mutex> sguard(sess->state_mu);
+				if (commit_err.empty()) {
+					sess->tx_state = MeshTxSessionState::COMMITTED;
+				} else {
+					sess->tx_state = MeshTxSessionState::ABORTED;
+					sess->commit_error = commit_err;
+				}
+				sess->finished_ms = NowEpochMs();
+				sess->state_cv.notify_all();
 			}
 			if (!commit_err.empty()) {
 				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
 				                 NowEpochMs(), 0, 0, commit_err);
-				throw InvalidInputException("MESH_WRITE_ERROR: %s", commit_err);
+				(void)manifest_mismatch;
+				(void)hit_deadline;
+				throw InvalidInputException("%s", commit_err);
 			}
 			InvalidateBindSchemaCache(state);
 			try {
@@ -2098,22 +2665,41 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_ROLLBACK) {
 			ReapExpiredOwnerTxs(state);
-			const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
 			std::shared_ptr<MeshOwnerTxSession> sess;
+			bool already_committed = false;
 			{
 				std::lock_guard<std::mutex> guard(state.active_txs_mu);
+				const int64_t rb_now_ms = NowEpochMs();
 				auto it = state.active_txs.find(bind.env.tx_id);
 				if (it != state.active_txs.end() && it->second) {
-					if (it->second->origin != bind.env.origin || it->second->principal_key != pkey) {
+					// L4: Verify origin ownership (Ed25519 verified); do not require OAuth JWT principal match
+					// so expired JWTs can still roll back cleanly.
+					if (it->second->origin != bind.env.origin) {
 						throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
 						                            bind.env.tx_id, bind.env.origin);
 					}
-					sess = std::move(it->second);
-					state.active_txs.erase(it);
+					MeshTxSessionState st;
+					{
+						std::lock_guard<std::mutex> sguard(it->second->state_mu);
+						st = it->second->tx_state;
+					}
+					if (st == MeshTxSessionState::COMMITTED || st == MeshTxSessionState::COMMITTING) {
+						already_committed = true;
+					} else {
+						sess = std::move(it->second);
+						state.active_txs.erase(it);
+						RecordRolledBackTxTombstoneLocked(state, bind.env.tx_id, rb_now_ms);
+					}
+				} else {
+					// M12: Record tombstone even when tx_id is not yet present to block late/out-of-order TX_BEGIN.
+					RecordRolledBackTxTombstoneLocked(state, bind.env.tx_id, rb_now_ms);
 				}
 			}
 			if (sess) {
-				RollbackAndCloseTxSession(sess);
+				InterruptAndRollbackTxSession(sess, "MESH_TX_ABORTED: transaction rolled back");
+			}
+			if (!already_committed) {
+				EnsureTxReaperStarted(*context.db, state);
 			}
 			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, NowEpochMs(),
@@ -2125,15 +2711,21 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE ||
 		    bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+			if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
+				throw InvalidInputException("MESH_DEADLINE: write deadline exceeded");
+			}
 			if (!bind.env.tx_id.empty()) {
 				const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
-				auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
+				ScopedTxInFlightGuard in_flight_guard;
+				auto sess =
+				    LookupAndAcquireOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey, in_flight_guard);
 				int64_t affected_rows = 0;
 				bool was_replay = false;
+				bool hit_deadline = false;
 				string write_err;
 				{
 					std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-					if (sess->closed || !sess->tx_conn) {
+					if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
 						throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
 						                            bind.env.tx_id, state.node_id);
 					}
@@ -2149,6 +2741,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 							VerifySchemaHashOnTxConn(*sess->tx_conn, state, bind.env.schema_hash);
 						}
 						ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+						InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
 						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
 							const string stage_base = "q_" + SanitizeIdentifierSuffix(bind.env.qid);
 							if (std::find(sess->stage_tables.begin(), sess->stage_tables.end(), stage_base) ==
@@ -2156,8 +2749,15 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 								sess->stage_tables.push_back(stage_base);
 							}
 						}
+						// M10: Enforce query deadline watchdog on in-tx writes.
+						ScopedDeadlineWatchdog write_wd(state, sess->tx_conn.get(), bind.env.deadline_ms);
 						auto exec_res = sess->tx_conn->Query(bind.env.sql);
-						if (exec_res->HasError()) {
+						hit_deadline = write_wd.Triggered() ||
+						               (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
+						write_wd.Reset();
+						if (hit_deadline) {
+							write_err = "MESH_DEADLINE: write deadline exceeded";
+						} else if (exec_res->HasError()) {
 							write_err = exec_res->GetError();
 						} else {
 							if (auto res_chunk = exec_res->Fetch();
@@ -2166,6 +2766,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 								affected_rows = res_chunk->GetValue(0, 0).GetValue<int64_t>();
 							}
 							sess->applied_write_rows[write_key] = affected_rows;
+							sess->applied_write_order.push_back(write_key);
 							if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
 								const string stage_base = "q_" + SanitizeIdentifierSuffix(bind.env.qid);
 								sess->tx_conn->Query("DROP TABLE IF EXISTS " +
@@ -2174,11 +2775,13 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						}
 					}
 				}
-				RefreshOwnerTxActivity(state, bind.env.tx_id);
 				if (!write_err.empty()) {
 					RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 					                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
 					                 NowEpochMs(), 0, 0, write_err);
+					if (hit_deadline) {
+						throw InvalidInputException("%s", write_err);
+					}
 					throw InvalidInputException("MESH_WRITE_ERROR: %s", write_err);
 				}
 				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
@@ -2248,8 +2851,19 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					if (beg->HasError()) {
 						throw InvalidInputException("MESH_WRITE_ERROR: BEGIN failed: %s", beg->GetError());
 					}
+					// M10: Enforce deadline watchdog on non-tx remote writes as well.
+					ScopedDeadlineWatchdog write_wd(state, &check_conn, bind.env.deadline_ms);
 					auto exec_res = check_conn.Query(bind.env.sql);
-					if (exec_res->HasError()) {
+					const bool hit_deadline =
+					    write_wd.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
+					write_wd.Reset();
+					if (hit_deadline) {
+						check_conn.Query("ROLLBACK");
+						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+							drop_stage_tables();
+						}
+						write_err = "MESH_DEADLINE: write deadline exceeded";
+					} else if (exec_res->HasError()) {
 						check_conn.Query("ROLLBACK");
 						if (bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
 							drop_stage_tables();
@@ -2286,6 +2900,9 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0,
 				                 NowEpochMs(), 0, 0, write_err);
+				if (write_err.find("MESH_DEADLINE") != string::npos) {
+					throw InvalidInputException("%s", write_err);
+				}
 				throw InvalidInputException("MESH_WRITE_ERROR: %s", write_err);
 			}
 			if (!was_replay && (bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
@@ -2340,31 +2957,33 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 	}
 
-	// Wave 3 Feature C: Owner-side QUERY inside an active leased transaction session.
-	// Execute on session->tx_conn under exec_mu, materialize result into QueryResultStream,
-	// and release exec_mu immediately before returning so a slow/aborted consumer can never
-	// hold tx_conn's lock or leave a dangling open stream on tx_conn.
+	// Wave 3 Feature C + M14: Stream owner-side QUERY inside an active leased transaction session
+	// using Connection::Submit() + QueryResultStream (O(chunk) memory, no full-result buffering).
+	// MeshExecGlobalState holds tx_session + tx_in_flight_guard + tx_exec_lock until EOF/close/abort,
+	// with deadline_watchdog armed so hung consumers or slow scans still terminate promptly.
 	if (!bind.is_relay && !bind.env.tx_id.empty()) {
 		const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
-		auto sess = LookupOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey);
-		unique_ptr<QueryResult> res;
-		bool hit_deadline = false;
-		{
-			std::lock_guard<std::mutex> exec_guard(sess->exec_mu);
-			if (sess->closed || !sess->tx_conn) {
-				throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", bind.env.tx_id,
-				                            state.node_id);
-			}
-			ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
-			InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
-			ScopedDeadlineWatchdog tx_wd(state, sess->tx_conn.get(), bind.env.deadline_ms);
-			res = sess->tx_conn->Query(bind.downstream_sql);
-			hit_deadline = tx_wd.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
-			tx_wd.Reset();
+		ScopedTxInFlightGuard in_flight_guard;
+		auto sess = LookupAndAcquireOwnerTxSession(state, bind.env.tx_id, bind.env.origin, pkey, in_flight_guard);
+		std::unique_lock<std::mutex> exec_lock(sess->exec_mu);
+		if (sess->closed || !sess->tx_conn || sess->closing.load(std::memory_order_acquire)) {
+			throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", bind.env.tx_id,
+			                            state.node_id);
 		}
-		RefreshOwnerTxActivity(state, bind.env.tx_id);
-		if (res->HasError() || hit_deadline) {
+		ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
+		InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);
+		// Move session ownership + lock into gs BEFORE arming watchdog & Submit so ~MeshExecGlobalState()
+		// always disarms watchdog and closes stream before releasing exec_mu and in_flight_guard.
+		gs->tx_session = std::move(sess);
+		gs->tx_in_flight_guard = std::move(in_flight_guard);
+		gs->tx_exec_lock = std::move(exec_lock);
+		gs->deadline_watchdog.Arm(state, gs->tx_session->tx_conn.get(), bind.env.deadline_ms);
+		auto res = gs->tx_session->tx_conn->Submit(bind.downstream_sql);
+		if (res->HasError()) {
+			const bool hit_deadline =
+			    gs->deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms);
 			const string err_msg = hit_deadline ? "MESH_DEADLINE: query deadline exceeded" : res->GetError();
+			gs->ReleaseExecutionResources(hit_deadline);
 			RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
 			                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs->t0_ms, 0, NowEpochMs(),
 			                 0, 0, ExtractCleanMeshError(err_msg), 1, static_cast<int32_t>(bind.env.hop));
@@ -2373,7 +2992,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			}
 			throw InvalidInputException("MESH_QUERY_ERROR: %s", err_msg);
 		}
-		gs->materialized_res = std::move(res);
+		gs->stream = make_uniq<QueryResultStream<ChunkFormat>>(std::move(res));
 		return std::move(gs);
 	}
 
@@ -2441,7 +3060,7 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	auto &gs = data.global_state->Cast<MeshExecGlobalState>();
 	auto &state = GetMeshState(context);
 
-	if (!gs.stream && !gs.materialized_res) {
+	if (!gs.stream) {
 		idx_t count = 0;
 		while (gs.static_offset < gs.static_rows.size() && count < STANDARD_VECTOR_SIZE) {
 			const auto &row = gs.static_rows[gs.static_offset++];
@@ -2454,56 +3073,9 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		return;
 	}
 
-	if (gs.materialized_res) {
-		if (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms) {
-			if (!gs.trace_recorded) {
-				gs.trace_recorded = true;
-				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
-				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs.t0_ms,
-				                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "MESH_DEADLINE", 1,
-				                 static_cast<int32_t>(bind.env.hop));
-			}
-			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded during stream");
-		}
-		gs.current_chunk = gs.materialized_res->Fetch();
-		if (!gs.current_chunk || gs.current_chunk->size() == 0) {
-			output.SetCardinalityUnsafe(0);
-			if (!gs.trace_recorded) {
-				gs.trace_recorded = true;
-				RecordTraceLocal(*context.db, state, bind.env.qid, "owner",
-				                 bind.env.hop > 0 ? bind.env.route[bind.env.hop - 1] : "", "", gs.t0_ms,
-				                 gs.t_first_ms, NowEpochMs(), gs.total_rows, gs.total_bytes, "", 1,
-				                 static_cast<int32_t>(bind.env.hop));
-			}
-			return;
-		}
-		if (gs.t_first_ms == 0) {
-			gs.t_first_ms = NowEpochMs();
-		}
-		gs.total_rows += static_cast<int64_t>(gs.current_chunk->size());
-		gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
-		output.Reference(*gs.current_chunk);
-		return;
-	}
-
 	auto abort_on_deadline = [&]() {
-		gs.deadline_watchdog.Reset();
 		MarkPooledLeaseUnhealthy(gs.pool_lease);
-		if (gs.stream) {
-			try {
-				gs.stream->Close();
-			} catch (...) {
-			}
-		}
-		if (gs.stream_conn) {
-			try {
-				gs.stream_conn->Interrupt();
-			} catch (...) {
-			}
-		}
-		gs.stream.reset();
-		gs.stream_conn.reset();
-		gs.pool_lease.reset();
+		gs.ReleaseExecutionResources(true);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
@@ -2527,16 +3099,13 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 		if (gs.deadline_watchdog.Triggered() || (bind.env.deadline_ms > 0 && NowEpochMs() >= bind.env.deadline_ms)) {
 			abort_on_deadline();
 		}
-		gs.deadline_watchdog.Reset();
 		const string msg = ex.what();
 		if (gs.pool_lease && (IsRetryableMeshTransportError(msg) ||
 		                      msg.find("Transferred a partial file") != string::npos ||
 		                      msg.find("IO Error") != string::npos)) {
 			MarkPooledLeaseUnhealthy(gs.pool_lease);
 		}
-		gs.stream.reset();
-		gs.stream_conn.reset();
-		gs.pool_lease.reset();
+		gs.ReleaseExecutionResources(false);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
 			RecordTraceLocal(*context.db, state, bind.env.qid, bind.is_relay ? "relay" : "owner",
@@ -2558,10 +3127,7 @@ void MeshExecScan(ClientContext &context, TableFunctionInput &data, DataChunk &o
 	}
 
 	if (!gs.current_chunk || gs.current_chunk->size() == 0) {
-		gs.deadline_watchdog.Reset();
-		gs.stream.reset();
-		gs.stream_conn.reset();
-		gs.pool_lease.reset();
+		gs.ReleaseExecutionResources(false);
 		output.SetCardinalityUnsafe(0);
 		if (!gs.trace_recorded) {
 			gs.trace_recorded = true;
@@ -2741,7 +3307,9 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 } // namespace
 
 MeshOwnerTxSession::~MeshOwnerTxSession() {
-	std::lock_guard<std::mutex> guard(exec_mu);
+	closing.store(true, std::memory_order_release);
+	std::lock_guard<std::mutex> exec_guard(exec_mu);
+	std::lock_guard<std::mutex> conn_guard(conn_mu);
 	if (!closed && tx_conn) {
 		closed = true;
 		try {
@@ -2753,18 +3321,72 @@ MeshOwnerTxSession::~MeshOwnerTxSession() {
 }
 
 MeshTxReaper::~MeshTxReaper() {
+	if (!shared) {
+		return;
+	}
 	std::thread to_join;
 	{
-		std::lock_guard<std::mutex> lock(mu);
-		stop = true;
-		if (thread.joinable()) {
-			to_join = std::move(thread);
+		std::lock_guard<std::mutex> lock(shared->mu);
+		shared->stop.store(true, std::memory_order_release);
+		shared->started = false;
+		if (shared->worker.joinable()) {
+			to_join = std::move(shared->worker);
 		}
 	}
-	cv.notify_all();
+	shared->cv.notify_all();
 	if (to_join.joinable()) {
-		to_join.join();
+		// C1: If reaping the last tx_conn dropped the last DatabaseInstance reference on the
+		// reaper thread itself, detach cleanly instead of self-joining (which triggers std::terminate).
+		if (to_join.get_id() == std::this_thread::get_id()) {
+			to_join.detach();
+		} else {
+			to_join.join();
+		}
 	}
+}
+
+void CloseAllOwnerTxs(MeshInstanceState &state) {
+	vector<std::shared_ptr<MeshOwnerTxSession>> to_close;
+	{
+		std::lock_guard<std::mutex> guard(state.active_txs_mu);
+		state.tx_accepting = false;
+		to_close.reserve(state.active_txs.size());
+		for (auto &kv : state.active_txs) {
+			if (kv.second) {
+				to_close.push_back(std::move(kv.second));
+			}
+		}
+		state.active_txs.clear();
+		state.rolled_back_tx_tombstones.clear();
+	}
+	for (auto &sess : to_close) {
+		InterruptAndRollbackTxSession(sess, "MESH_NOT_READY: node shutting down");
+	}
+	StopTxReaper(state);
+}
+
+void ResetOwnerTxManager(MeshInstanceState &state) {
+	{
+		std::lock_guard<std::mutex> guard(state.active_txs_mu);
+		state.tx_accepting = true;
+	}
+	if (auto self = state.tx_reaper.shared) {
+		std::lock_guard<std::mutex> lock(self->mu);
+		if (!self->started) {
+			self->stop.store(false, std::memory_order_release);
+		}
+	}
+}
+
+string ComputeTxWriteSetManifest(const vector<string> &ordered_write_keys) {
+	string canonical;
+	for (const auto &k : ordered_write_keys) {
+		canonical += k;
+		canonical.push_back('\n');
+	}
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
+	return "manifest_sha256=" + HexEncodeTxSha256(digest) + ";count=" + std::to_string(ordered_write_keys.size());
 }
 
 string QuoteMeshSqlIdentifier(const string &ident) {
@@ -2994,21 +3616,25 @@ RouteDispatchInfo BuildRouteDispatchInfoForPath(MeshInstanceState &state, const 
 
 unique_ptr<QueryResult> ExecuteDispatchInfoMaterialized(DatabaseInstance &db, MeshInstanceState &state,
                                                         const RouteDispatchInfo &info, int64_t timeout_ms) {
+	// M7: Compute a single deadline budget at entry and enforce it across pooled + ephemeral fallback.
 	const int64_t effective_timeout_ms = std::clamp<int64_t>(timeout_ms, 50, 86400000);
+	const int64_t deadline_ms = NowEpochMs() + effective_timeout_ms;
 	if (!info.is_self) {
 		const uint64_t pool_size = GetEffectivePoolSize(db);
+		const int64_t pooled_budget_ms = std::max<int64_t>(50, deadline_ms - NowEpochMs());
 		PooledTransportResult pooled_out;
 		string pool_err;
 		if (TrySubmitPooledQuackQuery(state, info.first_hop_id, info.next_uri, info.link_disable_ssl,
-		                              info.effective_token, info.inner_sql, effective_timeout_ms, pool_size, pooled_out,
+		                              info.effective_token, info.inner_sql, pooled_budget_ms, pool_size, pooled_out,
 		                              pool_err)) {
-			const int64_t deadline_ms = NowEpochMs() + effective_timeout_ms;
 			ScopedDeadlineWatchdog wd(state, pooled_out.conn.get(), deadline_ms);
 			auto types = pooled_out.res->GetTypes();
 			auto names = pooled_out.res->GetNames();
 			auto stmt_type = pooled_out.res->GetStatementType();
 			auto stmt_props = pooled_out.res->GetStatementProperties();
 			auto client_props = pooled_out.res->client_properties;
+			// L5: Clear raw ClientContext pointer before destroying pooled Connection.
+			client_props.client_context = nullptr;
 			auto col = make_uniq<ColumnDataCollection>(Allocator::DefaultAllocator(), types);
 			string fetch_err;
 			try {
@@ -3048,15 +3674,26 @@ unique_ptr<QueryResult> ExecuteDispatchInfoMaterialized(DatabaseInstance &db, Me
 		}
 	}
 
+	const int64_t remaining_ms = deadline_ms - NowEpochMs();
+	if (remaining_ms <= 0) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
 	Connection conn(db);
 	InvokeMeshHostConnectionMarker(state, conn);
 	if (!info.is_self) {
-		ApplyPerConnectionHttpSettings(conn, effective_timeout_ms);
+		ApplyPerConnectionHttpSettings(conn, std::max<int64_t>(50, remaining_ms));
 	}
+	ScopedDeadlineWatchdog wd(state, &conn, deadline_ms);
 	auto res = conn.Query(info.ephemeral_sql);
+	const bool hit_deadline = wd.Triggered() || (NowEpochMs() >= deadline_ms && res->HasError());
+	wd.Reset();
+	if (hit_deadline) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
 	if (res->HasError()) {
 		throw InvalidInputException("%s", res->GetError());
 	}
+	res->client_properties.client_context = nullptr;
 	return res;
 }
 
@@ -3636,6 +4273,29 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 		loader.RegisterFunction(bloom_set);
 	}
 
+	{
+		auto active_tx_count_fn = [](DataChunk &args, ExpressionState &expr_state, Vector &result) {
+			auto &mesh_state = GetMeshState(expr_state.GetContext());
+			int64_t count = 0;
+			{
+				std::lock_guard<std::mutex> guard(mesh_state.active_txs_mu);
+				for (const auto &kv : mesh_state.active_txs) {
+					if (!kv.second) {
+						continue;
+					}
+					std::lock_guard<std::mutex> sguard(kv.second->state_mu);
+					if (kv.second->tx_state == MeshTxSessionState::ACTIVE) {
+						count++;
+					}
+				}
+			}
+			result.SetVectorType(VectorType::CONSTANT_VECTOR);
+			ConstantVector::GetData<int64_t>(result)[0] = count;
+		};
+		ScalarFunction fn("mesh_active_tx_count", {}, LogicalType::BIGINT, active_tx_count_fn);
+		fn.SetVolatile();
+		loader.RegisterFunction(fn);
+	}
 	{
 		TableFunction fn("mesh_exec", {LogicalType::VARCHAR}, MeshExecScan, MeshExecBind, MeshExecInitGlobal);
 		loader.RegisterFunction(fn);
