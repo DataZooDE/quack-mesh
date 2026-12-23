@@ -1,6 +1,18 @@
 #include "quack_mesh/dns_resolver.hpp"
 #include "quack_mesh/crypto_ed25519.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <cstddef>
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,6 +21,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -81,17 +94,87 @@ bool IsValidIpLiteral(const std::string &host) {
 	return inet_pton(AF_INET6, host.c_str(), &v6) == 1;
 }
 
+#ifdef _WIN32
+using SocketFd = SOCKET;
+inline constexpr SocketFd kInvalidSock = INVALID_SOCKET;
+using SSizeCompat = std::ptrdiff_t;
+using SockLenCompat = int;
+inline void EnsureDnsWinsock() {
+	static const bool ok = [] {
+		WSADATA wsa{};
+		return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+	}();
+	(void)ok;
+}
+inline void CloseSock(SocketFd fd) {
+	if (fd != INVALID_SOCKET) {
+		::closesocket(fd);
+	}
+}
+inline int LastSockErr() {
+	return ::WSAGetLastError();
+}
+inline bool IsSockWouldBlock(int e) {
+	return e == WSAEWOULDBLOCK || e == WSAEINTR;
+}
+inline bool IsSockInterrupted(int e) {
+	return e == WSAEINTR;
+}
+inline bool IsSockInProgress(int e) {
+	return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS;
+}
+inline int PollSock(pollfd *pfd, int timeout_ms) {
+	return ::WSAPoll(pfd, 1, timeout_ms);
+}
+inline void SetNonBlocking(SocketFd fd) {
+	u_long mode = 1;
+	(void)::ioctlsocket(fd, FIONBIO, &mode);
+}
+inline constexpr int kSendFlags = 0;
+#else
+using SocketFd = int;
+inline constexpr SocketFd kInvalidSock = -1;
+using SSizeCompat = ssize_t;
+using SockLenCompat = socklen_t;
+inline void EnsureDnsWinsock() {}
+inline void CloseSock(SocketFd fd) {
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+inline int LastSockErr() {
+	return errno;
+}
+inline bool IsSockWouldBlock(int e) {
+	return e == EINTR || e == EAGAIN || e == EWOULDBLOCK;
+}
+inline bool IsSockInterrupted(int e) {
+	return e == EINTR;
+}
+inline bool IsSockInProgress(int e) {
+	return e == EINPROGRESS;
+}
+inline int PollSock(pollfd *pfd, int timeout_ms) {
+	return poll(pfd, 1, timeout_ms);
+}
+inline void SetNonBlocking(SocketFd fd) {
+	const int flags = fcntl(fd, F_GETFL, 0);
+	if (flags >= 0) {
+		(void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	}
+}
+inline constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
 struct SocketGuard {
-	int fd = -1;
-	explicit SocketGuard(int f = -1) : fd(f) {}
+	SocketFd fd = kInvalidSock;
+	explicit SocketGuard(SocketFd f = kInvalidSock) : fd(f) {}
 	SocketGuard(const SocketGuard &) = delete;
 	SocketGuard &operator=(const SocketGuard &) = delete;
 	~SocketGuard() {
-		if (fd >= 0) {
-			close(fd);
-		}
+		CloseSock(fd);
 	}
-	int get() const {
+	SocketFd get() const {
 		return fd;
 	}
 };
@@ -108,7 +191,7 @@ struct AddrInfoGuard {
 	}
 };
 
-bool BuildSockAddr(const DnsNameserver &ns, sockaddr_storage &ss, socklen_t &len_out) {
+bool BuildSockAddr(const DnsNameserver &ns, sockaddr_storage &ss, SockLenCompat &len_out) {
 	std::memset(&ss, 0, sizeof(ss));
 	in_addr v4{};
 	if (inet_pton(AF_INET, ns.host.c_str(), &v4) == 1) {
@@ -116,7 +199,7 @@ bool BuildSockAddr(const DnsNameserver &ns, sockaddr_storage &ss, socklen_t &len
 		a->sin_family = AF_INET;
 		a->sin_addr = v4;
 		a->sin_port = htons(ns.port);
-		len_out = sizeof(sockaddr_in);
+		len_out = static_cast<SockLenCompat>(sizeof(sockaddr_in));
 		return true;
 	}
 	in6_addr v6{};
@@ -125,7 +208,7 @@ bool BuildSockAddr(const DnsNameserver &ns, sockaddr_storage &ss, socklen_t &len
 		a->sin6_family = AF_INET6;
 		a->sin6_addr = v6;
 		a->sin6_port = htons(ns.port);
-		len_out = sizeof(sockaddr_in6);
+		len_out = static_cast<SockLenCompat>(sizeof(sockaddr_in6));
 		return true;
 	}
 	return false;
@@ -143,7 +226,7 @@ int RemainingTimeoutMs(std::chrono::steady_clock::time_point deadline) {
 	return static_cast<int>(ms);
 }
 
-bool SendAllWithTimeout(int fd, const uint8_t *buf, size_t len, std::chrono::steady_clock::time_point deadline) {
+bool SendAllWithTimeout(SocketFd fd, const uint8_t *buf, size_t len, std::chrono::steady_clock::time_point deadline) {
 	size_t sent = 0;
 	while (sent < len) {
 		const int rem = RemainingTimeoutMs(deadline);
@@ -151,16 +234,17 @@ bool SendAllWithTimeout(int fd, const uint8_t *buf, size_t len, std::chrono::ste
 			return false;
 		}
 		pollfd pfd{fd, POLLOUT, 0};
-		const int prc = poll(&pfd, 1, rem);
+		const int prc = PollSock(&pfd, rem);
 		if (prc <= 0) {
-			if (prc < 0 && errno == EINTR) {
+			if (prc < 0 && IsSockInterrupted(LastSockErr())) {
 				continue;
 			}
 			return false;
 		}
-		const ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+		const SSizeCompat n =
+		    send(fd, reinterpret_cast<const char *>(buf + sent), static_cast<int>(len - sent), kSendFlags);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (IsSockWouldBlock(LastSockErr())) {
 				continue;
 			}
 			return false;
@@ -173,7 +257,7 @@ bool SendAllWithTimeout(int fd, const uint8_t *buf, size_t len, std::chrono::ste
 	return true;
 }
 
-bool RecvAllWithTimeout(int fd, uint8_t *buf, size_t len, std::chrono::steady_clock::time_point deadline) {
+bool RecvAllWithTimeout(SocketFd fd, uint8_t *buf, size_t len, std::chrono::steady_clock::time_point deadline) {
 	size_t got = 0;
 	while (got < len) {
 		const int rem = RemainingTimeoutMs(deadline);
@@ -181,16 +265,16 @@ bool RecvAllWithTimeout(int fd, uint8_t *buf, size_t len, std::chrono::steady_cl
 			return false;
 		}
 		pollfd pfd{fd, POLLIN, 0};
-		const int prc = poll(&pfd, 1, rem);
+		const int prc = PollSock(&pfd, rem);
 		if (prc <= 0) {
-			if (prc < 0 && errno == EINTR) {
+			if (prc < 0 && IsSockInterrupted(LastSockErr())) {
 				continue;
 			}
 			return false;
 		}
-		const ssize_t n = recv(fd, buf + got, len - got, 0);
+		const SSizeCompat n = recv(fd, reinterpret_cast<char *>(buf + got), static_cast<int>(len - got), 0);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (IsSockWouldBlock(LastSockErr())) {
 				continue;
 			}
 			return false;
@@ -205,14 +289,15 @@ bool RecvAllWithTimeout(int fd, uint8_t *buf, size_t len, std::chrono::steady_cl
 
 bool ExchangeUdp(const DnsNameserver &ns, const std::vector<uint8_t> &query, uint16_t expected_tx_id, int timeout_ms,
                  std::vector<uint8_t> &resp_out, std::string &err) {
+	EnsureDnsWinsock();
 	sockaddr_storage ss{};
-	socklen_t slen = 0;
+	SockLenCompat slen = 0;
 	if (!BuildSockAddr(ns, ss, slen)) {
 		err = "invalid nameserver IP: " + ns.host;
 		return false;
 	}
 	SocketGuard sock(socket(ss.ss_family, SOCK_DGRAM, 0));
-	if (sock.get() < 0) {
+	if (sock.get() == kInvalidSock) {
 		err = "failed to create UDP socket";
 		return false;
 	}
@@ -221,10 +306,7 @@ bool ExchangeUdp(const DnsNameserver &ns, const std::vector<uint8_t> &query, uin
 		err = "UDP connect failed for " + ns.host;
 		return false;
 	}
-	const int flags = fcntl(sock.get(), F_GETFL, 0);
-	if (flags >= 0) {
-		(void)fcntl(sock.get(), F_SETFL, flags | O_NONBLOCK);
-	}
+	SetNonBlocking(sock.get());
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(50, timeout_ms));
 	if (!SendAllWithTimeout(sock.get(), query.data(), query.size(), deadline)) {
@@ -240,9 +322,9 @@ bool ExchangeUdp(const DnsNameserver &ns, const std::vector<uint8_t> &query, uin
 			return false;
 		}
 		pollfd pfd{sock.get(), POLLIN, 0};
-		const int prc = poll(&pfd, 1, rem);
+		const int prc = PollSock(&pfd, rem);
 		if (prc < 0) {
-			if (errno == EINTR) {
+			if (IsSockInterrupted(LastSockErr())) {
 				continue;
 			}
 			err = "UDP poll failed";
@@ -252,9 +334,9 @@ bool ExchangeUdp(const DnsNameserver &ns, const std::vector<uint8_t> &query, uin
 			err = "UDP DNS query timed out";
 			return false;
 		}
-		const ssize_t n = recv(sock.get(), buf.data(), buf.size(), 0);
+		const SSizeCompat n = recv(sock.get(), reinterpret_cast<char *>(buf.data()), static_cast<int>(buf.size()), 0);
 		if (n < 0) {
-			if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+			if (IsSockWouldBlock(LastSockErr())) {
 				continue;
 			}
 			err = "UDP recv failed";
@@ -274,30 +356,28 @@ bool ExchangeUdp(const DnsNameserver &ns, const std::vector<uint8_t> &query, uin
 
 bool ExchangeTcp(const DnsNameserver &ns, const std::vector<uint8_t> &query, int timeout_ms,
                  std::vector<uint8_t> &resp_out, std::string &err) {
+	EnsureDnsWinsock();
 	if (query.size() > 65535) {
 		err = "DNS TCP query too large";
 		return false;
 	}
 	sockaddr_storage ss{};
-	socklen_t slen = 0;
+	SockLenCompat slen = 0;
 	if (!BuildSockAddr(ns, ss, slen)) {
 		err = "invalid nameserver IP: " + ns.host;
 		return false;
 	}
 	SocketGuard sock(socket(ss.ss_family, SOCK_STREAM, 0));
-	if (sock.get() < 0) {
+	if (sock.get() == kInvalidSock) {
 		err = "failed to create TCP socket";
 		return false;
 	}
-	const int flags = fcntl(sock.get(), F_GETFL, 0);
-	if (flags >= 0) {
-		(void)fcntl(sock.get(), F_SETFL, flags | O_NONBLOCK);
-	}
+	SetNonBlocking(sock.get());
 
 	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(50, timeout_ms));
 	int crc = connect(sock.get(), reinterpret_cast<const sockaddr *>(&ss), slen);
 	if (crc != 0) {
-		if (errno != EINPROGRESS) {
+		if (!IsSockInProgress(LastSockErr())) {
 			err = "TCP connect failed for " + ns.host;
 			return false;
 		}
@@ -308,9 +388,9 @@ bool ExchangeTcp(const DnsNameserver &ns, const std::vector<uint8_t> &query, int
 				return false;
 			}
 			pollfd pfd{sock.get(), POLLOUT, 0};
-			const int prc = poll(&pfd, 1, rem);
+			const int prc = PollSock(&pfd, rem);
 			if (prc < 0) {
-				if (errno == EINTR) {
+				if (IsSockInterrupted(LastSockErr())) {
 					continue;
 				}
 				err = "TCP connect poll failed";
@@ -321,8 +401,9 @@ bool ExchangeTcp(const DnsNameserver &ns, const std::vector<uint8_t> &query, int
 				return false;
 			}
 			int so_err = 0;
-			socklen_t so_len = sizeof(so_err);
-			if (getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			SockLenCompat so_len = static_cast<SockLenCompat>(sizeof(so_err));
+			if (getsockopt(sock.get(), SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&so_err), &so_len) != 0 ||
+			    so_err != 0) {
 				err = "TCP DNS connect error";
 				return false;
 			}
@@ -720,6 +801,54 @@ SystemDnsResolver::SystemDnsResolver(std::vector<DnsNameserver> custom_nameserve
 }
 
 std::vector<DnsNameserver> SystemDnsResolver::ReadSystemNameservers() {
+#ifdef _WIN32
+	EnsureDnsWinsock();
+	ULONG buflen = 16384;
+	std::vector<uint8_t> buf(buflen);
+	auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+	ULONG rc = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buflen);
+	if (rc == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(buflen);
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+		rc = ::GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, nullptr, addrs, &buflen);
+	}
+	if (rc != NO_ERROR) {
+		return {};
+	}
+	std::vector<DnsNameserver> out;
+	std::unordered_set<std::string> seen;
+	for (auto *aa = addrs; aa != nullptr; aa = aa->Next) {
+		for (auto *dns = aa->FirstDnsServerAddress; dns != nullptr; dns = dns->Next) {
+			if (!dns->Address.lpSockaddr) {
+				continue;
+			}
+			char ipbuf[INET6_ADDRSTRLEN] = {};
+			const auto fam = dns->Address.lpSockaddr->sa_family;
+			if (fam == AF_INET) {
+				const auto *a = reinterpret_cast<const sockaddr_in *>(dns->Address.lpSockaddr);
+				if (inet_ntop(AF_INET, &a->sin_addr, ipbuf, sizeof(ipbuf)) != nullptr) {
+					std::string s(ipbuf);
+					if (seen.insert(s).second) {
+						out.push_back({std::move(s), 53});
+					}
+				}
+			} else if (fam == AF_INET6) {
+				const auto *a = reinterpret_cast<const sockaddr_in6 *>(dns->Address.lpSockaddr);
+				if (inet_ntop(AF_INET6, &a->sin6_addr, ipbuf, sizeof(ipbuf)) != nullptr) {
+					std::string s(ipbuf);
+					// Skip Windows legacy site-local placeholder DNS addresses (fec0:0:0:ffff::*)
+					if (s.rfind("fec0:0:0:ffff:", 0) == 0) {
+						continue;
+					}
+					if (seen.insert(s).second) {
+						out.push_back({std::move(s), 53});
+					}
+				}
+			}
+		}
+	}
+	return out;
+#else
 	std::ifstream f("/etc/resolv.conf");
 	if (!f.is_open()) {
 		return {};
@@ -727,9 +856,11 @@ std::vector<DnsNameserver> SystemDnsResolver::ReadSystemNameservers() {
 	std::ostringstream oss;
 	oss << f.rdbuf();
 	return ParseResolvConfContent(oss.str());
+#endif
 }
 
 DnsHostResult SystemDnsResolver::ResolveHost(const std::string &fqdn) {
+	EnsureDnsWinsock();
 	DnsHostResult result;
 	const std::string clean = NormalizeCacheKey(fqdn);
 	if (clean.empty() || clean.size() > 253) {

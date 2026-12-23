@@ -88,7 +88,7 @@ private:
 
 	MdnsConfig config_;
 	ClockFn clock_;
-	int sock_fd_ = -1;
+	intptr_t sock_fd_ = -1;
 	uint16_t bound_port_ = 0;
 	std::atomic<bool> running_{false};
 	std::thread worker_;

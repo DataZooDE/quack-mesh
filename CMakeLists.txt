@@ -64,6 +64,10 @@ target_compile_features(${LOADABLE_EXTENSION_NAME} PRIVATE cxx_std_17)
 
 target_link_libraries(${EXTENSION_NAME} OpenSSL::Crypto nlohmann_json::nlohmann_json)
 target_link_libraries(${LOADABLE_EXTENSION_NAME} OpenSSL::Crypto nlohmann_json::nlohmann_json)
+if(WIN32)
+    target_link_libraries(${EXTENSION_NAME} ws2_32 iphlpapi shell32)
+    target_link_libraries(${LOADABLE_EXTENSION_NAME} ws2_32 iphlpapi shell32)
+endif()
 
 install(
     TARGETS ${EXTENSION_NAME}
@@ -100,6 +104,9 @@ if(QUACK_MESH_BUILD_TESTS)
         target_include_directories(quack_mesh_unit_tests PRIVATE "${CMAKE_CURRENT_LIST_DIR}/src/include")
         target_compile_features(quack_mesh_unit_tests PRIVATE cxx_std_17)
         target_link_libraries(quack_mesh_unit_tests PRIVATE Catch2::Catch2WithMain OpenSSL::Crypto nlohmann_json::nlohmann_json)
+        if(WIN32)
+            target_link_libraries(quack_mesh_unit_tests PRIVATE ws2_32 iphlpapi shell32)
+        endif()
         set_target_properties(quack_mesh_unit_tests PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/test"
         )

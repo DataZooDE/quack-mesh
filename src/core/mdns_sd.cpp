@@ -3,6 +3,18 @@
 #include "quack_mesh/dns_resolver.hpp"
 #include "quack_mesh/tunnel_spec.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <cstddef>
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +24,7 @@
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -463,7 +476,87 @@ bool ParseMdnsPacket(const uint8_t *pkt, size_t pkt_len, std::vector<std::pair<s
 	return true;
 }
 
+#ifdef _WIN32
+using MdnsSockFd = SOCKET;
+inline constexpr MdnsSockFd kInvalidMdnsSock = INVALID_SOCKET;
+using MdnsSSize = std::ptrdiff_t;
+using MdnsSockLen = int;
+inline void EnsureMdnsWinsock() {
+	static const bool ok = [] {
+		WSADATA wsa{};
+		return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+	}();
+	(void)ok;
+}
+inline void CloseMdnsSock(MdnsSockFd fd) {
+	if (fd != INVALID_SOCKET) {
+		::closesocket(fd);
+	}
+}
+inline int PollMdnsSock(pollfd *pfd, int timeout_ms) {
+	return ::WSAPoll(pfd, 1, timeout_ms);
+}
+inline std::string LastSockErrText() {
+	return "WSA error " + std::to_string(::WSAGetLastError());
+}
+#else
+using MdnsSockFd = int;
+inline constexpr MdnsSockFd kInvalidMdnsSock = -1;
+using MdnsSSize = ssize_t;
+using MdnsSockLen = socklen_t;
+inline void EnsureMdnsWinsock() {}
+inline void CloseMdnsSock(MdnsSockFd fd) {
+	if (fd >= 0) {
+		close(fd);
+	}
+}
+inline int PollMdnsSock(pollfd *pfd, int timeout_ms) {
+	return poll(pfd, 1, timeout_ms);
+}
+inline std::string LastSockErrText() {
+	return std::strerror(errno);
+}
+#endif
+
 std::string MdnsService::DetectLocalIpv4() {
+#ifdef _WIN32
+	EnsureMdnsWinsock();
+	ULONG buflen = 16384;
+	std::vector<uint8_t> buf(buflen);
+	auto *addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+	ULONG rc = ::GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+	                                  nullptr, addrs, &buflen);
+	if (rc == ERROR_BUFFER_OVERFLOW) {
+		buf.resize(buflen);
+		addrs = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+		rc = ::GetAdaptersAddresses(AF_INET, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+		                            nullptr, addrs, &buflen);
+	}
+	if (rc != NO_ERROR) {
+		return "127.0.0.1";
+	}
+	for (auto *aa = addrs; aa != nullptr; aa = aa->Next) {
+		if (aa->OperStatus != IfOperStatusUp || aa->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+			continue;
+		}
+		for (auto *ua = aa->FirstUnicastAddress; ua != nullptr; ua = ua->Next) {
+			if (!ua->Address.lpSockaddr || ua->Address.lpSockaddr->sa_family != AF_INET) {
+				continue;
+			}
+			const auto *a = reinterpret_cast<const sockaddr_in *>(ua->Address.lpSockaddr);
+			char ipbuf[INET_ADDRSTRLEN] = {};
+			if (inet_ntop(AF_INET, &a->sin_addr, ipbuf, sizeof(ipbuf)) == nullptr) {
+				continue;
+			}
+			std::string ip(ipbuf);
+			if (ip.rfind("169.254.", 0) == 0 || ip == "127.0.0.1") {
+				continue;
+			}
+			return ip;
+		}
+	}
+	return "127.0.0.1";
+#else
 	ifaddrs *ifaddr = nullptr;
 	if (getifaddrs(&ifaddr) != 0 || ifaddr == nullptr) {
 		return "127.0.0.1";
@@ -497,6 +590,7 @@ std::string MdnsService::DetectLocalIpv4() {
 		return preferred;
 	}
 	return fallback.empty() ? "127.0.0.1" : fallback;
+#endif
 }
 
 MdnsService::MdnsService(MdnsConfig config, ClockFn clock) : config_(std::move(config)), clock_(std::move(clock)) {
@@ -523,16 +617,17 @@ bool MdnsService::Start(std::string &err) {
 		config_.ip_address = DetectLocalIpv4();
 	}
 
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) {
+	EnsureMdnsWinsock();
+	MdnsSockFd fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd == kInvalidMdnsSock) {
 		err = "failed to create mDNS UDP socket";
 		return false;
 	}
 
 	int reuse = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
 #ifdef SO_REUSEPORT
-	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuse, sizeof(reuse));
+	setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, reinterpret_cast<const char *>(&reuse), sizeof(reuse));
 #endif
 
 	sockaddr_in bind_addr{};
@@ -545,13 +640,13 @@ bool MdnsService::Start(std::string &err) {
 	}
 
 	if (bind(fd, reinterpret_cast<const sockaddr *>(&bind_addr), sizeof(bind_addr)) != 0) {
-		err = "failed to bind mDNS UDP socket: " + std::string(std::strerror(errno));
-		close(fd);
+		err = "failed to bind mDNS UDP socket: " + LastSockErrText();
+		CloseMdnsSock(fd);
 		return false;
 	}
 
 	sockaddr_in actual{};
-	socklen_t alen = sizeof(actual);
+	MdnsSockLen alen = static_cast<MdnsSockLen>(sizeof(actual));
 	if (getsockname(fd, reinterpret_cast<sockaddr *>(&actual), &alen) == 0) {
 		bound_port_ = ntohs(actual.sin_port);
 	}
@@ -560,7 +655,7 @@ bool MdnsService::Start(std::string &err) {
 		ip_mreq mreq{};
 		if (inet_pton(AF_INET, config_.multicast_group.c_str(), &mreq.imr_multiaddr) != 1) {
 			err = "invalid mDNS multicast group: " + config_.multicast_group;
-			close(fd);
+			CloseMdnsSock(fd);
 			return false;
 		}
 		// Always bind multicast TX/RX to an explicit interface IPv4 when available so
@@ -577,21 +672,21 @@ bool MdnsService::Start(std::string &err) {
 		} else {
 			mreq.imr_interface.s_addr = htonl(INADDR_ANY);
 		}
-		if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) != 0) {
-			err = "IP_ADD_MEMBERSHIP failed for mDNS group " + config_.multicast_group + ": " + std::strerror(errno);
-			close(fd);
+		if (setsockopt(fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<const char *>(&mreq), sizeof(mreq)) != 0) {
+			err = "IP_ADD_MEMBERSHIP failed for mDNS group " + config_.multicast_group + ": " + LastSockErrText();
+			CloseMdnsSock(fd);
 			return false;
 		}
 		unsigned char loop = 1;
-		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
+		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_LOOP, reinterpret_cast<const char *>(&loop), sizeof(loop));
 		unsigned char ttl = 255;
-		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof(ttl));
+		setsockopt(fd, IPPROTO_IP, IP_MULTICAST_TTL, reinterpret_cast<const char *>(&ttl), sizeof(ttl));
 		if (have_iface) {
-			setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &iface, sizeof(iface));
+			setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<const char *>(&iface), sizeof(iface));
 		}
 	}
 
-	sock_fd_ = fd;
+	sock_fd_ = static_cast<intptr_t>(fd);
 	running_.store(true);
 
 	// Emit initial unsolicited announcement on startup (best-effort)
@@ -606,11 +701,13 @@ bool MdnsService::Start(std::string &err) {
 				std::lock_guard<std::mutex> lk(mu_);
 				for (uint16_t p : loopback_peer_ports_) {
 					dst.sin_port = htons(p);
-					sendto(sock_fd_, ann.data(), ann.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+					sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(ann.data()),
+					       static_cast<int>(ann.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 				}
 			} else {
 				dst.sin_port = htons(config_.mdns_port);
-				sendto(sock_fd_, ann.data(), ann.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+				sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(ann.data()),
+				       static_cast<int>(ann.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 			}
 		}
 	}
@@ -622,8 +719,8 @@ bool MdnsService::Start(std::string &err) {
 		const std::string self_host = self_lower + ".local";
 
 		while (running_.load()) {
-			pollfd pfd{sock_fd_, POLLIN, 0};
-			const int prc = poll(&pfd, 1, 40);
+			pollfd pfd{static_cast<MdnsSockFd>(sock_fd_), POLLIN, 0};
+			const int prc = PollMdnsSock(&pfd, 40);
 			if (prc <= 0) {
 				continue;
 			}
@@ -631,10 +728,10 @@ bool MdnsService::Start(std::string &err) {
 				continue;
 			}
 			sockaddr_in from{};
-			socklen_t flen = sizeof(from);
-			const ssize_t n =
-			    recvfrom(sock_fd_, buf.data(), buf.size(), 0, reinterpret_cast<sockaddr *>(&from), &flen);
-			if (n < static_cast<ssize_t>(kMdnsHeaderLen)) {
+			MdnsSockLen flen = static_cast<MdnsSockLen>(sizeof(from));
+			const MdnsSSize n = recvfrom(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<char *>(buf.data()),
+			                             static_cast<int>(buf.size()), 0, reinterpret_cast<sockaddr *>(&from), &flen);
+			if (n < static_cast<MdnsSSize>(kMdnsHeaderLen)) {
 				continue;
 			}
 
@@ -679,7 +776,8 @@ bool MdnsService::Start(std::string &err) {
 						}
 						std::lock_guard<std::mutex> lk(mu_);
 						if (sock_fd_ >= 0) {
-							sendto(sock_fd_, ann.data(), ann.size(), 0, reinterpret_cast<const sockaddr *>(&dst),
+							sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(ann.data()),
+							       static_cast<int>(ann.size()), 0, reinterpret_cast<const sockaddr *>(&dst),
 							       sizeof(dst));
 						}
 					}
@@ -701,7 +799,7 @@ void MdnsService::Stop() {
 		worker_.join();
 	}
 
-	int fd_to_close = -1;
+	intptr_t fd_to_close = -1;
 	std::vector<uint16_t> peers_copy;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
@@ -721,16 +819,16 @@ void MdnsService::Stop() {
 			if (config_.loopback_only) {
 				for (uint16_t p : peers_copy) {
 					dst.sin_port = htons(p);
-					sendto(fd_to_close, goodbye.data(), goodbye.size(), 0,
-					       reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+					sendto(static_cast<MdnsSockFd>(fd_to_close), reinterpret_cast<const char *>(goodbye.data()),
+					       static_cast<int>(goodbye.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 				}
 			} else {
 				dst.sin_port = htons(config_.mdns_port);
-				sendto(fd_to_close, goodbye.data(), goodbye.size(), 0,
-				       reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+				sendto(static_cast<MdnsSockFd>(fd_to_close), reinterpret_cast<const char *>(goodbye.data()),
+				       static_cast<int>(goodbye.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 			}
 		}
-		close(fd_to_close);
+		CloseMdnsSock(static_cast<MdnsSockFd>(fd_to_close));
 	}
 }
 
@@ -808,12 +906,13 @@ std::vector<MdnsPeerRecord> MdnsService::Browse(int timeout_ms) {
 			if (config_.loopback_only) {
 				for (uint16_t p : loopback_peer_ports_) {
 					dst.sin_port = htons(p);
-					sendto(sock_fd_, qpkt.data(), qpkt.size(), 0, reinterpret_cast<const sockaddr *>(&dst),
-					       sizeof(dst));
+					sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(qpkt.data()),
+					       static_cast<int>(qpkt.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 				}
 			} else {
 				dst.sin_port = htons(config_.mdns_port);
-				sendto(sock_fd_, qpkt.data(), qpkt.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+				sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(qpkt.data()),
+				       static_cast<int>(qpkt.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 			}
 		}
 	}
@@ -867,12 +966,13 @@ bool MdnsService::ResolvePeer(const std::string &node_id, MdnsPeerRecord &out, i
 				if (config_.loopback_only) {
 					for (uint16_t p : loopback_peer_ports_) {
 						dst.sin_port = htons(p);
-						sendto(sock_fd_, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr *>(&dst),
-						       sizeof(dst));
+						sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(pkt.data()),
+						       static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 					}
 				} else {
 					dst.sin_port = htons(config_.mdns_port);
-					sendto(sock_fd_, pkt.data(), pkt.size(), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+					sendto(static_cast<MdnsSockFd>(sock_fd_), reinterpret_cast<const char *>(pkt.data()),
+					       static_cast<int>(pkt.size()), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
 				}
 			};
 			if (ok_srv) {

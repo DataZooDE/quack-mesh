@@ -57,6 +57,14 @@ namespace duckdb {
 
 namespace {
 
+void SetEnvCompat(const char *name, const char *value) {
+#ifdef _WIN32
+	_putenv_s(name, value);
+#else
+	setenv(name, value, 1);
+#endif
+}
+
 using Json = nlohmann::json;
 
 // ---------------------------------------------------------------------------
@@ -410,8 +418,8 @@ void StartQuackListener(ClientContext &context, MeshInstanceState &state, const 
 			conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
 			           "; SET GLOBAL enable_server_cert_verification = true;");
 		}
-		setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
-		setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
+		SetEnvCompat("SSL_CERT_FILE", state.ssl_ca_file.c_str());
+		SetEnvCompat("CURL_CA_BUNDLE", state.ssl_ca_file.c_str());
 	}
 	if (!config_locked) {
 		auto set_res = conn.Query("SET GLOBAL quack_authentication_function = 'quack_mesh_check_token'; "
@@ -709,16 +717,22 @@ bool GetBoolParam(const CallArgsBindData &input, const char *name, bool fallback
 }
 
 int64_t IntervalToMs(interval_t iv) {
-	constexpr __int128 kMaxMs = std::numeric_limits<int64_t>::max() / 2;
-	__int128 total = static_cast<__int128>(iv.months) * 30 * 86400 * 1000 +
-	                 static_cast<__int128>(iv.days) * 86400 * 1000 + (iv.micros / 1000);
-	if (total > kMaxMs) {
-		return static_cast<int64_t>(kMaxMs);
-	}
-	if (total < -kMaxMs) {
-		return static_cast<int64_t>(-kMaxMs);
-	}
-	return static_cast<int64_t>(total);
+	constexpr int64_t kMaxMs = std::numeric_limits<int64_t>::max() / 2;
+	constexpr int64_t kMsPerDay = 86400LL * 1000LL;
+	constexpr int64_t kMsPerMonth = 30LL * kMsPerDay;
+	auto saturating_add = [](int64_t a, int64_t b) {
+		if (b > 0 && a > kMaxMs - b) {
+			return kMaxMs;
+		}
+		if (b < 0 && a < -kMaxMs - b) {
+			return -kMaxMs;
+		}
+		return a + b;
+	};
+	int64_t total = std::clamp(static_cast<int64_t>(iv.months) * kMsPerMonth, -kMaxMs, kMaxMs);
+	total = saturating_add(total, static_cast<int64_t>(iv.days) * kMsPerDay);
+	total = saturating_add(total, iv.micros / 1000);
+	return total;
 }
 
 bool HasNamedParam(const CallArgsBindData &input, const char *name) {
@@ -1332,8 +1346,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				ca_conn.Query("SET GLOBAL ca_cert_file = " + SqlQuote(state.ssl_ca_file) +
 				              "; SET GLOBAL enable_server_cert_verification = true;");
 			}
-			setenv("SSL_CERT_FILE", state.ssl_ca_file.c_str(), 1);
-			setenv("CURL_CA_BUNDLE", state.ssl_ca_file.c_str(), 1);
+			SetEnvCompat("SSL_CERT_FILE", state.ssl_ca_file.c_str());
+			SetEnvCompat("CURL_CA_BUNDLE", state.ssl_ca_file.c_str());
 		}
 		state.started_at_ms = NowEpochMs();
 		const bool has_paired_links = std::any_of(state.links.begin(), state.links.end(),
