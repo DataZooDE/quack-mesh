@@ -720,7 +720,7 @@ int64_t IntervalToMs(interval_t iv) {
 	constexpr int64_t kMaxMs = std::numeric_limits<int64_t>::max() / 2;
 	constexpr int64_t kMsPerDay = 86400LL * 1000LL;
 	constexpr int64_t kMsPerMonth = 30LL * kMsPerDay;
-	auto saturating_add = [](int64_t a, int64_t b) {
+	auto saturating_add = [kMaxMs](int64_t a, int64_t b) {
 		if (b > 0 && a > kMaxMs - b) {
 			return kMaxMs;
 		}
