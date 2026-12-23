@@ -16,20 +16,34 @@
 
 #include <nlohmann/json.hpp>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <shellapi.h>
+#include <process.h>
+#else
 #include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
-#include <sys/wait.h>
-#include <unistd.h>
 #include <unordered_set>
 
 namespace duckdb {
@@ -146,7 +160,41 @@ string SanitizeDirToken(const string &raw) {
 	return out.empty() ? "node" : out;
 }
 
+#ifdef _WIN32
+void EnsureVizWinsock() {
+	static const bool ok = [] {
+		WSADATA wsa{};
+		return ::WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+	}();
+	(void)ok;
+}
+#endif
+
 int32_t PickEphemeralLoopbackPort() {
+#ifdef _WIN32
+	EnsureVizWinsock();
+	SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd == INVALID_SOCKET) {
+		throw IOException("mesh_visualize: failed to allocate loopback socket for port := 0");
+	}
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = 0;
+	if (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+		::closesocket(fd);
+		throw IOException("mesh_visualize: failed to bind ephemeral loopback port");
+	}
+	sockaddr_in bound{};
+	int len = sizeof(bound);
+	if (::getsockname(fd, reinterpret_cast<sockaddr *>(&bound), &len) != 0) {
+		::closesocket(fd);
+		throw IOException("mesh_visualize: failed to inspect ephemeral loopback port");
+	}
+	const int32_t port = static_cast<int32_t>(ntohs(bound.sin_port));
+	::closesocket(fd);
+	return port;
+#else
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		throw IOException("mesh_visualize: failed to allocate loopback socket for port := 0");
@@ -168,9 +216,24 @@ int32_t PickEphemeralLoopbackPort() {
 	const int32_t port = static_cast<int32_t>(ntohs(bound.sin_port));
 	::close(fd);
 	return port;
+#endif
 }
 
 bool IsLoopbackPortFree(int32_t port) {
+#ifdef _WIN32
+	EnsureVizWinsock();
+	SOCKET fd = ::socket(AF_INET, SOCK_STREAM, 0);
+	if (fd == INVALID_SOCKET) {
+		return true;
+	}
+	sockaddr_in addr{};
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	addr.sin_port = htons(static_cast<uint16_t>(port));
+	const bool free_ok = (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+	::closesocket(fd);
+	return free_ok;
+#else
 	int fd = ::socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
 		return true;
@@ -182,6 +245,7 @@ bool IsLoopbackPortFree(int32_t port) {
 	const bool free_ok = (::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
 	::close(fd);
 	return free_ok;
+#endif
 }
 
 string ExtractPortSuffix(const string &uri) {
@@ -227,6 +291,37 @@ void CopyPluginInspectorAssetsBestEffort(const string &plugin_path, const string
 }
 
 string CreateManagedDashboardDir(const string &node_id, int32_t port, bool use_plugin) {
+#ifdef _WIN32
+	std::error_code ec;
+	const std::filesystem::path tmp_root = std::filesystem::temp_directory_path(ec);
+	const string base_name = "quack_mesh_viz_" + SanitizeDirToken(node_id) + "_" +
+	                         std::to_string(static_cast<long long>(::_getpid())) + "_" + std::to_string(port);
+	std::filesystem::path dir_path = tmp_root / base_name;
+	if (!std::filesystem::create_directory(dir_path, ec)) {
+		bool created = false;
+		for (int i = 1; i <= 1000; ++i) {
+			dir_path = tmp_root / (base_name + "_" + std::to_string(i));
+			ec.clear();
+			if (std::filesystem::create_directory(dir_path, ec)) {
+				created = true;
+				break;
+			}
+		}
+		if (!created) {
+			throw IOException("mesh_visualize: failed to create temporary dashboard directory");
+		}
+	}
+	const string dir_str = dir_path.string();
+	const string sql_path = (dir_path / "mesh_console.sql").string();
+	std::ofstream ofs(sql_path, std::ios::out | std::ios::trunc | std::ios::binary);
+	if (!ofs) {
+		std::filesystem::remove_all(dir_path, ec);
+		throw IOException("mesh_visualize: failed to write %s", sql_path);
+	}
+	ofs << (use_plugin ? kEmbeddedMeshConsolePluginSql : kEmbeddedMeshConsoleSql);
+	ofs.close();
+	return dir_str;
+#else
 	const string base = "/tmp/quack_mesh_viz_" + SanitizeDirToken(node_id) + "_" +
 	                    std::to_string(static_cast<long long>(::getpid())) + "_" + std::to_string(port);
 	string dir_str = base;
@@ -250,6 +345,7 @@ string CreateManagedDashboardDir(const string &node_id, int32_t port, bool use_p
 	ofs << (use_plugin ? kEmbeddedMeshConsolePluginSql : kEmbeddedMeshConsoleSql);
 	ofs.close();
 	return dir_str;
+#endif
 }
 
 void RemoveManagedDirBestEffort(const string &dir) {
@@ -261,6 +357,9 @@ void RemoveManagedDirBestEffort(const string &dir) {
 }
 
 void OpenBrowserNonBlocking(const string &url) {
+#ifdef _WIN32
+	::ShellExecuteA(nullptr, "open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+#else
 #if defined(__APPLE__)
 	const char *opener = "open";
 #else
@@ -293,6 +392,7 @@ void OpenBrowserNonBlocking(const string &url) {
 	}
 	int status = 0;
 	::waitpid(pid, &status, 0);
+#endif
 }
 
 string ExtractFirstScalarResult(unique_ptr<QueryResult> &res, const string &fallback) {
