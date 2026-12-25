@@ -172,8 +172,7 @@ struct RemoteSqlGuard {
 			if (kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
 				allowed = schema == "mesh_tmp" && table == stage_table;
 			} else {
-				allowed = schema != "_quack_mesh" && schema != "mesh_tmp" && schema != "information_schema" &&
-				          schema != "pg_catalog" && !StringUtil::StartsWith(table, "_quack_mesh");
+				allowed = !IsInternalMeshSchema(schema) && !StringUtil::StartsWith(table, "_quack_mesh");
 			}
 		});
 		if (!allowed) {
@@ -1393,199 +1392,6 @@ std::shared_ptr<MeshOwnerTxSession> LookupAndAcquireOwnerTxSession(MeshInstanceS
 	return sess;
 }
 
-void VerifySchemaHashOnTxConn(Connection &tx_conn, MeshInstanceState &state, const string &schema_hash_spec) {
-	Json spec = Json::parse(schema_hash_spec, nullptr, false);
-	if (spec.is_discarded() || !spec.is_object()) {
-		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
-	}
-	string state_catalog;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		state_catalog = state.state_catalog;
-	}
-	for (auto it = spec.begin(); it != spec.end(); ++it) {
-		if (!it.value().is_string()) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
-		}
-		const string &qualified = it.key();
-		const auto dot_pos = qualified.find('.');
-		if (dot_pos == string::npos) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid qualified table '%s'", qualified);
-		}
-		const string sname = qualified.substr(0, dot_pos);
-		const string tname = qualified.substr(dot_pos + 1);
-		const string expected = it.value().get<string>();
-
-		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
-		                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
-		auto prep = tx_conn.Prepare(q);
-		if (prep->HasError()) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
-			                            state.node_id);
-		}
-		vector<std::pair<string, string>> cols;
-		const auto &vnames = prep->GetNames();
-		const auto &vtypes = prep->GetTypes();
-		cols.reserve(vnames.size());
-		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
-			cols.emplace_back(vnames[i].GetIdentifierName(), vtypes[i].ToString());
-		}
-		if (cols.empty()) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' has no columns on '%s'", sname, tname,
-			                            state.node_id);
-		}
-		const string live_hash = ComputeTableSchemaHash(sname, tname, cols);
-		if (live_hash != expected) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: schema mismatch for '%s.%s' on '%s' (expected %s, got %s)",
-			                            sname, tname, state.node_id, expected, live_hash);
-		}
-	}
-}
-
-string ComputeCatalogJsonOnTxConn(Connection &tx_conn, MeshInstanceState &state) {
-	struct ColMeta {
-		string name;
-		string type;
-		string default_expr;
-		bool not_null = false;
-	};
-	struct TableEntryMeta {
-		string table_type;
-		vector<ColMeta> columns;
-	};
-	std::map<string, std::map<string, TableEntryMeta>> schemas;
-	vector<std::pair<string, string>> views_to_prepare;
-
-	string state_catalog;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		state_catalog = state.state_catalog;
-	}
-	if (state_catalog.empty()) {
-		return R"({"catalog_digest":"","schemas":{}})";
-	}
-
-	auto &local_cat = Catalog::GetCatalog(*tx_conn.context, Identifier(state_catalog));
-	local_cat.ScanSchemas(*tx_conn.context, [&](SchemaCatalogEntry &schema_entry) {
-		const string sname = schema_entry.name.GetIdentifierName();
-		const string lsname = StringUtil::Lower(sname);
-		if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
-		    lsname == "pg_catalog") {
-			return;
-		}
-		schema_entry.Scan(*tx_conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-			if (entry.internal) {
-				return;
-			}
-			if (entry.type == CatalogType::VIEW_ENTRY) {
-				auto &view = entry.Cast<ViewCatalogEntry>();
-				auto col_info = view.GetColumnInfo();
-				if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
-					auto &meta = schemas[sname][view.name.GetIdentifierName()];
-					meta.table_type = "VIEW";
-					for (size_t i = 0; i < col_info->names.size(); ++i) {
-						ColMeta cm;
-						cm.name = col_info->names[i].GetIdentifierName();
-						cm.type = col_info->types[i].ToString();
-						meta.columns.push_back(std::move(cm));
-					}
-				} else {
-					views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
-				}
-				return;
-			}
-			if (entry.type != CatalogType::TABLE_ENTRY) {
-				return;
-			}
-			auto &tbl = entry.Cast<TableCatalogEntry>();
-			auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
-			meta.table_type = "BASE TABLE";
-			std::unordered_set<idx_t> not_null_logical_cols;
-			for (const auto &constraint : tbl.GetConstraints()) {
-				if (constraint && constraint->type == ConstraintType::NOT_NULL) {
-					auto &nn = constraint->Cast<NotNullConstraint>();
-					not_null_logical_cols.insert(nn.index.index);
-				}
-			}
-			for (const auto &col : tbl.GetColumns().Physical()) {
-				ColMeta cm;
-				cm.name = col.Name().GetIdentifierName();
-				cm.type = col.Type().ToString();
-				if (col.HasDefaultValue()) {
-					cm.default_expr = col.DefaultValue().ToString();
-				}
-				cm.not_null = not_null_logical_cols.count(col.Logical().index) > 0;
-				meta.columns.push_back(std::move(cm));
-			}
-		});
-	});
-	for (const auto &vp : views_to_prepare) {
-		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
-		                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
-		auto prep = tx_conn.Prepare(q);
-		if (prep->HasError()) {
-			continue;
-		}
-		auto &meta = schemas[vp.first][vp.second];
-		meta.table_type = "VIEW";
-		const auto &vnames = prep->GetNames();
-		const auto &vtypes = prep->GetTypes();
-		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
-			ColMeta cm;
-			cm.name = vnames[i].GetIdentifierName();
-			cm.type = vtypes[i].ToString();
-			meta.columns.push_back(std::move(cm));
-		}
-	}
-
-	Json schemas_json = Json::object();
-	string digest_input;
-	for (const auto &sp : schemas) {
-		Json tables_json = Json::object();
-		for (const auto &tp : sp.second) {
-			vector<std::pair<string, string>> name_types;
-			name_types.reserve(tp.second.columns.size());
-			for (const auto &cp : tp.second.columns) {
-				name_types.emplace_back(cp.name, cp.type);
-			}
-			const string shash = ComputeTableSchemaHash(sp.first, tp.first, name_types);
-			digest_input += sp.first + "." + tp.first + "=" + shash;
-			for (const auto &cp : tp.second.columns) {
-				if (!cp.default_expr.empty() || cp.not_null) {
-					digest_input += ";" + cp.name + ":nn=" + (cp.not_null ? "1" : "0") + ":def=" + cp.default_expr;
-				}
-			}
-			digest_input += "\n";
-
-			Json tbl = Json::object();
-			tbl["table_type"] = tp.second.table_type;
-			tbl["schema_hash"] = shash;
-			Json cols = Json::array();
-			for (const auto &cp : tp.second.columns) {
-				Json c = Json::object();
-				c["name"] = cp.name;
-				c["type"] = cp.type;
-				if (!cp.default_expr.empty()) {
-					c["default_expr"] = cp.default_expr;
-				}
-				if (cp.not_null) {
-					c["not_null"] = true;
-				}
-				cols.push_back(std::move(c));
-			}
-			tbl["columns"] = std::move(cols);
-			tables_json[tp.first] = std::move(tbl);
-		}
-		schemas_json[sp.first] = std::move(tables_json);
-	}
-	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
-	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
-	Json root = Json::object();
-	root["catalog_digest"] = HexEncodeTxSha256(cat_digest);
-	root["schemas"] = std::move(schemas_json);
-	return root.dump();
-}
-
 // ---------------------------------------------------------------------------
 // mesh_exec TableFunction (Streaming Relay + Owner Execution)
 // ---------------------------------------------------------------------------
@@ -2356,7 +2162,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 					                            state.node_id);
 				}
 				if (!env.schema_hash.empty()) {
-					VerifySchemaHashOnTxConn(*sess->tx_conn, state, env.schema_hash);
+					VerifySchemaHash(*sess->tx_conn, state, env.schema_hash);
 				}
 				ApplyPerConnectionTimeZone(*sess->tx_conn, env.tz);
 				InvokeMeshExecutionBinder(state, *sess->tx_conn, env, bind_data->auth_result);
@@ -2553,7 +2359,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 					throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'", env.tx_id,
 					                            state.node_id);
 				}
-				VerifySchemaHashOnTxConn(*sess->tx_conn, state, env.schema_hash);
+				VerifySchemaHash(*sess->tx_conn, state, env.schema_hash);
 			}
 			bind_data->tx_session = std::move(sess);
 		} else if ((env.kind == quack_mesh::EnvelopeKind::WRITE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
@@ -2799,7 +2605,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						throw InvalidInputException("MESH_TX_NOT_FOUND: transaction '%s' is closed on '%s'",
 						                            bind.env.tx_id, state.node_id);
 					}
-					cat_json = ComputeCatalogJsonOnTxConn(*sess->tx_conn, state);
+					cat_json = ComputeCatalogJson(*sess->tx_conn, state);
 				}
 				gs->static_rows.push_back({Value(std::move(cat_json))});
 				return std::move(gs);
@@ -3476,7 +3282,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 						if ((bind.env.kind == quack_mesh::EnvelopeKind::WRITE ||
 						     bind.env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) &&
 						    !bind.env.schema_hash.empty()) {
-							VerifySchemaHashOnTxConn(*sess->tx_conn, state, bind.env.schema_hash);
+							VerifySchemaHash(*sess->tx_conn, state, bind.env.schema_hash);
 						}
 						ApplyPerConnectionTimeZone(*sess->tx_conn, bind.env.tz);
 						InvokeMeshExecutionBinder(state, *sess->tx_conn, bind.env, bind.auth_result);

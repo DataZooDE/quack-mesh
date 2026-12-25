@@ -29,6 +29,11 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 
 /// Builds canonical CATALOG JSON payload (`catalog_digest`, `schemas -> tables -> {schema_hash, table_type, columns}`).
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+/// The same as seen by the open transaction of `conn`.
+string ComputeCatalogJson(Connection &conn, MeshInstanceState &state);
+
+/// Schemas that peers must never see: they are left out of CATALOG and STATS and look missing to every other request.
+bool IsInternalMeshSchema(const string &schema_name);
 
 /// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv, min, max, has_null, has_no_null}}`).
 string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
@@ -114,7 +119,9 @@ private:
 	MeshInstanceState *state_ = nullptr;
 };
 
-/// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
+/// Verifies a JSON object of `"schema.table": "hash"` pairs against the local catalog as seen by `conn` (or by a new
+/// connection); throws MESH_SCHEMA_CHANGED on mismatch.
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec);
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).

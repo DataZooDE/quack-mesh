@@ -101,7 +101,8 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
                            const std::vector<std::string> &route_override = {},
                            const quack_mesh::Ed25519KeyPair *signer_override = nullptr,
                            const std::string &qid_override = "", const std::string &tx_id = "",
-                           int64_t deadline_ms_override = 0, int64_t batch_override = 0) {
+                           int64_t deadline_ms_override = 0, int64_t batch_override = 0,
+                           const std::string &schema_hash = "") {
 	quack_mesh::Envelope env;
 	env.v = quack_mesh::kEnvelopeVersion;
 	env.qid = qid_override.empty() ? GenerateQid() : qid_override;
@@ -114,6 +115,7 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
 	env.batch = batch_override;
 	env.principal = principal;
 	env.tx_id = tx_id;
+	env.schema_hash = schema_hash;
 
 	auto keys = SnapshotIdentityKeys(state);
 	const auto &priv = signer_override ? signer_override->private_key : keys->private_key;
@@ -1486,6 +1488,48 @@ TEST_CASE("Remote SQL guard visits every part of a statement once, also when it 
 	                      ")");
 	INFO((res->HasError() ? res->GetError() : ""));
 	REQUIRE_FALSE(res->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("schema_hash check treats internal tables as missing and accepts the catalog's hashes in a transaction",
+          "[mesh_host][remote_sql_guard]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	for (const char *sql : {"CALL mesh_up(node_id := 'hub_hash', listen := '', advertise := 'quack:hub_hash:9500', "
+	                        "host_managed_listener := true)",
+	                        "SET GLOBAL mesh_allow_writes = true",
+	                        "CREATE TABLE gen (a INTEGER, b INTEGER GENERATED ALWAYS AS (a + 1) VIRTUAL)",
+	                        "CREATE VIEW v AS SELECT a, b FROM gen"}) {
+		REQUIRE_FALSE(conn.Query(sql)->HasError());
+	}
+	auto &state = GetMeshState(*db.instance);
+	auto error_of = [&](quack_mesh::EnvelopeKind kind, const std::string &sql, const std::string &tx_id,
+	                    const std::string &schema_hash) -> std::string {
+		auto res = conn.Query(
+		    "SELECT * FROM mesh_exec(" +
+		    SqlQuote(MakeSignedWire(state, kind, sql, "", "", {}, nullptr, "", tx_id, 0, 0, schema_hash)) + ")");
+		return res->HasError() ? res->GetError() : "";
+	};
+	const auto QUERY = quack_mesh::EnvelopeKind::QUERY;
+	const std::string gen_hash = ComputeTableSchemaHash("main", "gen", {{"a", "INTEGER"}});
+	const std::string view_hash = ComputeTableSchemaHash("main", "v", {{"a", "INTEGER"}, {"b", "INTEGER"}});
+	const std::string good = "{\"main.gen\":\"" + gen_hash + "\",\"main.v\":\"" + view_hash + "\"}";
+
+	REQUIRE(error_of(quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "tx-hash", "").empty());
+	for (const std::string tx_id : {"", "tx-hash"}) {
+		INFO("tx_id = '" << tx_id << "'");
+		for (const char *internal : {"_quack_mesh.config", "_QUACK_MESH.config", "information_schema.tables"}) {
+			const auto err = error_of(QUERY, "SELECT 1", tx_id, "{\"" + std::string(internal) + "\":\"x\"}");
+			INFO(err);
+			CHECK(err.find("no longer exists") != std::string::npos);
+		}
+		CHECK(error_of(QUERY, "SELECT 1", tx_id, "{\"main.gen\":\"x\"}").find("schema mismatch") != std::string::npos);
+		CHECK(error_of(QUERY, "SELECT a, b FROM gen", tx_id, good) == "");
+		CHECK(error_of(quack_mesh::EnvelopeKind::WRITE, "INSERT INTO gen (a) VALUES (1)", tx_id, good) == "");
+	}
+	REQUIRE(error_of(quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "tx-hash", "").empty());
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
