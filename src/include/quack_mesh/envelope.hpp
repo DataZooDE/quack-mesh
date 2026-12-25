@@ -38,11 +38,8 @@ enum class EnvelopeErrorCode {
 	MESH_MISROUTED,
 	MESH_LOOP,
 	MESH_TTL_EXCEEDED,
-	MESH_DEADLINE,
-	MESH_BAD_SIGNATURE
+	MESH_DEADLINE
 };
-
-std::string EnvelopeErrorCodeToString(EnvelopeErrorCode code);
 
 struct EnvelopeValidationResult {
 	EnvelopeErrorCode code = EnvelopeErrorCode::OK;
@@ -92,18 +89,11 @@ bool DecodeEnvelopeWire(const std::string &wire, Envelope &out, std::string &err
 bool SignEnvelope(Envelope &env, const std::array<uint8_t, kEd25519PrivateKeyBytes> &private_key, std::string &err);
 
 /// Verifies `env.sig` over `EnvelopeCanonicalBytes(env)` against the origin's public key.
-bool VerifyEnvelopeSignature(const Envelope &env, const std::array<uint8_t, kEd25519PublicKeyBytes> &origin_pubkey);
 bool VerifyEnvelopeSignature(const Envelope &env, const std::string &origin_pubkey_b64url);
 
 /// Validates hop, loop, max_hops (route.size() <= max_hops + 1), and deadline (now_ms < deadline_ms).
 EnvelopeValidationResult ValidateEnvelopeForHop(const Envelope &env, const std::string &self_node_id, int64_t now_ms,
                                                 size_t max_hops = kDefaultMaxHops);
-
-/// Validates hop/route/deadline rules AND Ed25519 origin signature.
-EnvelopeValidationResult ValidateAndVerifyEnvelope(const Envelope &env, const std::string &self_node_id,
-                                                   int64_t now_ms,
-                                                   const std::array<uint8_t, kEd25519PublicKeyBytes> &origin_pubkey,
-                                                   size_t max_hops = kDefaultMaxHops);
 
 /// Increments `env.hop` for relay forwarding if `env.hop + 1 < env.route.size()`.
 bool ForwardEnvelope(Envelope &env, std::string &err);

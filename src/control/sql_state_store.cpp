@@ -438,20 +438,6 @@ string GenerateQid() {
 	return "q-" + GenerateRandomBase64UrlToken(16);
 }
 
-void ResolveStateCatalog(ClientContext &context, MeshInstanceState &state, const string &requested_catalog) {
-	auto &db_mgr = DatabaseManager::Get(context);
-	string target = requested_catalog;
-	if (target.empty()) {
-		target = db_mgr.GetDefaultDatabase(context).GetIdentifierName();
-	}
-	auto attached = db_mgr.GetDatabase(context, Identifier(target));
-	if (!attached) {
-		throw InvalidInputException("quack_mesh: state_catalog '%s' is not attached", target);
-	}
-	state.state_catalog = attached->GetName().GetIdentifierName();
-	state.state_in_memory = attached->GetStorageManager().InMemory();
-}
-
 void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	const string cat = QuoteSqlIdentifier(state.state_catalog);
 	ExecWriteSql(db, state, "CREATE SCHEMA IF NOT EXISTS " + cat + "._quack_mesh");
@@ -1228,12 +1214,8 @@ void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 		lsa.node_id = rec.node_id;
 		lsa.epoch = static_cast<uint64_t>(std::max<int64_t>(0, rec.epoch));
 		lsa.seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.seq));
-		lsa.catalog_digest = rec.catalog_digest;
-		lsa.stats_digest = rec.stats_digest;
 		lsa.pubkey = rec.pubkey;
 		lsa.prev_pubkey = rec.prev_pubkey;
-		lsa.received_at_ms = rec.received_at_ms;
-		lsa.rx_seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.rx_seq));
 
 		if (!quack_mesh::DecodeLsaLinksJson(rec.links_json, lsa.links)) {
 			continue;
@@ -1253,8 +1235,7 @@ void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 		rebuilt.MergeLsa(lsa, rec.received_at_ms > 0 ? rec.received_at_ms : now_ms);
 	}
 
-	state.pure_lsdb = std::move(rebuilt);
-	state.routing_table = quack_mesh::ComputeRoutes(state.pure_lsdb, state.node_id, quack_mesh::kDefaultMaxHops);
+	state.routing_table = quack_mesh::ComputeRoutes(rebuilt, state.node_id, quack_mesh::kDefaultMaxHops);
 }
 
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
@@ -1974,11 +1955,6 @@ bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id,
 	state.links[node_id] = std::move(link);
 	RecomputeRoutingTableLocked(state);
 	return true;
-}
-
-bool HasAnyLazyDiscovery(const MeshInstanceState &state) {
-	std::lock_guard<std::mutex> guard(state.mu);
-	return !state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled;
 }
 
 } // namespace duckdb

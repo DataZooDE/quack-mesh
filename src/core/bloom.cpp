@@ -155,7 +155,6 @@ bool BloomFilter::Create(size_t expected_items, double target_fpr, BloomFilter &
 	bf.num_bits_ = num_bits;
 	bf.num_hashes_ = num_hashes;
 	bf.seed_ = seed;
-	bf.target_fpr_ = target_fpr;
 	bf.words_.assign((num_bits + 63ULL) / 64ULL, 0ULL);
 	out = std::move(bf);
 	return true;
@@ -291,22 +290,6 @@ bool BloomFilter::Deserialize(const uint8_t *data, size_t len, BloomFilter &out,
 
 bool BloomFilter::Deserialize(const std::vector<uint8_t> &blob, BloomFilter &out, std::string &err) {
 	return Deserialize(blob.data(), blob.size(), out, err);
-}
-
-bool BloomFilter::Merge(const BloomFilter &other, std::string &err) {
-	err.clear();
-	if (num_bits_ == 0 || num_bits_ != other.num_bits_ || num_hashes_ != other.num_hashes_ || seed_ != other.seed_) {
-		err = "cannot merge incompatible BloomFilters";
-		return false;
-	}
-	for (size_t i = 0; i < words_.size(); ++i) {
-		words_[i] |= other.words_[i];
-	}
-	return true;
-}
-
-void BloomFilter::Clear() {
-	std::fill(words_.begin(), words_.end(), 0ULL);
 }
 
 } // namespace quack_mesh

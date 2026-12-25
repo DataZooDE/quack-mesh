@@ -326,7 +326,6 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::deque<std::pair<string, uint64_t>> auth_session_order;
 	uint64_t next_auth_session_seq = 1;
 
-	quack_mesh::Lsdb pure_lsdb;
 	quack_mesh::RoutingTable routing_table;
 	std::vector<quack_mesh::RevocationRecord> revocation_records;
 	MeshLastQueryInfo last_query_info;
@@ -432,9 +431,6 @@ string SqlQuote(const string &val);
 string SanitizeIdentifierSuffix(const string &raw);
 string GenerateRandomBase64UrlToken(size_t num_bytes);
 string GenerateQid();
-
-/// Resolves `requested_catalog` (or active default catalog) and updates `state.state_catalog` & `state.state_in_memory`.
-void ResolveStateCatalog(ClientContext &context, MeshInstanceState &state, const string &requested_catalog);
 
 /// Creates `_quack_mesh.*` schema & tables inside `state.state_catalog`.
 void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state);
@@ -544,13 +540,13 @@ private:
 /// Restores all `_quack_mesh.*` tables + secrets into `state`. Returns false if `_quack_mesh.config` is missing/empty.
 bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state);
 
-/// Updates self LSA from current `state.links` + revocations, updates `pure_lsdb` & `routing_table`, & persists.
+/// Signs a new self LSA from current `state.links`, updates `routing_table`, & persists. Throws if signing fails.
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Recomputes `state.routing_table` from `state.pure_lsdb` under `state.mu`.
+/// Recomputes `state.routing_table` from `state.lsdb` & revocations (call under `state.mu`).
 void RecomputeRoutingTableLocked(MeshInstanceState &state);
 
-/// Serializes / merges LSAs + revocations JSON (supports both M1 sync JSON and HLD §6.3 LsdbDeltaPayload).
+/// Serializes / merges LSAs + signed revocations JSON. Merging skips records that are malformed or badly signed.
 string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq = 0);
 void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json);
 
@@ -572,7 +568,6 @@ void StopMdnsService(MeshInstanceState &state);
 bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state, const string &node_id,
                                   string &target_out, string &err_out);
 bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id, string &addr_out, string &err_out);
-bool HasAnyLazyDiscovery(const MeshInstanceState &state);
 
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);

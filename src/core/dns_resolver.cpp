@@ -1065,14 +1065,6 @@ DnsTxtResult CachingDnsResolver::ResolveTxt(const std::string &fqdn) {
 	return res;
 }
 
-void CachingDnsResolver::Invalidate(const std::string &fqdn) {
-	const std::string key = NormalizeCacheKey(fqdn);
-	std::lock_guard<std::mutex> lock(mutex_);
-	host_cache_.erase(key);
-	srv_cache_.erase(key);
-	txt_cache_.erase(key);
-}
-
 void CachingDnsResolver::Clear() {
 	std::lock_guard<std::mutex> lock(mutex_);
 	host_cache_.clear();

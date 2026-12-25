@@ -2,7 +2,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <algorithm>
 #include <utility>
 
 namespace quack_mesh {
@@ -31,21 +30,6 @@ constexpr KindMapping kKindMappings[] = {
     {EnvelopeKind::PING, "PING"},
     {EnvelopeKind::PAIR_HELLO, "PAIR_HELLO"},
     {EnvelopeKind::PAIR_STATUS, "PAIR_STATUS"},
-};
-
-struct ErrorMapping {
-	EnvelopeErrorCode code;
-	const char *name;
-};
-
-constexpr ErrorMapping kErrorMappings[] = {
-    {EnvelopeErrorCode::OK, "OK"},
-    {EnvelopeErrorCode::MESH_MALFORMED, "MESH_MALFORMED"},
-    {EnvelopeErrorCode::MESH_MISROUTED, "MESH_MISROUTED"},
-    {EnvelopeErrorCode::MESH_LOOP, "MESH_LOOP"},
-    {EnvelopeErrorCode::MESH_TTL_EXCEEDED, "MESH_TTL_EXCEEDED"},
-    {EnvelopeErrorCode::MESH_DEADLINE, "MESH_DEADLINE"},
-    {EnvelopeErrorCode::MESH_BAD_SIGNATURE, "MESH_BAD_SIGNATURE"},
 };
 
 bool IsStrictInteger(const Json &j) {
@@ -121,15 +105,6 @@ bool ParseEnvelopeKind(const std::string &s, EnvelopeKind &out) {
 		}
 	}
 	return false;
-}
-
-std::string EnvelopeErrorCodeToString(EnvelopeErrorCode code) {
-	for (const auto &m : kErrorMappings) {
-		if (m.code == code) {
-			return m.name;
-		}
-	}
-	return "MESH_MALFORMED";
 }
 
 std::string EnvelopeCanonicalBytes(const Envelope &env) {
@@ -289,20 +264,6 @@ bool SignEnvelope(Envelope &env, const std::array<uint8_t, kEd25519PrivateKeyByt
 	return SignEd25519(private_key, canonical, env.sig, err);
 }
 
-bool VerifyEnvelopeSignature(const Envelope &env, const std::array<uint8_t, kEd25519PublicKeyBytes> &origin_pubkey) {
-	if (env.sig.empty()) {
-		return false;
-	}
-	std::vector<uint8_t> sig_bytes;
-	if (!Base64UrlDecode(env.sig, sig_bytes) || sig_bytes.size() != kEd25519SignatureBytes) {
-		return false;
-	}
-	std::array<uint8_t, kEd25519SignatureBytes> sig_arr{};
-	std::copy(sig_bytes.begin(), sig_bytes.end(), sig_arr.begin());
-	const std::string canonical = EnvelopeCanonicalBytes(env);
-	return VerifyEd25519(origin_pubkey, reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), sig_arr);
-}
-
 bool VerifyEnvelopeSignature(const Envelope &env, const std::string &origin_pubkey_b64url) {
 	if (env.sig.empty()) {
 		return false;
@@ -345,20 +306,6 @@ EnvelopeValidationResult ValidateEnvelopeForHop(const Envelope &env, const std::
 		return {EnvelopeErrorCode::MESH_DEADLINE, "MESH_DEADLINE: envelope deadline exceeded"};
 	}
 
-	return {EnvelopeErrorCode::OK, {}};
-}
-
-EnvelopeValidationResult ValidateAndVerifyEnvelope(const Envelope &env, const std::string &self_node_id,
-                                                   int64_t now_ms,
-                                                   const std::array<uint8_t, kEd25519PublicKeyBytes> &origin_pubkey,
-                                                   size_t max_hops) {
-	auto res = ValidateEnvelopeForHop(env, self_node_id, now_ms, max_hops);
-	if (!res.ok()) {
-		return res;
-	}
-	if (!VerifyEnvelopeSignature(env, origin_pubkey)) {
-		return {EnvelopeErrorCode::MESH_BAD_SIGNATURE, "MESH_BAD_SIGNATURE: origin signature invalid"};
-	}
 	return {EnvelopeErrorCode::OK, {}};
 }
 
