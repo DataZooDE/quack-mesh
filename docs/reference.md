@@ -304,7 +304,7 @@ Gathers per-hop trace records from local `_quack_mesh.trace_local` and fans out 
 | `mesh_pool_size_per_peer` | `UBIGINT` | `4` | `AUTOMATIC` | Maximum persistent keep-alive `ATTACH (TYPE quack)` transport slots per peer (`0` disables pooling; capped at `64`; falls back seamlessly to ephemeral `quack_query`). |
 | `mesh_principal_token` | `VARCHAR` | `''` | `SESSION` | Caller bearer JWT forwarded in signed envelopes when `auth_mode = 'quack_oauth'`. (Set per session via `SET mesh_principal_token = '...'`; global assignment is rejected to prevent cross-session JWT leakage.) |
 | `mesh_query_timeout` | `UBIGINT` | `60000` | `AUTOMATIC` | Default remote query deadline in milliseconds (clamped `[50, 86400000]`). |
-| `mesh_stats_ttl_ms` | `BIGINT` | `1500` | `AUTOMATIC` | TTL in milliseconds for cached remote zone-map statistics (negative disables TTL refresh). |
+| `mesh_stats_ttl_ms` | `BIGINT` | `1500` | `AUTOMATIC` | TTL in milliseconds for cached remote zone-map statistics (negative disables TTL refresh). The coordinator prunes with statistics up to this old, so a filter can miss rows that another client wrote within the window. |
 | `mesh_tune_quack_streaming` | `BOOLEAN` | `true` | `AUTOMATIC` | Auto-tune `quack` wide-row streaming defaults on `mesh_up` (`quack_prepare_inline_rows` `24576→1024`, `quack_target_batch_bytes` `32 MiB→4 MiB`, `quack_server_stream_buffer_bytes` `256 MiB→32 MiB`, `quack_fetch_read_ahead` `0→2`), only when still at factory default and `!lock_configuration`. |
 | `mesh_tx_timeout_ms` | `BIGINT` | `60000` | `AUTOMATIC` | Idle lease timeout in milliseconds for owner-side explicit transactions (clamped `[1000, 600000]`). |
 

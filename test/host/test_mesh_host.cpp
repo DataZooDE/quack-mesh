@@ -2678,3 +2678,45 @@ TEST_CASE("Remote result with fewer columns than planned fails closed", "[mesh_h
 
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
+
+TEST_CASE("STATS exposes column values only when every peer may read the tables", "[mesh_host][stats_values]") {
+	for (const std::string auth_mode : {"mesh_key", "quack_oauth"}) {
+		DBConfig cfg;
+		cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB db(nullptr, &cfg);
+		db.LoadStaticExtension<CoreFunctionsExtension>();
+		db.LoadStaticExtension<QuackMeshExtension>();
+		SetMeshAuthorizer(*db.instance, std::make_shared<RecordingAuthorizer>());
+
+		Connection conn(db);
+		REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_st', listen := '', advertise := 'quack:hub_st:9500', "
+		                         "auth_mode := '" +
+		                         auth_mode + "', host_managed_listener := true)")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("CREATE TABLE main.payroll AS SELECT 987654 AS salary, 'Zebedee' AS person")->HasError());
+
+		auto &state = GetMeshState(*db.instance);
+		auto stats_json = [&]() {
+			auto res = conn.Query("SELECT * FROM mesh_exec(" +
+			                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::STATS, "", "tok")) + ")");
+			REQUIRE_FALSE(res->HasError());
+			return res->Fetch()->GetValue(0, 0).ToString();
+		};
+		const std::string json = stats_json();
+		INFO(auth_mode << ": " << json);
+		const bool readable_by_all = auth_mode == "mesh_key";
+		REQUIRE(json.find("\"row_count\":1") != std::string::npos);
+		REQUIRE((json.find("987654") != std::string::npos) == readable_by_all);
+		REQUIRE((json.find("5a65626564656") != std::string::npos) == readable_by_all); // hex of 'Zebede'
+		REQUIRE((json.find("max_string_length") != std::string::npos) == readable_by_all);
+
+		// The digest must not reveal the values either: it may only change with them if they are public.
+		const std::string digest = ComputeLocalStatsDigest(*db.instance, state);
+		REQUIRE(json.find(digest) != std::string::npos);
+		REQUIRE_FALSE(conn.Query("CREATE OR REPLACE TABLE main.payroll AS SELECT 123456 AS salary, 'Y' AS person")
+		                  ->HasError());
+		REQUIRE((ComputeLocalStatsDigest(*db.instance, state) != digest) == readable_by_all);
+
+		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+	}
+}

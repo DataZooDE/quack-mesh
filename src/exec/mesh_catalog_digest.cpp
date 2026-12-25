@@ -355,9 +355,13 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 	std::map<string, std::map<string, TableStatsMeta>> schemas;
 
 	string state_catalog;
+	bool include_values;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
+		// Under quack_oauth, STATS only authenticates and applies no per-table policy: leave out everything derived from
+		// column values. In mesh_key mode every paired peer may read the tables anyway.
+		include_values = state.auth_mode != "quack_oauth";
 	}
 	if (state_catalog.empty()) {
 		return {};
@@ -434,7 +438,8 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 						cmeta.ndv = dc > 0 ? std::min<uint64_t>(dc, meta.row_count) : meta.row_count;
 						cmeta.has_null = st->CanHaveNull();
 						cmeta.has_no_null = st->CanHaveNoNull();
-						if (st->GetStatsType() == StatisticsType::NUMERIC_STATS && NumericStats::HasMinMax(*st)) {
+						if (include_values && st->GetStatsType() == StatisticsType::NUMERIC_STATS &&
+						    NumericStats::HasMinMax(*st)) {
 							Value min_v = NumericStats::Min(*st);
 							Value max_v = NumericStats::Max(*st);
 							if (!min_v.IsNull() && !max_v.IsNull()) {
@@ -452,7 +457,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 									cmeta.max_str = max_v.ToString();
 								}
 							}
-						} else if (col.Type().id() == LogicalTypeId::VARCHAR &&
+						} else if (include_values && col.Type().id() == LogicalTypeId::VARCHAR &&
 						           st->GetStatsType() == StatisticsType::STRING_STATS) {
 							cmeta.has_string_stats = true;
 							cmeta.str_has_unicode = StringStats::CanContainUnicode(*st);

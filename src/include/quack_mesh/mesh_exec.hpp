@@ -25,6 +25,7 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
 /// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv, min, max, has_null, has_no_null}}`).
+/// Under auth_mode = 'quack_oauth' everything derived from column values (min, max, string bounds) is left out.
 string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
 /// Lightweight digest-only helpers for PublishSelfLsa (never trigger remote catalog binds).
