@@ -1308,11 +1308,13 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		self_lsa.prev_pubkey = state.prev_identity_pubkey_b64;
 		self_lsa.rotation_sig = state.key_rotation_sig;
 		self_lsa.rotation_chain = state.key_rotation_chain;
-		if (state.identity_keys) {
-			string sign_err;
-			quack_mesh::SignLsaFields(self_lsa.node_id, self_lsa.epoch, self_lsa.seq, self_lsa.links_json,
-			                          self_lsa.catalog_digest, self_lsa.stats_digest, self_lsa.pubkey,
-			                          self_lsa.prev_pubkey, state.identity_keys->private_key, self_lsa.sig, sign_err);
+		string sign_err;
+		if (!state.identity_keys ||
+		    !quack_mesh::SignLsaFields(self_lsa.node_id, self_lsa.epoch, self_lsa.seq, self_lsa.links_json,
+		                               self_lsa.catalog_digest, self_lsa.stats_digest, self_lsa.pubkey,
+		                               self_lsa.prev_pubkey, state.identity_keys->private_key, self_lsa.sig,
+		                               sign_err)) {
+			throw InternalException("failed to sign own LSA: %s", sign_err);
 		}
 		self_lsa.received_at_ms = now_ms;
 		self_lsa.rx_seq = state.next_rx_seq++;
@@ -1362,21 +1364,6 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 		r["issuer_id"] = rev.issuer_id;
 		r["issuer_sig"] = rev.issuer_sig;
 		revs.push_back(std::move(r));
-	}
-	for (const auto &kv : state.revocations) {
-		bool already = false;
-		for (const auto &rev : state.revocation_records) {
-			if (rev.revoked_node_id == kv.first) {
-				already = true;
-				break;
-			}
-		}
-		if (!already) {
-			Json r = Json::object();
-			r["revoked_node_id"] = kv.first;
-			r["revoked_pubkey"] = kv.second;
-			revs.push_back(std::move(r));
-		}
 	}
 	root["lsas"] = std::move(lsas);
 	root["revocations"] = std::move(revs);

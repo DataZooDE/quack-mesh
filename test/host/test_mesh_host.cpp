@@ -562,6 +562,36 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
+TEST_CASE("Own LSA and revocations are never published unsigned", "[mesh_host][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+	const std::string signed_sig = state.lsdb.at("hub").sig;
+	REQUIRE_FALSE(signed_sig.empty());
+
+	auto keys = SnapshotIdentityKeys(state);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.identity_keys = nullptr;
+		state.revocations["unsigned_victim"] = "";
+	}
+	REQUIRE_THROWS(PublishSelfLsa(*db.instance, state));
+	REQUIRE(state.lsdb.at("hub").sig == signed_sig);
+	REQUIRE(BuildLsdbSyncJson(state).find("unsigned_victim") == std::string::npos);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.identity_keys = keys;
+	}
+	REQUIRE_NOTHROW(PublishSelfLsa(*db.instance, state));
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
 TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstance without cycle or std::terminate",
           "[mesh_host][tx][c1]") {
 	// (a) Calling CALL mesh_down() closes all active owner txs and immediately releases DatabaseInstance
