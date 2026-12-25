@@ -23,6 +23,7 @@
 #include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/vector_operations/binary_executor.hpp"
@@ -4273,6 +4274,10 @@ string QuoteMeshSqlIdentifier(const string &ident) {
 	return out;
 }
 
+bool HasMeshSqlLiteral(const LogicalType &type) {
+	return !TypeVisitor::Contains(type, LogicalTypeId::UNION) && !TypeVisitor::Contains(type, LogicalTypeId::VARIANT);
+}
+
 string FormatMeshSqlLiteral(const Value &val, const LogicalType &type) {
 	if (val.IsNull()) {
 		return "NULL::" + type.ToString();
@@ -4317,6 +4322,10 @@ string FormatMeshSqlLiteral(const Value &val, const LogicalType &type) {
 		return "from_hex('" + hex + "')";
 	}
 	default:
+		if (!HasMeshSqlLiteral(type)) {
+			throw NotImplementedException("MESH_UNSUPPORTED_TYPE: a %s value cannot be sent to a remote node",
+			                              type.ToString());
+		}
 		return "CAST(" + SqlQuote(val.ToString()) + " AS " + type.ToString() + ")";
 	}
 }

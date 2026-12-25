@@ -240,6 +240,8 @@ std::vector<ReconcileAction> ComputeReconcilePlan(const ReconcileStateSnapshot &
 			cross_conflicts.insert(node);
 		}
 	}
+	// A node with contradictory decisions gets no link action either.
+	cross_conflicts.insert(decision_conflicts.begin(), decision_conflicts.end());
 
 	// Emit decision actions.
 	for (const auto &kv : decision_by_node) {

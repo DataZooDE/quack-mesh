@@ -297,6 +297,155 @@ SELECT "null" FROM (DESCRIBE hub_r.main.def_tbl) WHERE column_name = 'qty';
 NO
 
 # ===========================================================================
+# Remote DEFAULT expressions run on the owner, never on the coordinator
+# ===========================================================================
+statement ok
+SET VARIABLE coord_secret = 'coordinator-only';
+
+statement ok
+CREATE SEQUENCE main.def_seq START 100;
+
+statement ok
+CREATE TABLE main.def_expr (
+    seq BIGINT DEFAULT nextval('main.def_seq'),
+    id INTEGER,
+    ts TIMESTAMPTZ DEFAULT now(),
+    day DATE DEFAULT DATE '2024-02-03',
+    k VARCHAR DEFAULT 'k',
+    leak VARCHAR DEFAULT getvariable('coord_secret'),
+    note VARCHAR
+);
+
+# Omitted columns: VALUES, a reordered column list, BY NAME, INSERT ... SELECT, prepared, and DEFAULT VALUES
+statement ok
+INSERT INTO hub_r.main.def_expr (id) VALUES (1);
+
+statement ok
+INSERT INTO hub_r.main.def_expr (note, id) VALUES ('n2', 2), ('n3', 3);
+
+statement ok
+INSERT INTO hub_r.main.def_expr BY NAME SELECT 'n4' AS note, 4 AS id;
+
+statement ok
+INSERT INTO hub_r.main.def_expr (id, note) SELECT i::INTEGER, 'n' || i FROM range(5, 7) t(i);
+
+statement ok
+PREPARE ins_def AS INSERT INTO hub_r.main.def_expr (id) VALUES ($1);
+
+statement ok
+EXECUTE ins_def(7);
+
+statement ok
+INSERT INTO hub_r.main.def_expr DEFAULT VALUES;
+
+query IIIIITT
+SELECT seq, id, ts IS NOT NULL, day = DATE '2024-02-03', k = 'k', leak, note FROM main.def_expr ORDER BY seq;
+----
+100	1	true	true	true	NULL	NULL
+101	2	true	true	true	NULL	n2
+102	3	true	true	true	NULL	n3
+103	4	true	true	true	NULL	n4
+104	5	true	true	true	NULL	n5
+105	6	true	true	true	NULL	n6
+106	7	true	true	true	NULL	NULL
+107	NULL	true	true	true	NULL	NULL
+
+# The same without the optimizer
+statement ok
+PRAGMA disable_optimizer;
+
+statement ok
+INSERT INTO hub_r.main.def_expr (id) VALUES (8);
+
+statement ok
+PRAGMA enable_optimizer;
+
+query IIT
+SELECT seq, ts IS NOT NULL, leak FROM main.def_expr WHERE id = 8;
+----
+108	true	NULL
+
+# Explicit transaction
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO hub_r.main.def_expr (id) VALUES (9);
+
+statement ok
+COMMIT;
+
+query IIT
+SELECT seq, ts IS NOT NULL, leak FROM main.def_expr WHERE id = 9;
+----
+109	true	NULL
+
+# COPY FROM with a column list
+statement ok
+COPY (SELECT 10 AS id, 'c' AS note) TO '__TEST_DIR__/mesh_def_expr.csv' (HEADER);
+
+statement ok
+COPY hub_r.main.def_expr (id, note) FROM '__TEST_DIR__/mesh_def_expr.csv' (HEADER);
+
+query IITT
+SELECT seq, ts IS NOT NULL, leak, note FROM main.def_expr WHERE id = 10;
+----
+110	true	NULL	c
+
+# Staged (> 4 MB) insert
+statement ok
+INSERT INTO hub_r.main.def_expr (id, note) SELECT i::INTEGER, repeat('M', 1024) FROM range(1000, 5600) t(i);
+
+query IIIII
+SELECT count(*), count(seq), count(DISTINCT seq), count(ts), count(leak) FROM main.def_expr WHERE id >= 1000;
+----
+4600	4600	4600	4600	0
+
+# Explicit DEFAULT: constants work, everything else fails closed and writes nothing
+statement ok
+INSERT INTO hub_r.main.def_expr (id, day, k) VALUES (20, DEFAULT, DEFAULT);
+
+query II
+SELECT day, k FROM main.def_expr WHERE id = 20;
+----
+2024-02-03	k
+
+statement error
+INSERT INTO hub_r.main.def_expr (id, seq) VALUES (21, 1), (22, DEFAULT);
+----
+MESH_UNSUPPORTED_DEFAULT
+
+statement error
+INSERT INTO hub_r.main.def_expr (id, leak) VALUES (23, DEFAULT);
+----
+MESH_UNSUPPORTED_DEFAULT
+
+statement error
+UPDATE hub_r.main.def_expr SET leak = DEFAULT WHERE id = 1;
+----
+MESH_UNSUPPORTED_DEFAULT
+
+statement ok
+UPDATE hub_r.main.def_expr SET k = 'x', leak = 'y' WHERE id = 1;
+
+statement ok
+UPDATE hub_r.main.def_expr SET k = DEFAULT, day = DEFAULT WHERE id = 1;
+
+query ITT
+SELECT id, k, leak FROM main.def_expr WHERE id = 1 OR id BETWEEN 21 AND 23 ORDER BY id;
+----
+1	k	y
+
+# NOT NULL on an omitted column without default is enforced by the owner
+statement ok
+CREATE TABLE main.def_nn (id INTEGER, must INTEGER NOT NULL);
+
+statement error
+INSERT INTO hub_r.main.def_nn (id) VALUES (1);
+----
+NOT NULL constraint failed
+
+# ===========================================================================
 # BUG-10 F9: '-NaN'::FLOAT / '-NaN'::DOUBLE in distributed writes
 # ===========================================================================
 statement ok

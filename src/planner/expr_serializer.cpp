@@ -218,7 +218,13 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 	}
 	case ExpressionClass::BOUND_CONSTANT: {
 		const auto &c = expr.Cast<BoundConstantExpression>();
-		sql_out = FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
+		if (!HasMeshSqlLiteral(c.GetReturnType())) {
+			return false;
+		}
+		// Bare numbers get their type from the text: 0.1 is a DECIMAL, 7 an INTEGER, and GROUP BY 1 names a column
+		sql_out = c.GetReturnType().IsNumeric() && !c.GetValue().IsNull()
+		              ? "CAST(" + SqlQuote(c.GetValue().ToString()) + " AS " + c.GetReturnType().ToString() + ")"
+		              : FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
 		return true;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {
@@ -487,6 +493,11 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 		if (fname == "mesh_semi_join_collect" || !IsSafeSqlFunctionIdentifier(raw_name)) {
 			return false;
 		}
+		// The result depends on argument names (struct_pack, alias, ...): the generated SQL does not carry them
+		if (!fn.Function().GetNamedArguments().empty() ||
+		    fn.Function().GetDefinition()->GetProperties().RequiresExpressionNames()) {
+			return false;
+		}
 		string out = raw_name + "(";
 		for (size_t i = 0; i < children.size(); ++i) {
 			string arg;
@@ -543,81 +554,6 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 	default:
 		return false;
 	}
-}
-
-bool TrySerializeBoundExprToSql(const Expression &expr, const vector<ColumnIndex> &column_ids,
-                                const vector<string> &table_columns, string &sql_out) {
-	BindingMap bm;
-	// Populate BindingMap for any BoundColumnRefExpression in expr
-	auto populate = [&](auto &self, const Expression &e) -> void {
-		if (e.GetExpressionClass() == ExpressionClass::BOUND_COLUMN_REF) {
-			const auto &ref = e.Cast<BoundColumnRefExpression>();
-			const auto col_idx = ref.Binding().column_index;
-			if (col_idx < column_ids.size()) {
-				const auto primary = column_ids[col_idx].GetPrimaryIndex();
-				if (primary == COLUMN_IDENTIFIER_ROW_ID) {
-					bm[ref.Binding()] = {"rowid", LogicalType::ROW_TYPE};
-				} else if (primary < table_columns.size()) {
-					bm[ref.Binding()] = {QuoteMeshSqlIdentifier(table_columns[primary]), ref.GetReturnType()};
-				}
-			}
-			return;
-		}
-		switch (e.GetExpressionClass()) {
-		case ExpressionClass::BOUND_CONJUNCTION:
-			for (const auto &c : e.Cast<BoundConjunctionExpression>().GetChildren()) {
-				if (c) {
-					self(self, *c);
-				}
-			}
-			break;
-		case ExpressionClass::BOUND_OPERATOR:
-			for (const auto &c : e.Cast<BoundOperatorExpression>().GetChildren()) {
-				if (c) {
-					self(self, *c);
-				}
-			}
-			break;
-		case ExpressionClass::BOUND_CASE: {
-			const auto &ce = e.Cast<BoundCaseExpression>();
-			for (const auto &chk : ce.CaseChecks()) {
-				if (chk.when_expr) {
-					self(self, *chk.when_expr);
-				}
-				if (chk.then_expr) {
-					self(self, *chk.then_expr);
-				}
-			}
-			if (ce.ElseExpression()) {
-				self(self, *ce.ElseExpression());
-			}
-			break;
-		}
-		case ExpressionClass::BOUND_FUNCTION:
-			for (const auto &c : e.Cast<BoundFunctionExpression>().GetChildren()) {
-				if (c) {
-					self(self, *c);
-				}
-			}
-			break;
-		case ExpressionClass::BOUND_AGGREGATE: {
-			const auto &agg = e.Cast<BoundAggregateExpression>();
-			if (agg.GetFilter()) {
-				self(self, *agg.GetFilter());
-			}
-			for (const auto &c : agg.GetChildren()) {
-				if (c) {
-					self(self, *c);
-				}
-			}
-			break;
-		}
-		default:
-			break;
-		}
-	};
-	populate(populate, expr);
-	return TryDeparseBoundExpr(expr, bm, sql_out);
 }
 
 } // namespace duckdb

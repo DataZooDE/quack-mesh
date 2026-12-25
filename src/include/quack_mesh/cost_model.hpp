@@ -19,7 +19,16 @@ enum class JoinStrategy {
 	SHIP_SMALL_TO_LARGE  // (b) Inline VALUES of small side to large side's owner
 };
 
-std::string JoinStrategyToString(JoinStrategy strategy);
+/// How a remote fragment is executed (shown by EXPLAIN).
+enum class FragmentExecStrategy {
+	REMOTE_PUSHDOWN,
+	PARTIAL_AGG_PUSHDOWN,
+	RUNTIME_IN_FILTER,
+	BLOOM_SEMI_JOIN,
+	SHIP_SMALL_TO_LARGE
+};
+
+std::string FragmentExecStrategyToString(FragmentExecStrategy strategy);
 
 enum class JoinSideRole {
 	LEFT,
