@@ -3320,3 +3320,25 @@ TEST_CASE("STATS exposes column values only when every peer may read the tables"
 		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 	}
 }
+
+TEST_CASE("A remote write with an unknown name does not search other catalogs for similar names",
+          "[mesh_host][remote_sql_guard]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	for (const char *sql :
+	     {"CALL mesh_up(node_id := 'hub_typo', listen := '', advertise := 'quack:hub_typo:9500', "
+	      "host_managed_listener := true)",
+	      "SET GLOBAL mesh_allow_writes = true", "ATTACH ':memory:' AS hr", "CREATE TABLE hr.salaries (a INTEGER)"}) {
+		REQUIRE_FALSE(conn.Query(sql)->HasError());
+	}
+	auto &state = GetMeshState(*db.instance);
+	const auto wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE, "INSERT INTO salarie VALUES (1)");
+	auto res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	REQUIRE(res->HasError());
+	INFO(res->GetError());
+	CHECK(res->GetError().find("salarie does not exist") != std::string::npos);
+	CHECK(res->GetError().find("salaries") == std::string::npos);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
