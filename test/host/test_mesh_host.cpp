@@ -560,6 +560,12 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	// Authentication checks.
 	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-1", "wrong-token"));
 	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-1", peer_tok));
+	{
+		// Two nodes that marked each other DOWN during a partition must be able to pull again.
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.links.at("plant_1").state = "DOWN";
+	}
+	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-1", peer_tok));
 
 	// Strict confinement checks.
 	REQUIRE(AuthorizeMeshPeerQuery(*db.instance, "sid-1", "SELECT * FROM mesh_exec(" + SqlQuote(valid_wire) + ")"));

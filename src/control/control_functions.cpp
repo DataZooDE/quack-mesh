@@ -127,8 +127,9 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 	// 1) Check active peer link inbound tokens (constant-time comparison).
 	if (!tok.empty()) {
 		for (const auto &kv : mesh.links) {
+			// A DOWN link counts too: a peer that pulls again is how it recovers after a network partition.
 			const auto &link = kv.second;
-			if (link.inbound_token.empty() || link.state == "DOWN") {
+			if (link.inbound_token.empty()) {
 				continue;
 			}
 			if (mesh.revocations.find(link.peer_id) != mesh.revocations.end() ||
