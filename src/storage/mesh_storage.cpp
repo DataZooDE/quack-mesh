@@ -191,9 +191,6 @@ struct MeshSemiJoinCleanupState : public ClientContextState {
 				std::lock_guard<std::mutex> sj_lock(sj->mu);
 				sj->int_keys.clear();
 				sj->str_keys.clear();
-				sj->cached_predicate.reset();
-				sj->cached_probe_col_sql.clear();
-				sj->finalized = false;
 			}
 		}
 	}
@@ -280,16 +277,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	int64_t total_bytes = 0;
 };
 
-string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj, const string &probe_col_sql) {
-	if (sj.cached_predicate.has_value() && sj.cached_probe_col_sql == probe_col_sql) {
-		return *sj.cached_predicate;
-	}
-	auto cache_and_return = [&](string pred) -> string {
-		sj.cached_probe_col_sql = probe_col_sql;
-		sj.cached_predicate = pred;
-		sj.finalized = true;
-		return pred;
-	};
+string BuildSemiJoinWherePredicate(ClientContext &context, const MeshSemiJoinState &sj, const string &probe_col_sql) {
 	auto bloom_predicate = [&](const quack_mesh::BloomFilter &bf) -> string {
 		const auto bytes = bf.Serialize();
 		const string pred = "mesh_bloom_contains(" +
@@ -300,7 +288,7 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 
 	if (sj.is_integral && MeshSemiJoinState::IsSignedInt64Compatible(sj.key_type)) {
 		if (sj.int_keys.empty()) {
-			return cache_and_return("FALSE");
+			return "FALSE";
 		}
 		if (sj.int_keys.size() <= sj.mesh_in_list_max) {
 			string pred = probe_col_sql + " IN (";
@@ -319,18 +307,18 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 			}
 			if (!over_limit) {
 				pred += ")";
-				return cache_and_return(std::move(pred));
+				return pred;
 			}
 		}
 		quack_mesh::BloomFilter bf(sj.int_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
 		for (int64_t k : sj.int_keys) {
 			bf.AddInt64(k);
 		}
-		return cache_and_return(bloom_predicate(bf));
+		return bloom_predicate(bf);
 	}
 
 	if (sj.str_keys.empty()) {
-		return cache_and_return("FALSE");
+		return "FALSE";
 	}
 	if (sj.str_keys.size() <= sj.mesh_in_list_max) {
 		string pred = probe_col_sql + " IN (";
@@ -358,14 +346,14 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 		}
 		if (!over_limit) {
 			pred += ")";
-			return cache_and_return(std::move(pred));
+			return pred;
 		}
 	}
 	quack_mesh::BloomFilter bf(sj.str_keys.size(), quack_mesh::kDefaultBloomTargetFpr);
 	for (const auto &k : sj.str_keys) {
 		bf.Add(k);
 	}
-	return cache_and_return(bloom_predicate(bf));
+	return bloom_predicate(bf);
 }
 
 /// Returns the active MeshTransaction for `remote_node_id` in the current explicit transaction

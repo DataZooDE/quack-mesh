@@ -1,0 +1,27 @@
+# name: test/sql/pushdown_matches_local.test
+# description: A query on a mesh table returns what the same query returns on the owner's table
+# group: [quack_mesh]
+
+require quack_mesh
+
+statement ok
+CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', pull_interval := INTERVAL 3 SECOND);
+
+statement ok
+ATTACH 'mesh:hub' AS s1 (TYPE mesh);
+
+# Recursive CTE: the semi-join key set grows with every iteration
+statement ok
+CREATE TABLE main.emp AS SELECT * FROM (VALUES (1, NULL), (2, 1), (3, 1), (4, 2), (5, 4), (6, 5), (7, 3)) v(id, mgr);
+
+query I
+WITH RECURSIVE r(id) AS (SELECT 1 UNION SELECT e.id FROM r JOIN s1.main.emp e ON r.id = e.mgr)
+SELECT id FROM r ORDER BY id;
+----
+1
+2
+3
+4
+5
+6
+7

@@ -15,7 +15,6 @@
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -254,9 +253,6 @@ struct MeshSemiJoinState {
 	std::unordered_set<string> str_keys;
 	std::unordered_set<int64_t> int_keys;
 	bool is_integral = false;
-	bool finalized = false;
-	std::optional<string> cached_predicate;
-	string cached_probe_col_sql;
 
 	bool IsEmptyLocked() const {
 		return is_integral ? int_keys.empty() : str_keys.empty();
