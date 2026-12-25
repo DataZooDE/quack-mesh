@@ -118,7 +118,7 @@ void RegisterPeerKvSecret(ClientContext &context, const MeshInstanceState &state
 	                  PersistTypeForState(*context.db, state), SecretStorageForState(*context.db, state));
 }
 
-string EncodeRotationChainJson(const vector<MeshKeyRotationProof> &chain) {
+Json EncodeRotationChain(const vector<MeshKeyRotationProof> &chain) {
 	Json arr = Json::array();
 	for (const auto &step : chain) {
 		if (step.prev_pubkey.empty() || step.new_pubkey.empty() || step.rotation_sig.empty()) {
@@ -128,15 +128,11 @@ string EncodeRotationChainJson(const vector<MeshKeyRotationProof> &chain) {
 		               {"new_pubkey", step.new_pubkey},
 		               {"rotation_sig", step.rotation_sig}});
 	}
-	return arr.dump();
+	return arr;
 }
 
-vector<MeshKeyRotationProof> DecodeRotationChainJson(const string &raw) {
+vector<MeshKeyRotationProof> DecodeRotationChain(const Json &arr) {
 	vector<MeshKeyRotationProof> out;
-	if (raw.empty()) {
-		return out;
-	}
-	Json arr = Json::parse(raw, nullptr, false);
 	if (!arr.is_array()) {
 		return out;
 	}
@@ -679,7 +675,7 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	const string cert_sql = state.ssl_cert_file.empty() ? "NULL" : SqlQuote(state.ssl_cert_file);
 	const string key_sql = state.ssl_key_file.empty() ? "NULL" : SqlQuote(state.ssl_key_file);
 	const string ca_sql = state.ssl_ca_file.empty() ? "NULL" : SqlQuote(state.ssl_ca_file);
-	const string rot_chain_sql = SqlQuote(EncodeRotationChainJson(state.key_rotation_chain));
+	const string rot_chain_sql = SqlQuote(EncodeRotationChain(state.key_rotation_chain).dump());
 	const string sql = StringUtil::Format(
 	    "BEGIN TRANSACTION; DELETE FROM %s; "
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
@@ -851,7 +847,7 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
 
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa) {
 	const string tbl = QualifiedMeshTable(state, "lsa");
-	const string rot_chain_sql = SqlQuote(EncodeRotationChainJson(lsa.rotation_chain));
+	const string rot_chain_sql = SqlQuote(EncodeRotationChain(lsa.rotation_chain).dump());
 	const string sql = StringUtil::Format(
 	    "INSERT INTO %s "
 	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, sig, rotation_sig, "
@@ -978,7 +974,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	int32_t l_tunnel_remote_port = cfg_chunk->GetValue(22, 0).GetValue<int32_t>();
 	bool l_mdns_enabled = cfg_chunk->GetValue(23, 0).GetValue<bool>();
 	vector<MeshKeyRotationProof> l_key_rotation_chain =
-	    DecodeRotationChainJson(cfg_chunk->GetValue(24, 0).IsNull() ? "[]" : cfg_chunk->GetValue(24, 0).ToString());
+	    DecodeRotationChain(Json::parse(cfg_chunk->GetValue(24, 0).ToString(), nullptr, false));
 	string l_cluster_token;
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
@@ -1101,7 +1097,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.received_at_ms = chunk->GetValue(9, r).GetValue<int64_t>();
 			rec.rx_seq = chunk->GetValue(10, r).GetValue<int64_t>();
 			rec.rotation_chain =
-			    DecodeRotationChainJson(chunk->GetValue(11, r).IsNull() ? "[]" : chunk->GetValue(11, r).ToString());
+			    DecodeRotationChain(Json::parse(chunk->GetValue(11, r).ToString(), nullptr, false));
 			max_rx = std::max(max_rx, rec.rx_seq);
 			if (rec.node_id == l_node_id) {
 				l_lsa_seq = std::max(l_lsa_seq, rec.seq);
@@ -1351,13 +1347,7 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 		item["sig"] = r.sig;
 		item["rotation_sig"] = r.rotation_sig;
 		if (!r.rotation_chain.empty()) {
-			Json rchain = Json::array();
-			for (const auto &step : r.rotation_chain) {
-				rchain.push_back({{"prev_pubkey", step.prev_pubkey},
-				                  {"new_pubkey", step.new_pubkey},
-				                  {"rotation_sig", step.rotation_sig}});
-			}
-			item["rotation_chain"] = std::move(rchain);
+			item["rotation_chain"] = EncodeRotationChain(r.rotation_chain);
 		}
 		item["rx_seq"] = r.rx_seq;
 		lsas.push_back(std::move(item));
