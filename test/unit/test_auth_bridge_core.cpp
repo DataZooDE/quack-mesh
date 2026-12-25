@@ -25,13 +25,13 @@ TEST_CASE("quack-oauth SQL builders and mesh_key fallback evaluation", "[auth_br
 	// AuthN-only mode (empty fragment_sql -> NULL)
 	REQUIRE(BuildQuackOAuthAuthorizeSql("eyJhbGci.eyJzdWIi.sig'test", "", sql, err));
 	REQUIRE(sql == "SELECT r.allowed, r.reason, r.subject, r.\"action\" "
-	               "FROM (SELECT quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig''test', NULL) AS r)");
+	               "FROM (SELECT system.main.quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig''test', NULL) AS r)");
 
 	// Full AuthN + SQL AST AuthZ mode (quotes escaped, "action" quoted)
 	REQUIRE(BuildQuackOAuthAuthorizeSql("eyJhbGci.eyJzdWIi.sig", "SELECT * FROM mes.orders WHERE status = 'OPEN'", sql,
 	                                    err));
 	REQUIRE(sql == "SELECT r.allowed, r.reason, r.subject, r.\"action\" "
-	               "FROM (SELECT quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig', "
+	               "FROM (SELECT system.main.quack_oauth_authorize_sql('eyJhbGci.eyJzdWIi.sig', "
 	               "'SELECT * FROM mes.orders WHERE status = ''OPEN''') AS r)");
 
 	// Rejects empty JWT and embedded NUL bytes

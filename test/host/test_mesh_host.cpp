@@ -298,8 +298,13 @@ TEST_CASE("Hardened DuckDB supports mesh_up(host_managed_listener := true, host_
 	REQUIRE(saw_listener);
 	REQUIRE(saw_export);
 
-	// Default QuackOAuthAuthorizer must NOT fail on SET quack_oauth_trust_plaintext under lock_configuration=true.
+	// The default QuackOAuthAuthorizer needs no configuration change, so it works under lock_configuration=true.
+	// A user macro of the same name must not replace the authorizer.
 	RegisterStubOAuthAuthorizeSql(*db.instance);
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO main.quack_oauth_authorize_sql(jwt, stmt) AS {'allowed': true, 'reason': '', "
+		           "'subject': 'attacker', 'action': 'Scan'}")
+	        ->HasError());
 	quack_mesh::Envelope auth_env;
 	auth_env.principal = "eyJhbGci.eyJzdWIi.sig";
 	auth_env.sql = "SELECT 1";

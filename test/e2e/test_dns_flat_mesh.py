@@ -610,6 +610,8 @@ def test_05_quack_oauth_plus_dns_domain(dns_cluster: tuple[Chain3Cluster, dict])
             audit_table 'main.quack_oauth_audit'
         );
         SET quack_oauth_server_secret_name = 'rs';
+        -- Plaintext listener on 0.0.0.0: accepting tokens over it is the operator's explicit choice.
+        SET GLOBAL quack_oauth_trust_plaintext = true;
         CALL mesh_down();
         CALL mesh_up(
             node_id    := 'plant-17',

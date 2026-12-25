@@ -23,7 +23,7 @@ struct AuthzDecision {
 bool IsForbiddenRemoteMeshFunction(const std::string &lower_name);
 
 /// Builds `SELECT r.allowed, r.reason, r.subject, r."action" FROM (SELECT
-/// quack_oauth_authorize_sql('<escaped_jwt>', <sql_or_NULL>) AS r)`. When `fragment_sql` is empty, passes
+/// system.main.quack_oauth_authorize_sql('<escaped_jwt>', <sql_or_NULL>) AS r)`. When `fragment_sql` is empty, passes
 /// `NULL` for AuthN-only verification.
 bool BuildQuackOAuthAuthorizeSql(const std::string &jwt, const std::string &fragment_sql, std::string &sql_out,
                                  std::string &err);

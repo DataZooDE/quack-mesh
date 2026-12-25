@@ -82,6 +82,8 @@ CALL mesh_up(
 );
 ```
 
+> **Listeners beyond loopback:** `quack-oauth` refuses to validate tokens (`MESH_AUTHN_FAILED: … bound to a non-loopback host`) while a `quack` listener is bound to anything but loopback, as in the example above. Tokens travel inside the envelope, which is signed but not encrypted, so first protect the link with TLS (section 2) or `quack-tunnel`. Then confirm it once per owner process with `SET GLOBAL quack_oauth_trust_plaintext = true;`. The mesh never sets this for you, because it applies to every `quack-oauth` user in the process.
+
 ### Step 2: Forward the caller's session JWT on the coordinator (`hub`)
 
 ```sql

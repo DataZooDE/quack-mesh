@@ -6,7 +6,6 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/connection.hpp"
-#include "duckdb/main/settings.hpp"
 
 namespace duckdb {
 
@@ -82,11 +81,6 @@ MeshAuthResult QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanc
 
 	Connection conn(db);
 	InvokeMeshHostConnectionMarker(state, conn);
-	if (state.disable_ssl && !Settings::Get<LockConfigurationSetting>(db)) {
-		// Envelope principal is carried inside an Ed25519-signed mesh envelope rather than plaintext HTTP headers.
-		conn.Query("SET quack_oauth_trust_plaintext = true");
-	}
-
 	auto res = conn.Query(authz_sql);
 	if (res->HasError()) {
 		const string qerr = res->GetError();

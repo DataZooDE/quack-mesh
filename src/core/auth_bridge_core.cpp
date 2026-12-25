@@ -84,8 +84,9 @@ bool BuildQuackOAuthAuthorizeSql(const std::string &jwt, const std::string &frag
 		return false;
 	}
 	const std::string sql_arg = fragment_sql.empty() ? "NULL" : EscapeSingleQuoted(fragment_sql);
+	// Fully qualified: a macro of the same name in a user schema must not replace the authorizer.
 	sql_out =
-	    "SELECT r.allowed, r.reason, r.subject, r.\"action\" FROM (SELECT quack_oauth_authorize_sql(" +
+	    "SELECT r.allowed, r.reason, r.subject, r.\"action\" FROM (SELECT system.main.quack_oauth_authorize_sql(" +
 	    EscapeSingleQuoted(jwt) + ", " + sql_arg + ") AS r)";
 	return true;
 }
