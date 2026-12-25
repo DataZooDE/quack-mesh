@@ -195,3 +195,15 @@ query T
 SELECT alias(z) FROM (SELECT a + 1 AS z FROM s1.main.sf);
 ----
 z
+
+# A volatile group key is evaluated per joined row
+statement ok
+CREATE TABLE main.fact AS SELECT i AS id, i % 3 AS g FROM range(1000) t(i);
+
+statement ok
+CREATE TABLE main.dim AS SELECT i AS id FROM range(3) t(i);
+
+query I
+SELECT count(*) > 900 FROM (SELECT random() AS z, sum(x.id) FROM s1.main.fact x JOIN main.dim y ON x.g = y.id GROUP BY z);
+----
+true

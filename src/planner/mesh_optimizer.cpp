@@ -3430,7 +3430,7 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			return false;
 		}
 		auto sg = SubstituteProjectionExpr(*agg.groups[i], mid_projs);
-		if (!sg || ContainsAggregateState(*sg)) {
+		if (!sg || IsVolatileExpression(*sg) || ContainsAggregateState(*sg)) {
 			return false;
 		}
 		const bool uses_fact = expr_uses_any(*sg, fact_tables);
@@ -3439,7 +3439,7 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			return false;
 		}
 		if (uses_fact) {
-			if (IsVolatileExpression(*sg) || !expr_uses_only(*sg, fact_tables)) {
+			if (!expr_uses_only(*sg, fact_tables)) {
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
