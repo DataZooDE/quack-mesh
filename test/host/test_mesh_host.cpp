@@ -765,7 +765,13 @@ TEST_CASE("Own LSA and revocations are never published unsigned", "[mesh_host][l
 		state.identity_keys = nullptr;
 		state.revocations["unsigned_victim"] = "";
 	}
-	REQUIRE_THROWS(PublishSelfLsa(*db.instance, state));
+	// A first mesh_up() that fails takes the keys away again. A call that runs at that moment gets an ordinary error:
+	// an INTERNAL error would invalidate the whole database.
+	TestNodeKey peer;
+	auto no_keys = conn.Query("CALL mesh_link_add('peer', 'quack:peer:9500', " + SqlQuote(peer.pub) + ")");
+	REQUIRE(no_keys->HasError());
+	REQUIRE(no_keys->GetError().find("MESH_NOT_READY") != std::string::npos);
+	REQUIRE_FALSE(conn.Query("SELECT 1")->HasError());
 	REQUIRE(state.lsdb.at("hub").sig == signed_sig);
 	REQUIRE(BuildLsdbSyncJson(state).find("unsigned_victim") == std::string::npos);
 	{

@@ -1304,7 +1304,7 @@ void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state) {
 		                               self_lsa.catalog_digest, self_lsa.stats_digest, self_lsa.pubkey,
 		                               self_lsa.prev_pubkey, state.identity_keys->private_key, self_lsa.sig,
 		                               sign_err)) {
-			throw InternalException("failed to sign own LSA: %s", sign_err);
+			throw InvalidInputException("MESH_NOT_READY: cannot sign own LSA: %s", sign_err);
 		}
 		self_lsa.received_at_ms = now_ms;
 		self_lsa.rx_seq = state.next_rx_seq++;
