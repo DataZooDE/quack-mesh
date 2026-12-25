@@ -124,6 +124,7 @@ Every write envelope carries a coordinator-generated `qid` and `batch`. Before a
 |---|---|
 | `INSERT / UPDATE / DELETE ... RETURNING` | Fails with `MESH_UNSUPPORTED_RETURNING` (prevents silent data mismatch). |
 | `MERGE INTO remote_node.schema.table` | Fails with `MESH_UNSUPPORTED_MERGE`. |
+| `DEFAULT` as an explicit value (`VALUES (DEFAULT)`, `SET c = DEFAULT`) | Works for constant defaults. Any other default (`nextval(...)`, `now()`, ...) fails with `MESH_UNSUPPORTED_DEFAULT`, because SQL written by the owner is never evaluated on the coordinator. An `INSERT` that omits the column always works: the owner applies its own default. |
 | Remote DDL (`CREATE TABLE`, `ALTER TABLE`, `DROP TABLE`, `CREATE/DROP SCHEMA`) | Rejected; execute schema migrations directly on the owner node. |
 
 Next: [04 Operations, Routing & Failover](04-operations-routing-and-failover.md).

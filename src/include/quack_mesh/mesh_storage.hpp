@@ -313,7 +313,7 @@ struct MeshParallelUnionScanBindData : public TableFunctionData {
 
 TableFunction MakeMeshParallelUnionScanFunction();
 
-/// Registers the `"mesh"` StorageExtension and multi-node write OptimizerExtension.
+/// Registers the `"mesh"` StorageExtension and the post-bind write check (PlannerExtension).
 void RegisterMeshStorage(ExtensionLoader &loader);
 
 /// Automatically attaches `'mesh:<peer>' AS <peer> (TYPE mesh)` for every non-self, non-revoked peer in links/LSDB.

@@ -13,7 +13,6 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/column/column_data_collection.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
-#include "duckdb/execution/expression_executor.hpp"
 #include "duckdb/execution/physical_operator.hpp"
 #include "duckdb/execution/physical_plan_generator.hpp"
 #include "duckdb/function/table_function.hpp"
@@ -31,10 +30,13 @@
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
 #include "duckdb/storage/statistics/string_stats.hpp"
-#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/parser/column_definition.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/parsed_data/attach_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -54,6 +56,7 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <nlohmann/json.hpp>
@@ -1694,16 +1697,15 @@ public:
 	                  string schema_name_p, string table_name_p, string schema_hash_p,
 	                  vector<string> target_col_names_p, vector<LogicalType> target_col_types_p,
 	                  vector<LogicalType> input_types_p, string create_ddl_p, idx_t rowid_col_idx_p,
-	                  vector<unique_ptr<Expression>> update_exprs_p, vector<unique_ptr<Expression>> bound_defaults_p,
-	                  vector<PhysicalIndex> update_cols_p, idx_t estimated_cardinality_p, bool skip_noop_p = false)
+	                  vector<unique_ptr<Expression>> update_exprs_p, vector<PhysicalIndex> update_cols_p,
+	                  idx_t estimated_cardinality_p, bool skip_noop_p = false)
 	    : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, {LogicalType::BIGINT},
 	                       estimated_cardinality_p),
 	      op_kind(op_kind_p), catalog(catalog_p), schema_name(std::move(schema_name_p)),
 	      table_name(std::move(table_name_p)), schema_hash(std::move(schema_hash_p)),
 	      target_col_names(std::move(target_col_names_p)), target_col_types(std::move(target_col_types_p)),
 	      input_types(std::move(input_types_p)), create_ddl(std::move(create_ddl_p)), rowid_col_idx(rowid_col_idx_p),
-	      update_exprs(std::move(update_exprs_p)), bound_defaults(std::move(bound_defaults_p)),
-	      update_cols(std::move(update_cols_p)), skip_noop(skip_noop_p) {
+	      update_exprs(std::move(update_exprs_p)), update_cols(std::move(update_cols_p)), skip_noop(skip_noop_p) {
 	}
 
 	MeshWriteOpKind op_kind;
@@ -1717,7 +1719,6 @@ public:
 	string create_ddl;
 	idx_t rowid_col_idx = 0;
 	vector<unique_ptr<Expression>> update_exprs;
-	vector<unique_ptr<Expression>> bound_defaults;
 	vector<PhysicalIndex> update_cols;
 	bool skip_noop = false;
 
@@ -1787,19 +1788,8 @@ public:
 			DataChunk normalized;
 			normalized.Initialize(Allocator::Get(context.client), update_row_types, chunk.size());
 			for (idx_t i = 0; i < update_exprs.size(); ++i) {
-				if (update_exprs[i]->GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
-					const idx_t col_idx = update_cols[i].index;
-					if (col_idx >= bound_defaults.size() || !bound_defaults[col_idx]) {
-						throw InternalException("PhysicalMeshWrite: missing bound default for column %llu",
-						                        static_cast<unsigned long long>(col_idx));
-					}
-					ExpressionExecutor def_exec(context.client, *bound_defaults[col_idx]);
-					def_exec.SetChunk(chunk);
-					def_exec.ExecuteExpression(0, normalized.data[i]);
-				} else {
-					auto &ref = update_exprs[i]->Cast<BoundReferenceExpression>();
-					normalized.data[i].Reference(chunk.data[ref.Index()]);
-				}
+				auto &ref = update_exprs[i]->Cast<BoundReferenceExpression>();
+				normalized.data[i].Reference(chunk.data[ref.Index()]);
 			}
 			normalized.data[update_cols.size()].Reference(chunk.data[chunk.ColumnCount() - 1]);
 			normalized.SetCardinalityUnsafe(chunk.size());
@@ -1899,7 +1889,8 @@ public:
 				PendingMeshWrite pw;
 				pw.target_node = catalog.remote_node_id;
 				pw.kind = quack_mesh::EnvelopeKind::WRITE;
-				pw.sql = "INSERT INTO " + target_qual + " (" + col_list + ") VALUES " + batches[0];
+				pw.sql = "INSERT INTO " + target_qual +
+				         (col_list.empty() ? " DEFAULT VALUES" : " (" + col_list + ") VALUES " + batches[0]);
 				pw.schema_hash = sh_json;
 				pw.qid = qid;
 				pw.batch = 0;
@@ -2069,7 +2060,7 @@ public:
 };
 
 // ---------------------------------------------------------------------------
-// Multi-Node Write Rejection (OptimizerExtension + Plan Check)
+// Post-Bind Plan Check: Multi-Node Write Rejection + Owner-Side INSERT Defaults
 // ---------------------------------------------------------------------------
 
 void CheckSingleNodeWriteTarget(ClientContext &context, AttachedDatabase &target_db) {
@@ -2084,11 +2075,38 @@ void CheckSingleNodeWriteTarget(ClientContext &context, AttachedDatabase &target
 	}
 }
 
-void CheckPlanMultiNodeWrites(ClientContext &context, const LogicalOperator &op) {
+/// The binder projects a table's DEFAULT expression for every column the INSERT omits. Drop those again and record
+/// column_index_map, so PlanInsert sends only the named columns and the owner applies its own defaults. A supplied
+/// value always references the INSERT source; a DEFAULT expression never contains a column reference.
+void DropOmittedInsertColumns(LogicalInsert &ins) {
+	if (ins.children.empty() || ins.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return;
+	}
+	vector<unique_ptr<Expression>> supplied;
+	for (auto &expr : ins.children[0]->expressions) {
+		bool is_supplied = false;
+		ExpressionIterator::VisitExpression<BoundColumnRefExpression>(
+		    *expr, [&](const BoundColumnRefExpression &) { is_supplied = true; });
+		ins.column_index_map.push_back(is_supplied ? supplied.size() : DConstants::INVALID_INDEX);
+		if (is_supplied) {
+			supplied.push_back(std::move(expr));
+		}
+	}
+	if (supplied.empty()) {
+		// INSERT ... DEFAULT VALUES: keep one dummy column so that the source still produces its row.
+		supplied.push_back(make_uniq<BoundConstantExpression>(Value::BOOLEAN(true)));
+	}
+	ins.children[0]->expressions = std::move(supplied);
+}
+
+void CheckMeshWritePlan(ClientContext &context, LogicalOperator &op) {
 	switch (op.type) {
 	case LogicalOperatorType::LOGICAL_INSERT: {
 		auto &ins = op.Cast<LogicalInsert>();
 		CheckSingleNodeWriteTarget(context, ins.table.catalog.GetAttached());
+		if (ins.table.catalog.GetCatalogType() == "mesh") {
+			DropOmittedInsertColumns(ins);
+		}
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_DELETE: {
@@ -2118,14 +2136,14 @@ void CheckPlanMultiNodeWrites(ClientContext &context, const LogicalOperator &op)
 	}
 	for (const auto &child : op.children) {
 		if (child) {
-			CheckPlanMultiNodeWrites(context, *child);
+			CheckMeshWritePlan(context, *child);
 		}
 	}
 }
 
-void MeshPreOptimizeCheck(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
-	if (plan) {
-		CheckPlanMultiNodeWrites(input.context, *plan);
+void MeshPostBind(PlannerExtensionInput &input, BoundStatement &statement) {
+	if (statement.plan) {
+		CheckMeshWritePlan(input.context, *statement.plan);
 	}
 }
 
@@ -2870,6 +2888,33 @@ bool MeshCatalog::GetColumnStats(ClientContext &context, const string &schema, c
 
 namespace {
 
+/// A remote DEFAULT is SQL written by the owner and must never run here with the rights of the local user. Accept only
+/// a constant, or a constant cast to the column's own type; anything else becomes a local error() call, so an explicit
+/// DEFAULT fails closed. INSERTs that omit the column are not affected (see DropOmittedInsertColumns).
+unique_ptr<ParsedExpression> MakeLocalDefault(const string &column, const string &type, const string &default_sql) {
+	try {
+		Parser parser(Parser::GetBuiltinParser());
+		auto parsed = parser.ParseExpressionList(default_sql);
+		if (parsed.size() == 1) {
+			const ParsedExpression *value = parsed[0].get();
+			if (value->GetExpressionClass() == ExpressionClass::CAST &&
+			    value->Cast<CastExpression>().TargetType().ToString() == type) {
+				value = &value->Cast<CastExpression>().Child();
+			}
+			if (value->GetExpressionClass() == ExpressionClass::CONSTANT) {
+				return std::move(parsed[0]);
+			}
+		}
+	} catch (...) {
+		// Not parseable on this node.
+	}
+	vector<unique_ptr<ParsedExpression>> args;
+	args.push_back(ConstantExpression::FromValue(
+	    Value("MESH_UNSUPPORTED_DEFAULT: only the owner can evaluate the default of column '" + column + "' (" +
+	          default_sql + "); omit the column or pass a value")));
+	return make_uniq<FunctionExpression>("error", std::move(args));
+}
+
 void PopulateMeshSchemasFromJson(MeshCatalog &catalog, ClientContext &context, const Json &schemas_json,
                                  case_insensitive_map_t<unique_ptr<MeshSchemaEntry>> &target_schemas,
                                  bool is_tx_overlay) {
@@ -2913,18 +2958,8 @@ void PopulateMeshSchemasFromJson(MeshCatalog &catalog, ClientContext &context, c
 					LogicalType ltype = TransformStringToLogicalType(ctype_str, context);
 					ColumnDefinition col_def(Identifier(cname), std::move(ltype));
 					if (cjson.contains("default_expr") && cjson["default_expr"].is_string()) {
-						const string def_str = cjson["default_expr"].get<string>();
-						if (!def_str.empty()) {
-							try {
-								Parser def_parser(Parser::GetBuiltinParser());
-								auto parsed_exprs = def_parser.ParseExpressionList(def_str);
-								if (parsed_exprs.size() == 1 && parsed_exprs[0]) {
-									col_def.SetDefaultValue(std::move(parsed_exprs[0]));
-								}
-							} catch (...) {
-								// Ignore unparseable/remote-only default expressions safely.
-							}
-						}
+						col_def.SetDefaultValue(
+						    MakeLocalDefault(cname, ctype_str, cjson["default_expr"].get<string>()));
 					}
 					tinfo.columns.AddColumn(std::move(col_def));
 					if (cjson.value("not_null", false)) {
@@ -3291,8 +3326,7 @@ PhysicalOperator &MeshCatalog::PlanCreateTableAs(ClientContext &context, Physica
 	auto &w = planner.Make<PhysicalMeshWrite>(MeshWriteOpKind::CTAS, *this, ct_schema, ct_table, "",
 	                                          std::move(col_names), std::move(col_types), plan.GetTypes(),
 	                                          std::move(ddl), 0, vector<unique_ptr<Expression>>(),
-	                                          vector<unique_ptr<Expression>>(), vector<PhysicalIndex>(),
-	                                          op.estimated_cardinality, skip_noop);
+	                                          vector<PhysicalIndex>(), op.estimated_cardinality, skip_noop);
 	w.children.push_back(plan);
 	return w;
 }
@@ -3304,21 +3338,20 @@ PhysicalOperator &MeshCatalog::PlanInsert(ClientContext &context, PhysicalPlanGe
 		throw NotImplementedException("MESH_UNSUPPORTED_RETURNING: RETURNING is not supported on remote mesh tables");
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
-	if (!op.column_index_map.empty()) {
-		plan = planner.ResolveDefaultsProjection(op, *plan);
-	}
 	auto &mtable = op.table.Cast<MeshTableEntry>();
 	vector<string> col_names;
 	vector<LogicalType> col_types;
 	for (const auto &col : mtable.GetColumns().Physical()) {
+		if (!op.column_index_map.empty() && op.column_index_map[col.Physical()] == DConstants::INVALID_INDEX) {
+			continue; // omitted by the user: the owner applies its own default
+		}
 		col_names.push_back(col.Name().GetIdentifierName());
 		col_types.push_back(col.Type());
 	}
 	auto &w = planner.Make<PhysicalMeshWrite>(
 	    MeshWriteOpKind::INSERT, *this, mtable.schema.name.GetIdentifierName(), mtable.name.GetIdentifierName(),
 	    mtable.schema_hash, std::move(col_names), std::move(col_types), plan->GetTypes(), "", 0,
-	    vector<unique_ptr<Expression>>(), vector<unique_ptr<Expression>>(), vector<PhysicalIndex>(),
-	    op.estimated_cardinality);
+	    vector<unique_ptr<Expression>>(), vector<PhysicalIndex>(), op.estimated_cardinality);
 	w.children.push_back(*plan);
 	return w;
 }
@@ -3334,8 +3367,7 @@ PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGe
 	auto &w = planner.Make<PhysicalMeshWrite>(
 	    MeshWriteOpKind::DELETE, *this, mtable.schema.name.GetIdentifierName(), mtable.name.GetIdentifierName(),
 	    mtable.schema_hash, vector<string>(), vector<LogicalType>(), plan.GetTypes(), "", bound_ref.Index(),
-	    vector<unique_ptr<Expression>>(), vector<unique_ptr<Expression>>(), vector<PhysicalIndex>(),
-	    op.estimated_cardinality);
+	    vector<unique_ptr<Expression>>(), vector<PhysicalIndex>(), op.estimated_cardinality);
 	w.children.push_back(plan);
 	return w;
 }
@@ -3356,7 +3388,7 @@ PhysicalOperator &MeshCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGe
 	auto &w = planner.Make<PhysicalMeshWrite>(
 	    MeshWriteOpKind::UPDATE, *this, mtable.schema.name.GetIdentifierName(), mtable.name.GetIdentifierName(),
 	    mtable.schema_hash, std::move(col_names), std::move(col_types), plan.GetTypes(), "", 0,
-	    std::move(op.expressions), std::move(op.bound_defaults), op.columns, op.estimated_cardinality);
+	    std::move(op.expressions), op.columns, op.estimated_cardinality);
 	w.children.push_back(plan);
 	return w;
 }
@@ -3383,9 +3415,9 @@ void RegisterMeshStorage(ExtensionLoader &loader) {
 	ext->create_transaction_manager = MeshCreateTransactionManager;
 	StorageExtension::Register(config, "mesh", std::move(ext));
 
-	OptimizerExtension opt;
-	opt.pre_optimize_function = MeshPreOptimizeCheck;
-	OptimizerExtension::Register(config, std::move(opt));
+	PlannerExtension planner_ext;
+	planner_ext.post_bind_function = MeshPostBind;
+	PlannerExtension::Register(config, std::move(planner_ext));
 
 	// M1: Track active client queries per connection so ScanSchemas never calls GetCurrentQuery()
 	// when no query is active (e.g. Connection::RelationFromQuery).
