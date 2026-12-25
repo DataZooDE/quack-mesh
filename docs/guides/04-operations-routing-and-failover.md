@@ -72,7 +72,7 @@ SELECT node_id, pubkey, prev_pubkey, fingerprint FROM mesh_rotate_key();
 
 ## 5. Revoking a Compromised or Retired Node (`mesh_revoke`)
 
-Revoke a node from any authorized node (e.g., `hub`):
+Any node of the mesh can revoke any other node (e.g., from `hub`):
 
 ```sql
 -- check:multi-node
@@ -80,6 +80,8 @@ CALL mesh_revoke('plant_17', reason := 'decommissioned');
 ```
 
 - Revoking an unknown node fails with `MESH_UNKNOWN_NODE` unless `force := true` is passed (`CALL mesh_revoke('plant_17', force := true)`).
+- There is no separate revocation authority: receivers check that the record is signed by a node whose public key they know (a direct link or an LSDB entry), not whether that node is entitled to revoke the target. Pair only with nodes you trust with this.
+- A revocation is permanent; there is no function to undo it.
 - Every node receiving the signed `RevocationRecord` verifies its Ed25519 `issuer_sig`, purges the revoked node's links/LSA/active `auth_sessions`, and rejects future envelopes or LSAs originated or relayed by that `node_id` or `pubkey` with `MESH_REVOKED`.
 
 ---

@@ -67,18 +67,18 @@ Every remote execution records local row counts, byte counts, hop number, and no
 
 ## 2. Link-State Routing & Pull-Based Gossip
 
-In multi-hop paired relay topologies (see [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md)), nodes maintain a replicated **link-state database (LSDB)** containing each peer's signed Link-State Advertisement (LSA): `{node_id, epoch, seq, links, revocations, catalog_digest, stats_digest, pubkey, prev_pubkey}`.
+In multi-hop paired relay topologies (see [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md)), nodes maintain a replicated **link-state database (LSDB)** containing each peer's signed Link-State Advertisement (LSA): `{node_id, epoch, seq, links, catalog_digest, stats_digest, pubkey, prev_pubkey}`. Signed revocations travel next to the LSAs in the same pull.
 
 ### Why pull gossip instead of push flooding?
 
 Push flooding reacts immediately to changes, *and* amplifies transient link flaps into broadcast storms (`O(E)` duplicate messages per flap). `quack_mesh` uses **periodic pull gossip with monotonic receive cursors (`rx_seq`)**:
 
-- Each node pulls `GetDeltasSince(peer_rx_cursor)` from its direct paired peers every `pull_interval_ms` (default **`5,000 ms`**).
+- Each node pulls the LSAs received after `peer_rx_cursor` from its direct paired peers every `pull_interval_ms` (default **`5,000 ms`**).
 - Each timer tick applies **`±15%` decorrelated jitter** (`interval_ms / 7` span via `mt19937_64`) to prevent synchronized herd spikes on larger meshes (e.g., 20-node clusters).
 - If a peer restarts and reports a lower `remote_head < peer_rx_cursor`, the puller automatically resets `peer_rx_cursor = 0` so no LSAs are silently skipped.
 - **Failure detection & ageing:**
   - A peer is marked `DOWN` after **`3` consecutive failed pulls** (`gossip_agent.cpp`), immediately triggering a self-LSA update and route recomputation.
-  - Remote LSAs older than **`120 s`** (`kDefaultLsaTtlMs`) are pruned (`PruneExpired`), preventing zombie nodes from lingering indefinitely after an ungraceful disconnect.
+  - Remote LSAs older than **`120 s`** (`kDefaultLsaTtlMs`) are pruned, preventing zombie nodes from lingering indefinitely after an ungraceful disconnect.
 
 ### Cost metric & hop-constrained Dijkstra
 
