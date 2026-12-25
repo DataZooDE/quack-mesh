@@ -277,7 +277,7 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	int64_t total_bytes = 0;
 };
 
-string BuildSemiJoinWherePredicate(ClientContext &context, const MeshSemiJoinState &sj, const string &probe_col_sql) {
+string BuildSemiJoinWherePredicate(const MeshSemiJoinState &sj, const string &probe_col_sql) {
 	auto bloom_predicate = [&](const quack_mesh::BloomFilter &bf) -> string {
 		const auto bytes = bf.Serialize();
 		const string pred = "mesh_bloom_contains(" +
@@ -286,7 +286,7 @@ string BuildSemiJoinWherePredicate(ClientContext &context, const MeshSemiJoinSta
 		return sj.mesh_inline_limit > 0 && pred.size() > sj.mesh_inline_limit ? "TRUE" : pred;
 	};
 
-	if (sj.is_integral && MeshSemiJoinState::IsSignedInt64Compatible(sj.key_type)) {
+	if (sj.is_integral) {
 		if (sj.int_keys.empty()) {
 			return "FALSE";
 		}
@@ -329,16 +329,7 @@ string BuildSemiJoinWherePredicate(ClientContext &context, const MeshSemiJoinSta
 				pred += ", ";
 			}
 			first = false;
-			if (sj.key_type.id() == LogicalTypeId::VARCHAR) {
-				pred += SqlQuote(k);
-			} else {
-				try {
-					Value typed_val = Value(k).CastAs(context, sj.key_type);
-					pred += FormatMeshSqlLiteral(typed_val, sj.key_type);
-				} catch (...) {
-					pred += "CAST(" + SqlQuote(k) + " AS " + sj.key_type.ToString() + ")";
-				}
-			}
+			pred += SqlQuote(k);
 			if (sj.mesh_inline_limit > 0 && pred.size() + 1 > sj.mesh_inline_limit) {
 				over_limit = true;
 				break;
@@ -481,7 +472,7 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 			gs.closed = true;
 			return;
 		}
-		const string pred = BuildSemiJoinWherePredicate(context, *semi_join_state, semi_join_probe_col_sql);
+		const string pred = BuildSemiJoinWherePredicate(*semi_join_state, semi_join_probe_col_sql);
 		sql = "SELECT * FROM (" + sql + ") AS __mesh_sj WHERE " + pred;
 	}
 

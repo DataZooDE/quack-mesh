@@ -25,3 +25,35 @@ SELECT id FROM r ORDER BY id;
 5
 6
 7
+
+# Join keys other than int64-compatible integers and VARCHAR are joined on the coordinator
+statement ok
+CREATE TABLE main.probe AS SELECT i AS id, i::HUGEINT AS h, i::UBIGINT AS u, CASE WHEN i = 0 THEN '\x5Cx41'::BLOB ELSE ('k' || i)::BLOB END AS b FROM range(20000) t(i);
+
+statement ok
+CREATE TABLE main.build AS SELECT i::HUGEINT AS h, i::UBIGINT AS u FROM range(100) t(i);
+
+statement ok
+CREATE TABLE main.build_blob AS SELECT '\x5Cx41'::BLOB AS b UNION ALL SELECT 'k7'::BLOB UNION ALL SELECT '\xAA'::BLOB;
+
+query I
+SELECT id FROM s1.main.probe x JOIN main.build_blob y ON x.b = y.b ORDER BY id;
+----
+0
+7
+
+statement ok
+SET mesh_in_list_max = 1;
+
+query I
+SELECT count(*) FROM s1.main.probe x JOIN main.build y ON x.h = y.h;
+----
+100
+
+query I
+SELECT count(*) FROM s1.main.probe x JOIN main.build y ON x.u = y.u;
+----
+100
+
+statement ok
+RESET mesh_in_list_max;

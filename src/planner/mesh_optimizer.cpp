@@ -68,21 +68,6 @@ using Json = nlohmann::json;
 inline constexpr idx_t kMaxTopNPushdownLimit = 100000;
 inline constexpr idx_t kMaxTopNPushdownOffset = 100000;
 
-bool IsSignedInt64CompatibleType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-		return true;
-	default:
-		return false;
-	}
-}
-
 bool IsBareIntegerLiteral(const string &sql) {
 	if (sql.empty()) {
 		return false;
@@ -352,20 +337,13 @@ void MeshSemiJoinCollectFun(DataChunk &args, ExpressionState &state, Vector &res
 				break;
 			}
 			}
-		} else if (key_vec.GetType().InternalType() == PhysicalType::VARCHAR) {
+		} else {
 			auto *ptr = UnifiedVectorFormat::GetData<string_t>(vdata);
 			for (idx_t i = 0; i < count; ++i) {
 				const auto idx = vdata.sel->get_index(i);
 				if (vdata.validity.RowIsValid(idx)) {
 					const auto &s = ptr[idx];
 					sj.str_keys.emplace(s.GetData(), s.GetSize());
-				}
-			}
-		} else {
-			for (idx_t i = 0; i < count; ++i) {
-				Value v = key_vec.GetValue(i);
-				if (!v.IsNull()) {
-					sj.str_keys.insert(v.ToString());
 				}
 			}
 		}
@@ -3896,6 +3874,11 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 	for (size_t i = 0; i < join.conditions.size(); ++i) {
 		const auto &cond = join.conditions[i];
 		if (cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+			// ALG-3: keys travel as int64 or as text; any other type does not survive the round trip
+			const auto &key_type = cond.GetRHS().GetReturnType();
+			if (!MeshSemiJoinState::IsSignedInt64Compatible(key_type) && key_type.id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
 			const auto *lr = unwrap_col_ref(cond.GetLHS());
 			const auto *rr = unwrap_col_ref(cond.GetRHS());
 			if (lr && rr) {
@@ -4010,9 +3993,7 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 	sj_state->planned_strategy = planned_strategy;
 	sj_state->mesh_in_list_max = cfg.mesh_in_list_max;
 	sj_state->mesh_inline_limit = cfg.mesh_inline_limit;
-	sj_state->key_type = build_key_expr.GetReturnType();
-	// ALG-3: restrict int64 fast-path to types that fit losslessly in int64_t (avoid UBIGINT/HUGEINT overflow)
-	sj_state->is_integral = IsSignedInt64CompatibleType(build_key_expr.GetReturnType());
+	sj_state->is_integral = MeshSemiJoinState::IsSignedInt64Compatible(build_key_expr.GetReturnType());
 
 	const auto frag_strategy = (planned_strategy == quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN)
 	                               ? quack_mesh::FragmentExecStrategy::BLOOM_SEMI_JOIN

@@ -60,6 +60,8 @@ MeshFragmentScan: plant_17
 | **Bloom semi-join `(c2)`** | Build side exceeds `mesh_in_list_max` (e.g., 80,000 selective keys) or `IN (...)` predicate exceeds `mesh_inline_limit`. | Coordinator builds a 1%-FPR SipHash-2-4 `BloomFilter` and pushes `mesh_bloom_contains(from_hex(...), key)` into the owner SQL. |
 | **Pull both `(a)`** | Both sides are small or join selectivity is near `1.0`. | Both fragments stream to coordinator. |
 
+Both semi-joins need a join key that is an integer up to `BIGINT` or a `VARCHAR`. Joins on any other key type pull both sides.
+
 > **Unknown Statistics (BRD R4):** When remote `STATS` are unavailable (`stats_known = false`), `quack_mesh` conservatively selects semi-join reduction `(c1)`/`(c2)` rather than an unbounded full-table pull.
 
 You can test `mesh_bloom_contains` directly in SQL:

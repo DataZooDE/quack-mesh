@@ -249,7 +249,6 @@ struct MeshSemiJoinState {
 	quack_mesh::JoinStrategy planned_strategy = quack_mesh::JoinStrategy::RUNTIME_IN_FILTER;
 	uint64_t mesh_in_list_max = quack_mesh::kDefaultMeshInListMax;
 	uint64_t mesh_inline_limit = quack_mesh::kDefaultMeshInlineLimitBytes;
-	LogicalType key_type = LogicalType::VARCHAR;
 	std::unordered_set<string> str_keys;
 	std::unordered_set<int64_t> int_keys;
 	bool is_integral = false;
