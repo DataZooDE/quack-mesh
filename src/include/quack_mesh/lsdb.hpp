@@ -33,6 +33,9 @@ struct LsaLink {
 	}
 };
 
+/// Strict parser for the signed `links_json` array of an LSA. Returns false on any wrongly typed field.
+bool DecodeLsaLinksJson(const std::string &links_json, std::vector<LsaLink> &out);
+
 struct RevocationRecord {
 	std::string revoked_node_id;
 	std::string revoked_pubkey;

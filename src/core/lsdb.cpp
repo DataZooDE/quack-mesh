@@ -301,6 +301,23 @@ bool ParseLinkState(const std::string &s, LinkState &out) {
 	return false;
 }
 
+bool DecodeLsaLinksJson(const std::string &links_json, std::vector<LsaLink> &out) {
+	out.clear();
+	const Json arr = Json::parse(links_json, nullptr, false);
+	if (!arr.is_array()) {
+		return false;
+	}
+	for (const auto &item : arr) {
+		LsaLink link;
+		std::string err;
+		if (!DecodeLinkJsonObj(item, link, err)) {
+			return false;
+		}
+		out.push_back(std::move(link));
+	}
+	return true;
+}
+
 std::string RevocationCanonicalBytes(const RevocationRecord &rev) {
 	return RevocationCanonicalJson(rev).dump();
 }

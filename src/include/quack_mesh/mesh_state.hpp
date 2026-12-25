@@ -42,6 +42,8 @@ struct MeshAuthResult;
 
 inline constexpr size_t kMaxTraceRingEntries = 4096;
 inline constexpr size_t kMaxBindSchemaCacheEntries = 256;
+/// Route computation is quadratic in the number of nodes and runs under `state.mu` (about 1.7 s at this size).
+inline constexpr size_t kMaxLsdbEntries = 1024;
 
 struct MeshBindSchemaCacheEntry {
 	string key;

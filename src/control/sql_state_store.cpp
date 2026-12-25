@@ -1081,7 +1081,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	    db, string("SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, COALESCE(sig, ''), "
 	               "COALESCE(rotation_sig, ''), epoch_ms(received_at), rx_seq, ") +
 	            (lsa_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + " FROM " +
-	            QualifiedMeshTable(state, "lsa"));
+	            QualifiedMeshTable(state, "lsa") + " ORDER BY node_id = " + SqlQuote(l_node_id) +
+	            " DESC, received_at DESC LIMIT " + std::to_string(kMaxLsdbEntries));
 	while (auto chunk = lsa_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
 			MeshLsaRecord rec;
@@ -1234,30 +1235,19 @@ void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 		lsa.received_at_ms = rec.received_at_ms;
 		lsa.rx_seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.rx_seq));
 
-		Json arr = Json::parse(rec.links_json, nullptr, false);
-		if (arr.is_array()) {
-			for (const auto &el : arr) {
-				if (!el.is_object() || !el.contains("peer_id") || !el["peer_id"].is_string()) {
-					continue;
-				}
-				quack_mesh::LsaLink ll;
-				ll.peer_id = el["peer_id"].get<string>();
-				ll.uri = el.value("uri", string());
-				ll.rtt_ms = el.value("rtt_ms", 0.0);
-				ll.mbps = el.value("mbps", 0.0);
-				const string st_str = el.value("state", string("UP"));
-				quack_mesh::ParseLinkState(st_str, ll.state);
-				if (rec.node_id == state.node_id) {
-					auto lit = state.links.find(ll.peer_id);
-					if (lit != state.links.end()) {
-						if (lit->second.state == "DOWN") {
-							ll.state = quack_mesh::LinkState::DEAD;
-						} else if (lit->second.suspect_until_ms > now_ms) {
-							ll.state = quack_mesh::LinkState::SUSPECT;
-						}
+		if (!quack_mesh::DecodeLsaLinksJson(rec.links_json, lsa.links)) {
+			continue;
+		}
+		if (rec.node_id == state.node_id) {
+			for (auto &ll : lsa.links) {
+				auto lit = state.links.find(ll.peer_id);
+				if (lit != state.links.end()) {
+					if (lit->second.state == "DOWN") {
+						ll.state = quack_mesh::LinkState::DEAD;
+					} else if (lit->second.suspect_until_ms > now_ms) {
+						ll.state = quack_mesh::LinkState::SUSPECT;
 					}
 				}
-				lsa.links.push_back(std::move(ll));
 			}
 		}
 		rebuilt.MergeLsa(lsa, rec.received_at_ms > 0 ? rec.received_at_ms : now_ms);
@@ -1391,12 +1381,16 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 					continue;
 				}
 				quack_mesh::RevocationRecord rev;
-				rev.revoked_node_id = r["revoked_node_id"].get<string>();
-				rev.revoked_pubkey = r["revoked_pubkey"].get<string>();
-				rev.revoked_at_ms = r.value("revoked_at_ms", NowEpochMs());
-				rev.reason = r.value("reason", string("lsdb_sync"));
-				rev.issuer_id = r.value("issuer_id", string());
-				rev.issuer_sig = r.value("issuer_sig", string());
+				try {
+					rev.revoked_node_id = r["revoked_node_id"].get<string>();
+					rev.revoked_pubkey = r["revoked_pubkey"].get<string>();
+					rev.revoked_at_ms = r.value("revoked_at_ms", NowEpochMs());
+					rev.reason = r.value("reason", string("lsdb_sync"));
+					rev.issuer_id = r.value("issuer_id", string());
+					rev.issuer_sig = r.value("issuer_sig", string());
+				} catch (const Json::exception &) {
+					continue; // wrongly typed field: skip this record only
+				}
 
 				if (!rev.revoked_node_id.empty() &&
 				    state.revocations.find(rev.revoked_node_id) == state.revocations.end()) {
@@ -1439,36 +1433,27 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 			const int64_t now_ms = NowEpochMs();
 			for (const auto &item : *lsas_it) {
 				if (!item.is_object() || !item.contains("node_id") || !item.contains("epoch") ||
-				    !item.contains("seq") || !item.contains("pubkey")) {
+				    !item.contains("seq") || !item.contains("pubkey") || !item["epoch"].is_number_integer() ||
+				    !item["seq"].is_number_integer()) {
 					continue;
 				}
 				MeshLsaRecord rec;
-				rec.node_id = item["node_id"].get<string>();
-				rec.epoch = item["epoch"].get<int64_t>();
-				rec.seq = item["seq"].get<int64_t>();
-				rec.links_json = item.value("links_json", string("[]"));
-				rec.catalog_digest = item.value("catalog_digest", string());
-				rec.stats_digest = item.value("stats_digest", string());
-				rec.pubkey = item["pubkey"].get<string>();
-				rec.prev_pubkey = item.value("prev_pubkey", string());
-				rec.sig = item.value("sig", string());
-				rec.rotation_sig = item.value("rotation_sig", string());
-				if (item.contains("rotation_chain") && item["rotation_chain"].is_array()) {
-					for (const auto &step_el : item["rotation_chain"]) {
-						if (!step_el.is_object()) {
-							continue;
-						}
-						MeshKeyRotationProof step;
-						step.prev_pubkey = step_el.value("prev_pubkey", string());
-						step.new_pubkey = step_el.value("new_pubkey", string());
-						step.rotation_sig = step_el.value("rotation_sig", string());
-						if (!step.prev_pubkey.empty() && !step.new_pubkey.empty() && !step.rotation_sig.empty()) {
-							rec.rotation_chain.push_back(std::move(step));
-							if (rec.rotation_chain.size() >= kMaxKeyRotationHistory) {
-								break;
-							}
-						}
+				try {
+					rec.node_id = item["node_id"].get<string>();
+					rec.epoch = item["epoch"].get<int64_t>();
+					rec.seq = item["seq"].get<int64_t>();
+					rec.links_json = item.value("links_json", string("[]"));
+					rec.catalog_digest = item.value("catalog_digest", string());
+					rec.stats_digest = item.value("stats_digest", string());
+					rec.pubkey = item["pubkey"].get<string>();
+					rec.prev_pubkey = item.value("prev_pubkey", string());
+					rec.sig = item.value("sig", string());
+					rec.rotation_sig = item.value("rotation_sig", string());
+					if (item.contains("rotation_chain")) {
+						rec.rotation_chain = DecodeRotationChain(item["rotation_chain"]);
 					}
+				} catch (const Json::exception &) {
+					continue; // wrongly typed field: skip this record only
 				}
 				if (rec.node_id.empty() || rec.node_id == state.node_id || rec.sig.empty() ||
 				    state.revocations.find(rec.node_id) != state.revocations.end() ||
@@ -1476,11 +1461,20 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 					continue;
 				}
 				auto cur_it = state.lsdb.find(rec.node_id);
+				auto lit = state.links.find(rec.node_id);
 				if (cur_it != state.lsdb.end()) {
 					if (rec.epoch < cur_it->second.epoch ||
 					    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
 						continue;
 					}
+				} else if (lit == state.links.end() && state.lsdb.size() >= kMaxLsdbEntries) {
+					continue;
+				}
+				// The signature covers `links_json` as an opaque string, so its content is checked here, before it
+				// is stored and gossiped on.
+				vector<quack_mesh::LsaLink> links;
+				if (!quack_mesh::DecodeLsaLinksJson(rec.links_json, links) || links.size() > kMaxLsdbEntries) {
+					continue;
 				}
 				// [CRIT-07 / BUG-9] Verify LSA signature against rec.pubkey; if pubkey changed from known_pub,
 				// require either a direct rotation_sig from known_pub OR a cryptographically verified
@@ -1489,7 +1483,6 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 				                                 rec.stats_digest, rec.pubkey, rec.prev_pubkey, rec.sig, rec.pubkey)) {
 					continue;
 				}
-				auto lit = state.links.find(rec.node_id);
 				string known_pub;
 				if (lit != state.links.end() && !lit->second.pubkey.empty()) {
 					known_pub = lit->second.pubkey;
@@ -1561,16 +1554,13 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 		if (state.revocations.find(kv.first) != state.revocations.end()) {
 			continue;
 		}
-		Json arr = Json::parse(kv.second.links_json, nullptr, false);
-		if (!arr.is_array()) {
+		vector<quack_mesh::LsaLink> links;
+		if (!quack_mesh::DecodeLsaLinksJson(kv.second.links_json, links)) {
 			continue;
 		}
-		for (const auto &el : arr) {
-			if (el.is_object() && el.contains("peer_id") && el["peer_id"].is_string()) {
-				const string pid = el["peer_id"].get<string>();
-				if (!pid.empty() && state.revocations.find(pid) == state.revocations.end()) {
-					adj[kv.first].push_back(pid);
-				}
+		for (const auto &ll : links) {
+			if (state.revocations.find(ll.peer_id) == state.revocations.end()) {
+				adj[kv.first].push_back(ll.peer_id);
 			}
 		}
 	}

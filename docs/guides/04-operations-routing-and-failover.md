@@ -12,7 +12,7 @@ Each active node runs a background `gossip_agent` thread (joined cleanly on `mes
 
 1. Every `pull_interval` (default `5 s`, ±15% jitter via `mt19937_64`), the node pulls `LSDB_DELTA` updates (`since: peer_rx_cursor`) from each direct peer.
 2. Each successful pull updates EWMA-smoothed `rtt_ms` and `mbps` for that link. After **3 consecutive missed pulls**, the link is marked `DOWN`.
-3. Every `30 s` (or immediately on link/key/revocation change), each node originates an Ed25519-signed LSA (`epoch`, `seq+1`). LSAs not refreshed within **120 s** age out (`PruneExpired`), marking the node unreachable without detaching live catalogs.
+3. Every `30 s` (or immediately on link/key/revocation change), each node originates an Ed25519-signed LSA (`epoch`, `seq+1`). LSAs not refreshed within **120 s** age out, marking the node unreachable without detaching live catalogs. The LSDB holds at most 1024 nodes: LSAs of further unknown nodes are ignored, except those of direct peers.
 4. On any LSDB update, the node recomputes directed **Dijkstra** shortest paths (`max_hops = 8`) plus **precomputed link-disjoint and relay-disjoint backup paths** (`alt_path`).
 
 ---

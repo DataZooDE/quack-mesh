@@ -39,6 +39,8 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 using namespace duckdb;
 
 namespace {
@@ -120,6 +122,51 @@ std::string MakeSignedWire(const MeshInstanceState &state, quack_mesh::EnvelopeK
 	std::string err;
 	REQUIRE(quack_mesh::SignEnvelope(env, priv, err));
 	return quack_mesh::EncodeEnvelopeWire(env);
+}
+
+struct TestNodeKey {
+	quack_mesh::Ed25519KeyPair keys;
+	std::string pub;
+
+	TestNodeKey() {
+		std::string err;
+		REQUIRE(quack_mesh::GenerateEd25519KeyPair(keys, err));
+		pub = quack_mesh::Base64UrlEncode(keys.public_key.data(), keys.public_key.size());
+	}
+};
+
+/// One correctly signed entry of the `lsas` array exchanged by BuildLsdbSyncJson / MergeLsdbSyncJson.
+nlohmann::json MakeSignedLsaJson(const std::string &node_id, int64_t seq, const std::string &links_json,
+                                 const TestNodeKey &key) {
+	std::string sig;
+	std::string err;
+	REQUIRE(quack_mesh::SignLsaFields(node_id, 1, seq, links_json, "", "", key.pub, "", key.keys.private_key, sig, err));
+	return {{"node_id", node_id}, {"epoch", 1}, {"seq", seq}, {"links_json", links_json}, {"pubkey", key.pub},
+	        {"sig", sig}};
+}
+
+std::string MakeLsdbSyncJson(const std::vector<nlohmann::json> &lsas,
+                             const std::vector<nlohmann::json> &revocations = {}) {
+	nlohmann::json root;
+	root["lsas"] = nlohmann::json(lsas);
+	root["revocations"] = nlohmann::json(revocations);
+	REQUIRE(root["lsas"].size() == lsas.size());
+	return root.dump();
+}
+
+nlohmann::json MakeSignedRevocationJson(const std::string &node_id, const std::string &pubkey,
+                                        const std::string &issuer_id, const TestNodeKey &issuer) {
+	quack_mesh::RevocationRecord rev;
+	rev.revoked_node_id = node_id;
+	rev.revoked_pubkey = pubkey;
+	rev.revoked_at_ms = 1700000000000LL;
+	rev.reason = "test";
+	rev.issuer_id = issuer_id;
+	std::string err;
+	REQUIRE(quack_mesh::SignRevocation(rev, issuer.keys.private_key, err));
+	return {{"revoked_node_id", rev.revoked_node_id}, {"revoked_pubkey", rev.revoked_pubkey},
+	        {"revoked_at_ms", rev.revoked_at_ms},     {"reason", rev.reason},
+	        {"issuer_id", rev.issuer_id},             {"issuer_sig", rev.issuer_sig}};
 }
 
 void RegisterTestSleepMsFunction(DatabaseInstance &db) {
@@ -558,6 +605,144 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	RemoveMeshPeerSession(*db.instance, "sid-empty");
 	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "s_dns", "dns-mesh"));
 	RemoveMeshPeerSession(*db.instance, "s_dns");
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("LSDB sync drops wrongly typed LSAs before they are stored or gossiped on", "[mesh_host][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey peer, evil, good, victim;
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer', 'quack:peer:9500', " + SqlQuote(peer.pub) + ")")->HasError());
+
+	const std::string good_links = R"([{"peer_id":"hub","uri":"quack:hub:9500","state":"UP","rtt_ms":1.0}])";
+	const std::vector<std::string> bad_links = {
+	    R"([{"peer_id":"hub","uri":5}])",
+	    R"([{"peer_id":"hub","uri":null}])",
+	    R"([{"peer_id":"hub","rtt_ms":"fast"}])",
+	    R"([{"peer_id":"hub","mbps":[]}])",
+	    R"([{"peer_id":"hub","state":1}])",
+	    R"([{"peer_id":"hub","state":"SIDEWAYS"}])",
+	    R"([{"peer_id":7}])",
+	    R"(["hub"])",
+	    R"({"peer_id":"hub"})",
+	    "not json",
+	};
+	for (const auto &links : bad_links) {
+		INFO("links_json: " << links);
+		REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state,
+		                                  MakeLsdbSyncJson({MakeSignedLsaJson("evil", 1, links, evil)})));
+		REQUIRE(state.lsdb.count("evil") == 0);
+		REQUIRE(BuildLsdbSyncJson(state).find("evil") == std::string::npos);
+	}
+
+	// One bad record must neither hide the valid records around it nor leave memory and disk different.
+	std::vector<nlohmann::json> lsas;
+	for (const char *field : {"node_id", "epoch", "seq", "links_json", "pubkey", "prev_pubkey", "sig", "rotation_sig"}) {
+		auto bad = MakeSignedLsaJson("evil", 1, good_links, evil);
+		bad[field] = nlohmann::json::object();
+		lsas.push_back(bad);
+	}
+	auto bad_chain = MakeSignedLsaJson("evil", 1, good_links, evil);
+	bad_chain["rotation_chain"] = nlohmann::json::parse(R"([{"prev_pubkey":1}])");
+	lsas.push_back(bad_chain);
+	lsas.push_back(MakeSignedLsaJson("good", 1, good_links, good));
+	auto rev = MakeSignedRevocationJson("victim", victim.pub, "peer", peer);
+	auto bad_rev = rev;
+	bad_rev["revoked_node_id"] = "victim2";
+	bad_rev["reason"] = 5;
+	REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson(lsas, {rev, bad_rev})));
+	REQUIRE(state.lsdb.count("evil") == 0);
+	REQUIRE(state.lsdb.count("good") == 1);
+	REQUIRE(state.revocations.count("victim") == 1);
+	auto on_disk = conn.Query("SELECT (SELECT string_agg(revoked_node_id, ',') FROM _quack_mesh.revocations), "
+	                          "(SELECT count(*) FROM _quack_mesh.lsa WHERE node_id = 'good')");
+	REQUIRE_FALSE(on_disk->HasError());
+	auto row = on_disk->Fetch();
+	REQUIRE(row->GetValue(0, 0).ToString() == "victim");
+	REQUIRE(row->GetValue(1, 0).GetValue<int64_t>() == 1);
+
+	// A bad row written by an older version is skipped by the route computation as well.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		MeshLsaRecord rec;
+		rec.node_id = "evil";
+		rec.links_json = bad_links.front();
+		rec.pubkey = evil.pub;
+		rec.received_at_ms = NowEpochMs();
+		state.lsdb["evil"] = rec;
+		REQUIRE_NOTHROW(RecomputeRoutingTableLocked(state));
+	}
+	REQUIRE_FALSE(conn.Query("FROM mesh_topology_edges()")->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("LSDB sync refuses unknown nodes at the entry limit and keeps updating known ones", "[mesh_host][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey known, newcomer, paired;
+	auto merge = [&](const nlohmann::json &lsa) {
+		MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({lsa}));
+	};
+	merge(MakeSignedLsaJson("known", 1, "[]", known));
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		for (size_t i = 0; state.lsdb.size() < kMaxLsdbEntries; ++i) {
+			MeshLsaRecord rec;
+			rec.node_id = "filler_" + std::to_string(i);
+			rec.pubkey = rec.node_id;
+			rec.received_at_ms = NowEpochMs();
+			state.lsdb[rec.node_id] = rec;
+		}
+	}
+
+	merge(MakeSignedLsaJson("newcomer", 1, "[]", newcomer));
+	REQUIRE(state.lsdb.count("newcomer") == 0);
+	REQUIRE(state.lsdb.size() == kMaxLsdbEntries);
+
+	merge(MakeSignedLsaJson("known", 2, "[]", known));
+	REQUIRE(state.lsdb.at("known").seq == 2);
+
+	// The operator's own links are never crowded out by gossiped nodes.
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('paired', 'quack:paired:9500', " + SqlQuote(paired.pub) + ")")->HasError());
+	merge(MakeSignedLsaJson("paired", 1, "[]", paired));
+	REQUIRE(state.lsdb.count("paired") == 1);
+
+	// One LSA must not bring in more nodes than the whole LSDB may hold.
+	nlohmann::json many = nlohmann::json::array();
+	for (size_t i = 0; i <= kMaxLsdbEntries; ++i) {
+		many.push_back({{"peer_id", "leaf_" + std::to_string(i)}});
+	}
+	merge(MakeSignedLsaJson("known", 3, many.dump(), known));
+	REQUIRE(state.lsdb.at("known").seq == 2);
+
+	// Rows of nodes that are long gone do not come back on a restart; the own LSA always does (it carries our seq).
+	const int64_t own_seq = state.lsdb.at("hub").seq;
+	REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.lsa (node_id, epoch, seq, links_json, catalog_digest, "
+	                         "stats_digest, pubkey, received_at, rx_seq) SELECT 'gone_' || i, 1, 1, '[]', '', '', "
+	                         "'pk', TIMESTAMP '2100-01-01', 1 FROM range(" +
+	                         std::to_string(2 * kMaxLsdbEntries) + ") t(i)")
+	                  ->HasError());
+	conn.BeginTransaction();
+	REQUIRE(LoadStateFromSql(*conn.context, state));
+	conn.Commit();
+	REQUIRE(state.lsdb.size() == kMaxLsdbEntries);
+	REQUIRE(state.lsdb.at("hub").seq == own_seq);
 
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
