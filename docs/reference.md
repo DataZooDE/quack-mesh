@@ -345,6 +345,7 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 | `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `UNION ALL`, `ORDER BY`, `LIMIT`, `EXPLAIN` | Yes | Single-owner subtree pushdown (`MeshFragmentScan`), partial-aggregate pushdown under `UNION ALL`, runtime `IN (...)` & Bloom semi-joins. |
 | `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`) | Yes (Single-Owner) | Requires `mesh_allow_writes = true` in `mesh_key` mode (or `quack_oauth` write policy). Cross-node `INSERT ... SELECT` stages via `mesh_tmp`. Multi-node writes in one TX throw `MESH_MULTI_NODE_WRITE`. |
 | `RETURNING` clause | No | Throws `MESH_UNSUPPORTED_RETURNING`. |
+| Writing a `UNION` or `VARIANT` value | No | Throws `MESH_UNSUPPORTED_TYPE`. |
 | Explicit `DEFAULT` of a non-constant column default | No | Throws `MESH_UNSUPPORTED_DEFAULT`; omit the column instead. |
 | `MERGE INTO` | No | Throws `MESH_UNSUPPORTED_MERGE`. |
 | Remote DDL (`CREATE TABLE`, `ALTER`, `DROP`, `CREATE/DROP SCHEMA`) | No | Rejected (`NotImplementedException`); run DDL locally on the owner. |

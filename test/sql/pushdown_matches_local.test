@@ -98,3 +98,61 @@ SELECT src, a FROM (SELECT -1 AS src, a FROM s1.main.ob UNION ALL SELECT -2, a F
 ----
 -2	1
 -2	2
+
+# Constants keep their type (the owner must not guess it from the text)
+statement ok
+CREATE TABLE main.lit AS SELECT * FROM (VALUES (1), (2)) v(id);
+
+query R
+SELECT sum(CASE WHEN id = 1 THEN 0.1::DOUBLE ELSE 0.2::DOUBLE END) - 0.3::DOUBLE > 0 FROM s1.main.lit;
+----
+true
+
+query T
+SELECT (CASE WHEN id = 1 THEN 7.0::DOUBLE ELSE 8.0::DOUBLE END)::VARCHAR AS t FROM s1.main.lit ORDER BY t;
+----
+7.0
+8.0
+
+query I
+SELECT max((CASE WHEN id = 1 THEN 2000000000::BIGINT ELSE 1::BIGINT END) * (CASE WHEN id = 1 THEN 2::BIGINT ELSE 1::BIGINT END)) FROM s1.main.lit;
+----
+4000000000
+
+query II
+SELECT k, count(*) FROM (SELECT -9000000000000000000 AS k, id FROM s1.main.lit UNION ALL SELECT 3, id FROM s1.main.lit) GROUP BY k ORDER BY k;
+----
+-9000000000000000000	2
+3	2
+
+# The text of a UNION or VARIANT value does not name its type: never send one
+statement ok
+CREATE TABLE main.un AS SELECT 1 AS id, '5'::VARCHAR::UNION(n INTEGER, s VARCHAR) AS un UNION ALL SELECT 2, 5::INTEGER::UNION(n INTEGER, s VARCHAR);
+
+query I
+SELECT id FROM s1.main.un WHERE un = 5::INTEGER::UNION(n INTEGER, s VARCHAR);
+----
+2
+
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement error
+INSERT INTO s1.main.un SELECT 3, 5::INTEGER::UNION(n INTEGER, s VARCHAR);
+----
+MESH_UNSUPPORTED_TYPE
+
+statement error
+UPDATE s1.main.un SET un = 5::INTEGER;
+----
+MESH_UNSUPPORTED_TYPE
+
+statement ok
+INSERT INTO s1.main.un VALUES (3, NULL);
+
+query IT
+SELECT id, union_tag(un) FROM main.un ORDER BY id;
+----
+1	s
+2	n
+3	NULL

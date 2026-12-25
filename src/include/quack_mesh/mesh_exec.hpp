@@ -15,6 +15,8 @@ namespace duckdb {
 void RegisterMeshExecFunctions(ExtensionLoader &loader);
 
 string QuoteMeshSqlIdentifier(const string &ident);
+/// False for types whose text does not say which member type it has (UNION, VARIANT, also nested).
+bool HasMeshSqlLiteral(const LogicalType &type);
 string FormatMeshSqlLiteral(const Value &val, const LogicalType &type);
 
 /// Computes deterministic 64-hex-char SHA-256 schema hash for a table's ordered (name, type) pairs.

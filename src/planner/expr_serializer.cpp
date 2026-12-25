@@ -218,7 +218,13 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 	}
 	case ExpressionClass::BOUND_CONSTANT: {
 		const auto &c = expr.Cast<BoundConstantExpression>();
-		sql_out = FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
+		if (!HasMeshSqlLiteral(c.GetReturnType())) {
+			return false;
+		}
+		// Bare numbers get their type from the text: 0.1 is a DECIMAL, 7 an INTEGER, and GROUP BY 1 names a column
+		sql_out = c.GetReturnType().IsNumeric() && !c.GetValue().IsNull()
+		              ? "CAST(" + SqlQuote(c.GetValue().ToString()) + " AS " + c.GetReturnType().ToString() + ")"
+		              : FormatMeshSqlLiteral(c.GetValue(), c.GetReturnType());
 		return true;
 	}
 	case ExpressionClass::BOUND_CONJUNCTION: {

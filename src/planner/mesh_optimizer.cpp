@@ -56,7 +56,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <unordered_map>
 
 namespace duckdb {
@@ -67,26 +66,6 @@ using Json = nlohmann::json;
 
 inline constexpr idx_t kMaxTopNPushdownLimit = 100000;
 inline constexpr idx_t kMaxTopNPushdownOffset = 100000;
-
-bool IsBareIntegerLiteral(const string &sql) {
-	if (sql.empty()) {
-		return false;
-	}
-	for (char c : sql) {
-		if (!std::isdigit(static_cast<unsigned char>(c))) {
-			return false;
-		}
-	}
-	return true;
-}
-
-string SafeGroupBySql(const string &expr_sql) {
-	if (IsBareIntegerLiteral(expr_sql)) {
-		return expr_sql.size() <= 18 ? ("CAST(" + expr_sql + " AS BIGINT)")
-		                             : ("CAST(" + expr_sql + " AS HUGEINT)");
-	}
-	return expr_sql;
-}
 
 // ---------------------------------------------------------------------------
 // W3: Flat Fragment SQL Builder / Flattener (per-optimization-pass side-table)
@@ -410,7 +389,7 @@ bool TryRenderOrderItems(const vector<BoundOrderByNode> &orders, const BindingMa
 		if (!o.expression || IsVolatileExpression(*o.expression) || !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
 			return false;
 		}
-		string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+		string item = expr_sql + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
 		if (o.null_order == OrderByNullType::NULLS_FIRST) {
 			item += " NULLS FIRST";
 		} else if (o.null_order == OrderByNullType::NULLS_LAST) {
@@ -1231,7 +1210,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				return;
 			}
 			const string col = "__g" + std::to_string(i);
-			group_sqls.push_back(SafeGroupBySql(gsql));
+			group_sqls.push_back(gsql);
 			out_exprs.push_back(std::move(gsql));
 			out_names.push_back(col);
 			out_types.push_back(agg.groups[i]->GetReturnType());
@@ -2306,7 +2285,7 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 		vector<string> grp_parts;
 		for (size_t i = 0; i < agg.groups.size(); ++i) {
 			const string &gsql = branch_group_sqls[b][i];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
@@ -2326,7 +2305,7 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 					dist_expr_sql = "(CASE WHEN (" + branch_filter_sqls[b][i] + ") THEN (" + dist_expr_sql +
 					                ") ELSE CAST(NULL AS " + sp.arg_type.ToString() + ") END)";
 				}
-				grp_parts.push_back(SafeGroupBySql(dist_expr_sql));
+				grp_parts.push_back(dist_expr_sql);
 				out_exprs.push_back(std::move(dist_expr_sql));
 				break;
 			}
@@ -2801,7 +2780,7 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		vector<string> grp_parts;
 		for (size_t k = 0; k < num_dist_groups; ++k) {
 			const string &gsql = branch_dist_group_sqls[b][k];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
@@ -3598,12 +3577,12 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 		vector<string> grp_parts;
 		for (size_t k = 0; k < fact_join_keys.size(); ++k) {
 			const string &ksql = branch_jk_sqls[b][k];
-			grp_parts.push_back(SafeGroupBySql(ksql));
+			grp_parts.push_back(ksql);
 			out_exprs.push_back(ksql);
 		}
 		for (size_t fg = 0; fg < fact_group_indices.size(); ++fg) {
 			const string &gsql = branch_fg_sqls[b][fg];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {

@@ -378,7 +378,7 @@ SELECT
 FROM s1.main.trips_s1
 WHERE note ILIKE 'airport%' AND note NOT ILIKE '%vip%';
 ----
-physical_plan	<REGEX>:(?s).*MeshFragmentScan.*% 10.*// 100.*CASE WHEN.*ILIKE.*NOT ILIKE.*
+physical_plan	<REGEX>:(?s).*MeshFragmentScan.*% CAST\('10' AS INTEGER\).*// CAST\('100' AS INTEGER\).*CASE WHEN.*ILIKE.*NOT ILIKE.*
 
 query IIIT
 SELECT
