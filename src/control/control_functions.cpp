@@ -1050,8 +1050,6 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 						link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(rec.node_id);
 						link.state = "UP";
 						link.source = "mdns";
-						link.disable_ssl = !rec.tls;
-						link.has_disable_ssl_override = true;
 						link.outbound_token = cluster_token;
 						link.last_ok_ms = NowEpochMs();
 						state.links[rec.node_id] = std::move(link);

@@ -227,6 +227,7 @@ CALL mesh_down();                        -- emits mDNS goodbye (TTL=0)
 ```
 
 - Each node advertises `PTR`, `SRV`, `A`, and `TXT "v=1;node=<node_id>;pk=<ed25519_pub>;tls=<0|1>"` — inspectable externally with `avahi-browse -rt _quack-mesh._tcp` or `dns-sd -B _quack-mesh._tcp`.
+- mDNS is unauthenticated, so the announced `tls` flag is informational only: discovered links follow the local node's own `disable_ssl`. All nodes of one LAN mesh therefore need the same TLS setting.
 - Setting `mdns := true` without `cluster_token`, `auth_mode := 'quack_oauth'`, `dns_trust := 'dns_txt'`, or explicit `dns_trust := 'network'` fails closed with `MESH_DNS_AUTH_REQUIRED`.
 - On air-gapped VLANs or Docker `internal: true` bridges without a default route, `quack_mesh` explicitly sets `IP_MULTICAST_IF` and `IP_ADD_MEMBERSHIP` on the detected local IPv4 interface so multicast works out of the box.
 

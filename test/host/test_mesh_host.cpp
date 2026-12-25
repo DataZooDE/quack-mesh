@@ -870,6 +870,52 @@ TEST_CASE("PAIR_HELLO cannot take over a node known from the LSDB under a differ
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
+TEST_CASE("An mDNS announcement cannot switch off TLS on our side", "[mesh_host][mdns]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey peer;
+	quack_mesh::MdnsConfig self_cfg;
+	self_cfg.node_id = "hub";
+	auto svc = std::make_shared<quack_mesh::MdnsService>(self_cfg);
+	for (const char *node_id : {"plant-1", "plant-2"}) {
+		quack_mesh::MdnsConfig cfg;
+		cfg.node_id = node_id;
+		cfg.ip_address = "10.0.0.17";
+		cfg.pubkey_b64url = peer.pub;
+		cfg.tls = false;
+		std::vector<uint8_t> pkt;
+		std::string err;
+		REQUIRE(quack_mesh::BuildMdnsAnnouncementPacket(cfg, 120, pkt, err));
+		REQUIRE(svc->IngestPacket(pkt.data(), pkt.size()));
+	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.disable_ssl = false;
+		state.mdns_enabled = true;
+		state.mdns_service = svc;
+	}
+
+	std::string addr, err;
+	REQUIRE(ResolveAndRegisterMdnsPeer(state, "plant-1", addr, err));
+	auto discovered = conn.Query("CALL mesh_discover()");
+	INFO("mesh_discover error: " << (discovered->HasError() ? discovered->GetError() : ""));
+	REQUIRE_FALSE(discovered->HasError());
+	for (const char *node_id : {"plant-1", "plant-2"}) {
+		INFO(node_id);
+		REQUIRE(state.links.count(node_id) == 1);
+		REQUIRE_FALSE(EffectiveLinkDisableSsl(state, state.links.at(node_id)));
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
 TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstance without cycle or std::terminate",
           "[mesh_host][tx][c1]") {
 	// (a) Calling CALL mesh_down() closes all active owner txs and immediately releases DatabaseInstance
