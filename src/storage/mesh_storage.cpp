@@ -290,21 +290,12 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 		sj.finalized = true;
 		return pred;
 	};
-	auto enforce_bloom_limit = [&](const string &bloom_pred) -> string {
-		if (sj.mesh_inline_limit > 0 && bloom_pred.size() > sj.mesh_inline_limit) {
-			return "TRUE";
-		}
-		return bloom_pred;
-	};
-	static const char kHex[] = "0123456789abcdef";
-	auto to_hex = [&](const vector<uint8_t> &bytes) -> string {
-		string hex;
-		hex.reserve(bytes.size() * 2);
-		for (uint8_t b : bytes) {
-			hex.push_back(kHex[(b >> 4) & 0x0F]);
-			hex.push_back(kHex[b & 0x0F]);
-		}
-		return hex;
+	auto bloom_predicate = [&](const quack_mesh::BloomFilter &bf) -> string {
+		const auto bytes = bf.Serialize();
+		const string pred = "mesh_bloom_contains(" +
+		                    FormatMeshSqlLiteral(Value::BLOB(bytes.data(), bytes.size()), LogicalType::BLOB) + ", " +
+		                    probe_col_sql + ")";
+		return sj.mesh_inline_limit > 0 && pred.size() > sj.mesh_inline_limit ? "TRUE" : pred;
 	};
 
 	if (sj.is_integral && MeshSemiJoinState::IsSignedInt64Compatible(sj.key_type)) {
@@ -335,24 +326,7 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 		for (int64_t k : sj.int_keys) {
 			bf.AddInt64(k);
 		}
-		return cache_and_return(enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) +
-		                                            "'), " + probe_col_sql + ")"));
-	}
-
-	// Non-integral or wide (>64-bit / unsigned 64-bit) key path (ALG-3)
-	if (sj.is_integral && sj.str_keys.empty() && !sj.int_keys.empty()) {
-		// Backward-compatible fallback if an external caller populated int_keys with a wide integral type
-		string pred = probe_col_sql + " IN (";
-		bool first = true;
-		for (int64_t k : sj.int_keys) {
-			if (!first) {
-				pred += ", ";
-			}
-			first = false;
-			pred += FormatMeshSqlLiteral(Value::BIGINT(k), LogicalType::BIGINT);
-		}
-		pred += ")";
-		return cache_and_return(std::move(pred));
+		return cache_and_return(bloom_predicate(bf));
 	}
 
 	if (sj.str_keys.empty()) {
@@ -391,8 +365,7 @@ string BuildSemiJoinWherePredicate(ClientContext &context, MeshSemiJoinState &sj
 	for (const auto &k : sj.str_keys) {
 		bf.Add(k);
 	}
-	return cache_and_return(enforce_bloom_limit("mesh_bloom_contains(from_hex('" + to_hex(bf.Serialize()) + "'), " +
-	                                            probe_col_sql + ")"));
+	return cache_and_return(bloom_predicate(bf));
 }
 
 /// Returns the active MeshTransaction for `remote_node_id` in the current explicit transaction
@@ -905,15 +878,6 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 
 	string sql = "SELECT " + select_list + " FROM " + QuoteMeshSqlIdentifier(bind.schema_name) + "." +
 	             QuoteMeshSqlIdentifier(bind.table_name);
-	if (!bind.pushed_where_clauses.empty()) {
-		sql += " WHERE ";
-		for (size_t i = 0; i < bind.pushed_where_clauses.size(); ++i) {
-			if (i > 0) {
-				sql += " AND ";
-			}
-			sql += bind.pushed_where_clauses[i];
-		}
-	}
 
 	Json sh_spec = Json::object();
 	sh_spec[bind.schema_name + "." + bind.table_name] = bind.schema_hash;

@@ -37,7 +37,6 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -986,7 +985,6 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		st.from_is_base_table = true;
 
 		std::unordered_set<string> used_names;
-		std::unordered_map<size_t, size_t> col_idx_to_frag_pos;
 		if (projected.empty()) {
 			used_names.insert("__empty");
 			bind->column_names.push_back("__empty");
@@ -995,10 +993,6 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			st.col_exprs.push_back("TRUE");
 		} else {
 			for (size_t i = 0; i < projected.size(); ++i) {
-				const size_t src_col_idx = proj_ids.empty() ? i : static_cast<size_t>(proj_ids[i]);
-				if (col_idx_to_frag_pos.find(src_col_idx) == col_idx_to_frag_pos.end()) {
-					col_idx_to_frag_pos[src_col_idx] = bind->column_names.size();
-				}
 				const auto cid = projected[i];
 				if (cid == COLUMN_IDENTIFIER_EMPTY) {
 					string out_name = "__empty_" + std::to_string(i);
@@ -1028,136 +1022,18 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				}
 			}
 		}
-		const size_t num_orig_projected = bind->column_names.size();
 
-		vector<string> where_clauses = old_bind.pushed_where_clauses;
-		vector<unique_ptr<Expression>> residual_filters;
-		vector<size_t> residual_col_idxs;
-		if (get.table_filters.HasFilters()) {
-			BindingMap bm;
-			for (size_t i = 0; i < col_ids.size(); ++i) {
-				const auto cid = col_ids[i].GetPrimaryIndex();
-				if (cid < old_bind.column_names.size()) {
-					bm[ColumnBinding(get.table_index, ProjectionIndex(i))] = {
-					    QuoteMeshSqlIdentifier(old_bind.column_names[cid]), old_bind.column_types[cid]};
-				}
-			}
-			for (size_t i = 0; i < col_ids.size(); ++i) {
-				auto tf = get.table_filters.TryGetFilterByColumnIndex(ProjectionIndex(i));
-				if (!tf) {
-					continue;
-				}
-				const auto primary = col_ids[i].GetPrimaryIndex();
-				if (primary >= old_bind.column_names.size()) {
-					continue;
-				}
-				auto col_expr = make_uniq<BoundColumnRefExpression>(
-				    old_bind.column_types[primary], ColumnBinding(get.table_index, ProjectionIndex(i)));
-				auto bound_filter = tf->ToExpression(*col_expr);
-				if (!bound_filter) {
-					continue;
-				}
-				vector<unique_ptr<Expression>> conjuncts;
-				SplitConjunctionAnd(std::move(bound_filter), conjuncts);
-				for (auto &conj : conjuncts) {
-					string clause;
-					if (conj && !IsVolatileExpression(*conj) && !ContainsAggregateState(*conj) &&
-					    TryDeparseBoundExpr(*conj, bm, clause)) {
-						where_clauses.push_back(std::move(clause));
-					} else if (conj) {
-						residual_filters.push_back(std::move(conj));
-						residual_col_idxs.push_back(i);
-					}
-				}
-			}
-		}
-
-		// Ensure any column referenced by a residual table_filter is emitted by the MeshFragmentScan
-		for (size_t col_idx : residual_col_idxs) {
-			if (col_idx_to_frag_pos.find(col_idx) != col_idx_to_frag_pos.end()) {
-				continue;
-			}
-			const auto primary = col_ids[col_idx].GetPrimaryIndex();
-			if (primary >= old_bind.column_names.size()) {
-				continue;
-			}
-			const string &cname = old_bind.column_names[primary];
-			string out_name = cname;
-			if (!used_names.insert(out_name).second) {
-				out_name = "__rf" + std::to_string(bind->column_names.size());
-				while (!used_names.insert(out_name).second) {
-					out_name += "_";
-				}
-			}
-			col_idx_to_frag_pos[col_idx] = bind->column_names.size();
-			bind->column_names.push_back(out_name);
-			bind->column_types.push_back(old_bind.column_types[primary]);
-			st.col_names.push_back(std::move(out_name));
-			st.col_exprs.push_back(QuoteMeshSqlIdentifier(cname));
-		}
-
-		st.where_clauses = std::move(where_clauses);
 		bind->sql = RenderFragmentSql(st);
 
 		quack_mesh::TableStats ts;
 		QueryRemoteTableStats(context, old_bind.remote_node_id, old_bind.schema_name, old_bind.table_name, ts);
 		bind->est_rows = ts.stats_known ? ts.row_count : 1000;
 		bind->est_bytes = ts.stats_known ? ts.bytes : 32000;
-		if (!st.where_clauses.empty() && bind->est_rows > 10) {
-			bind->est_rows = std::max<uint64_t>(bind->est_rows / 5, 1);
-			bind->est_bytes = std::max<uint64_t>(bind->est_bytes / 5, 32);
-		}
 
 		const auto *bind_ptr = bind.get();
 		sql_map[bind_ptr] = std::move(st);
 		const auto old_bindings = get.GetColumnBindings();
-		if (residual_filters.empty()) {
-			op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
-		} else {
-			const bool is_root = (op.get() == &root_op);
-			const auto old_table_index = get.table_index;
-			auto new_get = MakeFragmentGetNoRemap(optimizer, std::move(bind));
-			const auto new_get_bindings = new_get->GetColumnBindings();
-			const auto new_get_types = new_get->types;
-
-			vector<ColumnBinding> src_bindings;
-			vector<ColumnBinding> dst_bindings;
-			vector<LogicalType> dst_types;
-			src_bindings.reserve(col_idx_to_frag_pos.size());
-			dst_bindings.reserve(col_idx_to_frag_pos.size());
-			dst_types.reserve(col_idx_to_frag_pos.size());
-			for (const auto &kv : col_idx_to_frag_pos) {
-				if (kv.second < new_get_bindings.size() && kv.second < new_get_types.size()) {
-					src_bindings.emplace_back(old_table_index, ProjectionIndex(kv.first));
-					dst_bindings.push_back(new_get_bindings[kv.second]);
-					dst_types.push_back(new_get_types[kv.second]);
-				}
-			}
-
-			auto residual_filter = make_uniq<LogicalFilter>();
-			for (auto &rf : residual_filters) {
-				residual_filter->expressions.push_back(
-				    RemapColumnBindingsExpr(context, *rf, src_bindings, dst_bindings, dst_types));
-			}
-			if (new_get_bindings.size() > num_orig_projected) {
-				residual_filter->projection_map.reserve(num_orig_projected);
-				for (size_t p = 0; p < num_orig_projected; ++p) {
-					residual_filter->projection_map.emplace_back(ProjectionIndex(p));
-				}
-			}
-			residual_filter->children.push_back(std::move(new_get));
-			residual_filter->ResolveOperatorTypes();
-			const auto new_filter_bindings = residual_filter->GetColumnBindings();
-			op = std::move(residual_filter);
-			if (!is_root) {
-				ScopedBindingReplacer replacer;
-				replacer.stop_at = op.get();
-				for (size_t i = 0; i < old_bindings.size() && i < new_filter_bindings.size(); ++i) {
-					replacer.replacement_bindings.emplace_back(old_bindings[i], new_filter_bindings[i]);
-				}
-				replacer.VisitOperator(root_op);
-			}
-		}
+		op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
 		return;
 	}
 

@@ -286,7 +286,6 @@ struct MeshScanBindData : public TableFunctionData {
 	string schema_hash;
 	vector<string> column_names;
 	vector<LogicalType> column_types;
-	vector<string> pushed_where_clauses;
 };
 
 struct MeshFragmentScanBindData : public TableFunctionData {

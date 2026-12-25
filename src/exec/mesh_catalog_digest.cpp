@@ -31,24 +31,13 @@ namespace {
 
 using Json = nlohmann::json;
 
-string HexEncodeSha256(const std::array<uint8_t, quack_mesh::kSha256DigestBytes> &digest) {
+string HexEncode(const uint8_t *data, size_t size) {
 	static constexpr char kHex[] = "0123456789abcdef";
 	string out;
-	out.reserve(digest.size() * 2);
-	for (uint8_t b : digest) {
-		out.push_back(kHex[(b >> 4) & 0x0F]);
-		out.push_back(kHex[b & 0x0F]);
-	}
-	return out;
-}
-
-string HexEncodeBytes(const string &raw) {
-	static constexpr char kHex[] = "0123456789abcdef";
-	string out;
-	out.reserve(raw.size() * 2);
-	for (unsigned char b : raw) {
-		out.push_back(kHex[(b >> 4) & 0x0F]);
-		out.push_back(kHex[b & 0x0F]);
+	out.reserve(size * 2);
+	for (size_t i = 0; i < size; ++i) {
+		out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+		out.push_back(kHex[data[i] & 0x0F]);
 	}
 	return out;
 }
@@ -66,7 +55,7 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 	}
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
-	return HexEncodeSha256(digest);
+	return HexEncode(digest.data(), digest.size());
 }
 
 namespace {
@@ -229,7 +218,7 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
 	CatalogComputeResult out;
-	out.digest = HexEncodeSha256(cat_digest);
+	out.digest = HexEncode(cat_digest.data(), cat_digest.size());
 	if (build_json) {
 		Json root = Json::object();
 		root["catalog_digest"] = out.digest;
@@ -480,8 +469,8 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 									max_type = StringStatsType::TRUNCATED_STATS;
 								}
 								cmeta.has_str_min_max = true;
-								cmeta.str_min_hex = HexEncodeBytes(min_raw);
-								cmeta.str_max_hex = HexEncodeBytes(max_raw);
+								cmeta.str_min_hex = HexEncode(reinterpret_cast<const uint8_t *>(min_raw.data()), min_raw.size());
+								cmeta.str_max_hex = HexEncode(reinterpret_cast<const uint8_t *>(max_raw.data()), max_raw.size());
 								cmeta.str_min_exact = (min_type == StringStatsType::EXACT_STATS);
 								cmeta.str_max_exact = (max_type == StringStatsType::EXACT_STATS);
 							}
@@ -563,7 +552,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> st_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), st_digest);
 	StatsComputeResult out;
-	out.digest = HexEncodeSha256(st_digest);
+	out.digest = HexEncode(st_digest.data(), st_digest.size());
 	if (build_json) {
 		Json root = Json::object();
 		root["stats_digest"] = out.digest;
