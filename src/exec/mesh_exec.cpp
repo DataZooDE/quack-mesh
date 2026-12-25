@@ -97,10 +97,25 @@ struct RemoteSqlGuard {
 	const string state_catalog;
 	/// The mesh_tmp table of this write: the only target of WRITE_STAGE, readable by WRITE_COMMIT.
 	const string stage_table;
+	int depth = 0;
 
 	[[noreturn]] static void Deny(const string &what) {
 		throw InvalidInputException("MESH_AUTHZ_DENIED: %s is forbidden via remote mesh_exec", what);
 	}
+
+	/// One level of the recursion below. The parser accepts 50000 joins in one FROM, which would overflow the stack;
+	/// the binder stops at 1000 levels too (max_expression_depth).
+	struct Nesting {
+		int &depth;
+		explicit Nesting(int &depth_p) : depth(depth_p) {
+			if (++depth > 1000) {
+				Deny("a statement with more than 1000 nested parts");
+			}
+		}
+		~Nesting() {
+			--depth;
+		}
+	};
 
 	/// Other attached databases are private to the owner.
 	bool IsServedCatalog(const Identifier &catalog) {
@@ -108,6 +123,7 @@ struct RemoteSqlGuard {
 	}
 
 	void CheckExpression(const ParsedExpression &expr, const identifier_set_t &ctes) {
+		Nesting nesting(depth);
 		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
 			const auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
 			if (quack_mesh::IsForbiddenRemoteMeshFunction(StringUtil::Lower(name))) {
@@ -182,6 +198,7 @@ struct RemoteSqlGuard {
 	}
 
 	void CheckTableRef(TableRef &ref, const identifier_set_t &ctes) {
+		Nesting nesting(depth);
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE: {
 			auto &table = ref.Cast<BaseTableRef>();
@@ -238,6 +255,7 @@ struct RemoteSqlGuard {
 
 	/// Accepts reads only: a CTE body can also be an INSERT, UPDATE, DELETE, MERGE or COPY node.
 	void CheckQuery(QueryNode &node, const identifier_set_t &outer_ctes) {
+		Nesting nesting(depth);
 		auto ctes = CheckCtes(node, outer_ctes);
 		switch (node.type) {
 		case QueryNodeType::SELECT_NODE: {

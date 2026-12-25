@@ -1723,6 +1723,12 @@ TEST_CASE("Remote SQL guard is fail-closed: only reads of the mesh catalog's use
 	const std::string file_id = "\"" + csv + "\"";
 	const std::string file_subquery = "(SELECT count(*) FROM read_text(" + file + "))";
 
+	// Nested too deeply for the stack.
+	for (const std::string part : {",t", " INTERSECT SELECT 1", " EXCEPT SELECT 1"}) {
+		denied(QUERY, "SELECT 1 FROM t" + StringUtil::Repeat(part, 50000));
+	}
+	allowed(QUERY, "SELECT 1 FROM t" + StringUtil::Repeat(",t", 200));
+
 	// Writes hidden in a read (mesh_allow_writes is off here).
 	denied(QUERY, "WITH x AS (INSERT INTO t VALUES (666) RETURNING a) SELECT * FROM x");
 	denied(QUERY, "WITH x AS (UPDATE t SET a = 666 RETURNING a) SELECT * FROM x");
