@@ -1528,7 +1528,14 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 	if (dest_node.empty() || state.node_id.empty()) {
 		return {};
 	}
-	if (state.revocations.find(dest_node) != state.revocations.end()) {
+	auto is_revoked = [&](const string &id) {
+		auto key_revoked = [&](const auto &nodes) {
+			auto it = nodes.find(id);
+			return it != nodes.end() && state.revoked_pubkeys.count(it->second.pubkey) > 0;
+		};
+		return state.revocations.count(id) > 0 || key_revoked(state.links) || key_revoked(state.lsdb);
+	};
+	if (is_revoked(dest_node)) {
 		return {};
 	}
 	if (dest_node == state.node_id) {
@@ -1545,13 +1552,13 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 	// Build adjacency list from direct links + LSDB
 	std::unordered_map<string, vector<string>> adj;
 	for (const auto &kv : state.links) {
-		if (kv.second.state != "DOWN" && state.revocations.find(kv.first) == state.revocations.end()) {
+		if (kv.second.state != "DOWN" && !is_revoked(kv.first)) {
 			adj[state.node_id].push_back(kv.first);
 			adj[kv.first].push_back(state.node_id);
 		}
 	}
 	for (const auto &kv : state.lsdb) {
-		if (state.revocations.find(kv.first) != state.revocations.end()) {
+		if (is_revoked(kv.first)) {
 			continue;
 		}
 		vector<quack_mesh::LsaLink> links;
@@ -1559,7 +1566,7 @@ vector<string> FindRouteToNode(MeshInstanceState &state, const string &dest_node
 			continue;
 		}
 		for (const auto &ll : links) {
-			if (state.revocations.find(ll.peer_id) == state.revocations.end()) {
+			if (!is_revoked(ll.peer_id)) {
 				adj[kv.first].push_back(ll.peer_id);
 			}
 		}

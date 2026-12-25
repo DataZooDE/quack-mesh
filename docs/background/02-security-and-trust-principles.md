@@ -148,7 +148,7 @@ Revocation checks fail closed on **every path**:
 - `CheckTokenScalarFun` refuses inbound tokens belonging to a revoked `peer_id` or `pubkey`.
 - `CheckAuthorizationScalarFun` invalidates any cached `LINK` session immediately upon revocation.
 - `VerifyOriginForMeshExec` and `VerifyDnsTxtOrigin` reject both `env.origin` and `env.origin_pubkey` with `MESH_REVOKED` — even if DNS/mDNS still serves the old key.
-- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`.
+- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`, and route search skips nodes whose `node_id` or `pubkey` is revoked.
 
 ### Why not mutual TLS (mTLS) instead of Ed25519 envelopes?
 

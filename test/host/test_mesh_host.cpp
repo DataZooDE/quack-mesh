@@ -777,6 +777,38 @@ TEST_CASE("Own LSA and revocations are never published unsigned", "[mesh_host][l
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
+TEST_CASE("FindRouteToNode never uses a node whose public key is revoked", "[mesh_host][routing]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey relay, owner;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay', 'quack:relay:9500', " + SqlQuote(relay.pub) + ")")->HasError());
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay", 1, R"([{"peer_id":"hub"},{"peer_id":"owner"}])", relay),
+	                      MakeSignedLsaJson("owner", 1, R"([{"peer_id":"relay"}])", owner)}));
+	REQUIRE(FindRouteToNode(state, "owner") == std::vector<std::string>({"hub", "relay", "owner"}));
+
+	// The same key was revoked under an older node name, so only the key identifies the relay as revoked.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.revocations["relay_old_name"] = relay.pub;
+		state.revoked_pubkeys.insert(relay.pub);
+		RecomputeRoutingTableLocked(state);
+	}
+	REQUIRE(FindRouteToNode(state, "relay").empty());
+	REQUIRE(FindRouteToNode(state, "owner").empty());
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
 TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstance without cycle or std::terminate",
           "[mesh_host][tx][c1]") {
 	// (a) Calling CALL mesh_down() closes all active owner txs and immediately releases DatabaseInstance
