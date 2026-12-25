@@ -17,7 +17,7 @@ description: >
 2. **Link-caller binding & ad-hoc SQL lockout:**
    Inbound Quack peer credentials are authenticated with `quack_mesh_check_token` and authorized with `quack_mesh_check_authorization`. Peer sessions may ONLY call `FROM mesh_exec('<envelope>')` where `route[hop - 1]` matches the authenticated link peer — direct ad-hoc SQL over peer link credentials is denied.
 3. **Hardened remote SQL guard:**
-   Remote `QUERY` envelopes only permit a single `SELECT` statement and block `_quack_mesh.*`, admin statements (`SET`, `PRAGMA`, `ATTACH`, `COPY`, `LOAD`), and control/secret functions (`duckdb_secrets`, `mesh_up`, `quack_serve`, etc.).
+   Remote SQL may only use tables, views and known functions of the served database. Everything else is refused: files and URLs, other attached databases, `_quack_mesh.*`, `PIVOT`, `SHOW`, `DESCRIBE` and admin statements. To offer such data, create a view on the owner.
 
 ## Per-link TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`)
 
@@ -74,6 +74,8 @@ CALL mesh_up(
     auth_mode := 'quack_oauth'
 );
 ```
+
+   `quack-oauth` refuses every token (`MESH_AUTHN_FAILED: … bound to a non-loopback host`) while the node listens beyond loopback, as here. Protect the link with TLS (above) or `quack-tunnel` first, then confirm it once per process with `SET GLOBAL quack_oauth_trust_plaintext = true;`.
 
 2. On the coordinator (`hub`), set the caller's bearer JWT in `mesh_principal_token` before running queries:
 
