@@ -493,6 +493,11 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 		if (fname == "mesh_semi_join_collect" || !IsSafeSqlFunctionIdentifier(raw_name)) {
 			return false;
 		}
+		// The result depends on argument names (struct_pack, alias, ...): the generated SQL does not carry them
+		if (!fn.Function().GetNamedArguments().empty() ||
+		    fn.Function().GetDefinition()->GetProperties().RequiresExpressionNames()) {
+			return false;
+		}
 		string out = raw_name + "(";
 		for (size_t i = 0; i < children.size(); ++i) {
 			string arg;

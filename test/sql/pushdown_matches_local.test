@@ -156,3 +156,42 @@ SELECT id, union_tag(un) FROM main.un ORDER BY id;
 1	s
 2	n
 3	NULL
+
+# Struct field names and alias() come from the query, not from the generated SQL
+statement ok
+CREATE TABLE main.sf AS SELECT 1 AS id, 2 AS a, {'x': 1} AS st;
+
+query II
+SELECT s.b, s.a FROM (SELECT {'b': a, 'a': id} AS s FROM s1.main.sf);
+----
+2	1
+
+query T
+SELECT struct_insert(st, q := a) FROM s1.main.sf;
+----
+{'x': 1, 'q': 2}
+
+query T
+SELECT struct_update(st, x := a) FROM s1.main.sf;
+----
+{'x': 2}
+
+query T
+SELECT union_tag(union_value(k := a)) FROM s1.main.sf;
+----
+k
+
+query T
+SELECT struct_pack(z) FROM (SELECT a + 1 AS z FROM s1.main.sf);
+----
+{'z': 3}
+
+query I
+SELECT id FROM s1.main.sf WHERE {'id': a, 'a': id} = {'id': 2, 'a': 1};
+----
+1
+
+query T
+SELECT alias(z) FROM (SELECT a + 1 AS z FROM s1.main.sf);
+----
+z
