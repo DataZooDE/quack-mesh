@@ -491,6 +491,7 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
                           const string &revoked_pubkey, int64_t revoked_at_ms, const string &reason,
                           const string &issuer_id, const string &issuer_sig);
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa);
+void DeleteLsaRow(DatabaseInstance &db, MeshInstanceState &state, const string &node_id);
 void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
                       int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt = 1,

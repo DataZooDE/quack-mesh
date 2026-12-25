@@ -853,6 +853,11 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 	ExecWriteSql(db, state, sql);
 }
 
+void DeleteLsaRow(DatabaseInstance &db, MeshInstanceState &state, const string &node_id) {
+	ExecWriteSql(db, state,
+	             "DELETE FROM " + QualifiedMeshTable(state, "lsa") + " WHERE node_id = " + SqlQuote(node_id));
+}
+
 void RecordTraceLocal(DatabaseInstance &, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
                       int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt,

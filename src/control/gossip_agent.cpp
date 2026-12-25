@@ -208,12 +208,14 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 	}
 
 	// Prune expired remote LSAs (> 120s)
+	vector<string> expired;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		const int64_t now_ms = NowEpochMs();
 		for (auto it = state.lsdb.begin(); it != state.lsdb.end();) {
 			if (it->first != state.node_id && it->second.received_at_ms > 0 &&
 			    now_ms - it->second.received_at_ms > quack_mesh::kDefaultLsaTtlMs) {
+				expired.push_back(it->first);
 				it = state.lsdb.erase(it);
 				lsa_dirty = true;
 			} else {
@@ -221,6 +223,12 @@ void GossipTick(DatabaseInstance &db, MeshInstanceState &state) {
 			}
 		}
 		RecomputeRoutingTableLocked(state);
+	}
+	for (const auto &node_id : expired) {
+		try {
+			DeleteLsaRow(db, state, node_id);
+		} catch (...) {
+		}
 	}
 
 	const int64_t now_ms = NowEpochMs();

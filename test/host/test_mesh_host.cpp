@@ -3376,3 +3376,38 @@ TEST_CASE("The control plane stays usable while a remote write runs", "[mesh_hos
 	state.test_tx_hook = nullptr;
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
+
+TEST_CASE("An expired LSA is deleted from disk too", "[mesh_host][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(
+	    conn.Query(
+	            "CALL mesh_up(node_id := 'hub_lsa', listen := 'quack:hub_lsa:9500', advertise := 'quack:hub_lsa:9500', "
+	            "host_managed_listener := true, pull_interval := INTERVAL 100 MILLISECOND)")
+	        ->HasError());
+	auto &state = GetMeshState(*db.instance);
+	TestNodeKey old_key, live_key;
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("old_node", 1, "[]", old_key),
+	                                    MakeSignedLsaJson("live_node", 1, "[]", live_key)}));
+	Connection internal(db);
+	InvokeMeshHostConnectionMarker(state, internal);
+	auto stored = [&](const std::string &node_id) {
+		auto res = internal.Query("SELECT count(*) FROM _quack_mesh.lsa WHERE node_id = " + SqlQuote(node_id));
+		REQUIRE_FALSE(res->HasError());
+		return res->Fetch()->GetValue(0, 0).GetValue<int64_t>();
+	};
+	REQUIRE(stored("old_node") == 1);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.lsdb.at("old_node").received_at_ms = 1;
+	}
+	for (int i = 0; i < 100 && stored("old_node") > 0; ++i) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
+	CHECK(stored("old_node") == 0);
+	CHECK(stored("live_node") == 1);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
