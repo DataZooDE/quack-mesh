@@ -254,7 +254,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	~MeshInstanceState() override;
 
 	mutable std::mutex mu;
+	/// Serializes the mesh's own statements on its state tables. Never held while SQL of a peer runs: that can take
+	/// minutes, or need this lock itself when it reads from another node.
 	std::mutex db_write_mu;
+	/// Serializes remote writes, write_log and mesh_tmp. May be held when db_write_mu is taken, not the other way
+	/// round.
+	std::mutex remote_write_mu;
 	std::mutex lifecycle_mu;
 
 	bool initialized = false;

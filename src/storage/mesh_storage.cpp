@@ -615,7 +615,7 @@ void EnsureMeshStreamStarted(ClientContext &context, MeshScanGlobalState &gs, co
 
 		vector<string> alt_route;
 		if (primary_route.size() >= 2) {
-			MarkLinkSuspect(*context.db, state, primary_route[1]);
+			MarkLinkSuspect(state, primary_route[1]);
 			alt_route = FindAlternativeRoute(state, gs.remote_node_id, primary_route);
 		}
 		if (alt_route.empty()) {

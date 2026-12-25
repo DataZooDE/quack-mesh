@@ -2770,7 +2770,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					state_catalog = state.state_catalog;
 				}
 				if (!state_catalog.empty()) {
-					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+					std::lock_guard<std::mutex> write_guard(state.remote_write_mu);
 					Connection tmp_conn(*context.db);
 					InvokeMeshHostConnectionMarker(state, tmp_conn);
 					tmp_conn.Query("CREATE SCHEMA IF NOT EXISTS " + QuoteMeshSqlIdentifier(state_catalog) +
@@ -2959,7 +2959,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				// autocheckpoint failed is never reported/cached as a definite abort!
 				try {
 					InvokeTxTestHook(state, "tx_commit_durable_probe", bind.env.tx_id);
-					std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+					std::lock_guard<std::mutex> write_guard(state.remote_write_mu);
 					Connection check_conn(*context.db);
 					InvokeMeshHostConnectionMarker(state, check_conn);
 					auto dup_res = check_conn.Query(StringUtil::Format(
@@ -3421,7 +3421,7 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			bool was_replay = false;
 			string write_err;
 			{
-				std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+				std::lock_guard<std::mutex> write_guard(state.remote_write_mu);
 				const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
 				const int32_t batch_i32 = static_cast<int32_t>(bind.env.batch);
 
@@ -4353,7 +4353,7 @@ void RunWriteTmpTtlGc(DatabaseInstance &db, MeshInstanceState &state, int64_t tt
 		return;
 	}
 	const int64_t cutoff_ms = NowEpochMs() - ttl_ms;
-	std::lock_guard<std::mutex> write_guard(state.db_write_mu);
+	std::lock_guard<std::mutex> write_guard(state.remote_write_mu);
 	Connection conn(db);
 	InvokeMeshHostConnectionMarker(state, conn);
 	const string wl_tbl = QuoteMeshSqlIdentifier(state.state_catalog) + "._quack_mesh.write_log";
@@ -4673,26 +4673,14 @@ vector<string> ResolveRouteWithPull(DatabaseInstance &db, MeshInstanceState &sta
 
 } // namespace
 
-void MarkLinkSuspect(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id) {
-	MeshPeerLink updated;
-	bool found = false;
-	{
-		std::lock_guard<std::mutex> guard(state.mu);
-		auto it = state.links.find(peer_id);
-		if (it != state.links.end()) {
-			it->second.suspect_until_ms = NowEpochMs() + 15000;
-			++it->second.failures;
-			updated = it->second;
-			found = true;
-		}
-		RecomputeRoutingTableLocked(state);
+void MarkLinkSuspect(MeshInstanceState &state, const string &peer_id) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	auto it = state.links.find(peer_id);
+	if (it != state.links.end()) {
+		it->second.suspect_until_ms = NowEpochMs() + 15000;
+		++it->second.failures;
 	}
-	if (found) {
-		try {
-			PersistLinkRow(db, state, updated);
-		} catch (...) {
-		}
-	}
+	RecomputeRoutingTableLocked(state);
 }
 
 vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest_node,
@@ -4953,7 +4941,7 @@ unique_ptr<QueryResult> ExecuteMeshEnvelope(DatabaseInstance &db, MeshInstanceSt
 				}
 			}
 		}
-		MarkLinkSuspect(db, state, route[1]);
+		MarkLinkSuspect(state, route[1]);
 		const vector<string> alt = FindAlternativeRoute(state, dest_node, route);
 		if (alt.empty()) {
 			if (had_ambiguous_commit) {

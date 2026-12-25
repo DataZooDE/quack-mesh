@@ -152,8 +152,9 @@ PooledTransportResult SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInsta
                                                  const string &sql, const string &schema_hash = "",
                                                  const string &qid = "", int64_t batch = 0, int64_t timeout_ms = 60000);
 
-/// Marks a direct link as SUSPECT for 15s and recomputes the routing table.
-void MarkLinkSuspect(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
+/// Marks a direct link as SUSPECT for 15s and recomputes the routing table. In memory only: the gossip agent persists
+/// the links.
+void MarkLinkSuspect(MeshInstanceState &state, const string &peer_id);
 
 /// Computes a backup route avoiding the failed link / relay in `failed_route`.
 vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest_node,

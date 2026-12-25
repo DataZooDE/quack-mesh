@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <future>
 #include <thread>
 #include <vector>
 
@@ -3340,5 +3341,38 @@ TEST_CASE("A remote write with an unknown name does not search other catalogs fo
 	INFO(res->GetError());
 	CHECK(res->GetError().find("salarie does not exist") != std::string::npos);
 	CHECK(res->GetError().find("salaries") == std::string::npos);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("The control plane stays usable while a remote write runs", "[mesh_host][write_lock]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	for (const char *sql : {"CALL mesh_up(node_id := 'hub_busy', listen := '', advertise := 'quack:hub_busy:9500', "
+	                        "host_managed_listener := true)",
+	                        "SET GLOBAL mesh_allow_writes = true", "CREATE TABLE t (a INTEGER)"}) {
+		REQUIRE_FALSE(conn.Query(sql)->HasError());
+	}
+	auto &state = GetMeshState(*db.instance);
+	std::future<bool> invite;
+	bool invited_during_write = false;
+	state.test_tx_hook = [&](const std::string &stage, const std::string &) {
+		if (stage == "autocommit_before_commit") {
+			invite = std::async(std::launch::async, [&]() {
+				Connection other(db);
+				return !other.Query("FROM mesh_invite(ttl := INTERVAL 1 MINUTE)")->HasError();
+			});
+			invited_during_write = invite.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+		}
+	};
+	const auto wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE, "INSERT INTO t VALUES (1)");
+	auto res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	INFO((res->HasError() ? res->GetError() : ""));
+	CHECK_FALSE(res->HasError());
+	CHECK(invited_during_write);
+	REQUIRE(invite.valid());
+	CHECK(invite.get());
+	state.test_tx_hook = nullptr;
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
