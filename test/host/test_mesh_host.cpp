@@ -2599,3 +2599,82 @@ TEST_CASE("R3-4: Timed-out in-tx WRITE aborts tx inside op_gate so queued TX_COM
 	REQUIRE(conn.Query("SELECT mesh_active_tx_count()")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 0);
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
+
+TEST_CASE("Remote result with fewer columns than planned fails closed", "[mesh_host][result_shape]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	// Mock transport: an owner that announces main.t(a, b) but answers every query with a single column.
+	struct MockResult : public TableFunctionData {
+		std::string value;
+	};
+	struct MockScan : public GlobalTableFunctionState {
+		bool done = false;
+	};
+	{
+		ExtensionLoader loader(*db.instance, "test_mock_quack_shape");
+		auto bind_fn = [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &types,
+		                  vector<Identifier> &names) -> unique_ptr<FunctionData> {
+			const std::string inner = input.inputs[1].ToString();
+			const auto open = inner.find('\'') + 1;
+			quack_mesh::Envelope env;
+			std::string err;
+			if (!quack_mesh::DecodeEnvelopeWire(inner.substr(open, inner.find('\'', open) - open), env, err)) {
+				throw InvalidInputException("mock owner: %s", err);
+			}
+			auto result = make_uniq<MockResult>();
+			result->value = env.kind == quack_mesh::EnvelopeKind::CATALOG
+			                    ? R"({"schemas":{"main":{"t":{"columns":[{"name":"a","type":"VARCHAR"},)"
+			                      R"({"name":"b","type":"VARCHAR"}]}}}})"
+			                    : "only-a";
+			types = {LogicalType::VARCHAR};
+			names = {"a"};
+			return std::move(result);
+		};
+		auto init_fn = [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+			return make_uniq<MockScan>();
+		};
+		auto scan_fn = [](ClientContext &, TableFunctionInput &data, DataChunk &output) {
+			auto &scan = data.global_state->Cast<MockScan>();
+			if (!scan.done) {
+				output.SetValue(0, 0, Value(data.bind_data->Cast<MockResult>().value));
+			}
+			output.SetCardinalityUnsafe(scan.done ? 0 : 1);
+			scan.done = true;
+		};
+		FunctionSignature sig;
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddParameter(LogicalType::VARCHAR);
+		sig.AddKeywordOnly(Identifier("disable_ssl"), LogicalType::BOOLEAN, Value::BOOLEAN(false));
+		sig.AddKeywordOnly(Identifier("token"), LogicalType::VARCHAR, Value(""));
+		loader.RegisterFunction(TableFunction("quack_query", std::move(sig), scan_fn, bind_fn, init_fn));
+	}
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'coord_shape', listen := '', "
+	                         "advertise := 'quack:coord_shape:9500', host_managed_listener := true, "
+	                         "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	quack_mesh::Ed25519KeyPair k_own;
+	std::string kerr;
+	REQUIRE(quack_mesh::GenerateEd25519KeyPair(k_own, kerr));
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('owner_shape', 'quack:owner_shape:9500', " +
+	               SqlQuote(quack_mesh::Base64UrlEncode(k_own.public_key.data(), k_own.public_key.size())) +
+	               ", inbound_token := 'i', outbound_token := 'o')")
+	        ->HasError());
+	REQUIRE_FALSE(conn.Query("ATTACH IF NOT EXISTS 'mesh:owner_shape' AS owner_shape (TYPE mesh)")->HasError());
+
+	auto one_col = conn.Query("SELECT a FROM owner_shape.main.t");
+	INFO("one column: " << (one_col->HasError() ? one_col->GetError() : one_col->ToString()));
+	REQUIRE_FALSE(one_col->HasError());
+	auto two_col = conn.Query("SELECT a, b FROM owner_shape.main.t");
+	INFO("two columns: " << (two_col->HasError() ? two_col->GetError() : two_col->ToString()));
+	REQUIRE(two_col->HasError());
+	REQUIRE(two_col->GetError().find("MESH_MALFORMED") != std::string::npos);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}

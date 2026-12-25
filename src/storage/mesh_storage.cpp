@@ -268,7 +268,6 @@ struct MeshScanGlobalState : public GlobalTableFunctionState {
 	unique_ptr<QueryResultStream<ChunkFormat>> stream;
 	unique_ptr<DataChunk> current_chunk;
 	unique_ptr<DataChunk> prefetched_first_chunk;
-	vector<LogicalType> expected_types;
 	ScopedDeadlineWatchdog deadline_watchdog;
 	std::unique_ptr<MeshInflightGuard> inflight_guard;
 
@@ -846,11 +845,17 @@ void ExecuteMeshStreamChunk(ClientContext &context, MeshScanGlobalState &gs, Dat
 		return;
 	}
 
+	// The reply comes from another node: fail closed if its shape is not the planned one, because downstream operators
+	// would otherwise read vectors that were never written.
 	const idx_t count = gs.current_chunk->size();
+	if (gs.current_chunk->ColumnCount() != output.ColumnCount() || count > STANDARD_VECTOR_SIZE) {
+		throw InvalidInputException("MESH_MALFORMED: '%s' returned a result chunk of %llu columns and %llu rows, "
+		                            "expected %llu columns",
+		                            gs.remote_node_id, gs.current_chunk->ColumnCount(), count, output.ColumnCount());
+	}
 	gs.total_rows += static_cast<int64_t>(count);
 	gs.total_bytes += static_cast<int64_t>(gs.current_chunk->GetAllocationSize());
-	const idx_t ncols = std::min<idx_t>(output.ColumnCount(), gs.current_chunk->ColumnCount());
-	for (idx_t c = 0; c < ncols; ++c) {
+	for (idx_t c = 0; c < output.ColumnCount(); ++c) {
 		auto &src = gs.current_chunk->data[c];
 		auto &dst = output.data[c];
 		if (src.GetType() == dst.GetType()) {
@@ -879,7 +884,6 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 	string select_list;
 	if (projected.empty()) {
 		select_list = "TRUE";
-		gs->expected_types.push_back(LogicalType::BOOLEAN);
 	} else {
 		for (size_t i = 0; i < projected.size(); ++i) {
 			if (i > 0) {
@@ -888,13 +892,10 @@ unique_ptr<GlobalTableFunctionState> MeshScanInitGlobal(ClientContext &context, 
 			const auto col_id = projected[i];
 			if (col_id == COLUMN_IDENTIFIER_EMPTY) {
 				select_list += "TRUE";
-				gs->expected_types.push_back(LogicalType::BOOLEAN);
 			} else if (col_id == COLUMN_IDENTIFIER_ROW_ID) {
 				select_list += "rowid::BIGINT AS rowid";
-				gs->expected_types.push_back(LogicalType::ROW_TYPE);
 			} else if (col_id < bind.column_names.size()) {
 				select_list += QuoteMeshSqlIdentifier(bind.column_names[col_id]);
-				gs->expected_types.push_back(bind.column_types[col_id]);
 			} else {
 				throw InternalException("MeshScanInitGlobal: column index %llu out of range",
 				                        static_cast<unsigned long long>(col_id));
@@ -956,7 +957,6 @@ unique_ptr<GlobalTableFunctionState> MeshFragmentScanInitGlobal(ClientContext &c
 	gs->db = context.db.get();
 	gs->mesh_state = &state;
 	gs->remote_node_id = bind.remote_node_id;
-	gs->expected_types = bind.column_types;
 	gs->principal_token = GetMeshConfigString(context, "mesh_principal_token", "");
 	gs->session_tz = GetMeshConfigString(context, "TimeZone", "");
 	gs->remote_tx_id = GetActiveRemoteTxIdForNode(context, bind.remote_node_id);
@@ -1126,7 +1126,6 @@ void MeshParallelUnionScanExecute(ClientContext &context, TableFunctionInput &da
 			scan->db = gs.db;
 			scan->mesh_state = gs.mesh_state;
 			scan->remote_node_id = branch.remote_node_id;
-			scan->expected_types = bind.column_types;
 			scan->principal_token = gs.principal_token;
 			scan->session_tz = gs.session_tz;
 			if (auto tx_it = gs.node_tx_ids.find(branch.remote_node_id); tx_it != gs.node_tx_ids.end()) {
