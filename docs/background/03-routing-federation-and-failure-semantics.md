@@ -25,7 +25,7 @@ a standard remote scan pushes single-table filters if it can, then **ships the e
 
 ### 1. Single-owner subtree collapsing
 
-Whenever a filter, projection, join, or aggregate touches tables belonging to the **same** remote node (and deparses cleanly via `sql_deparser.cpp`), the optimizer collapses the entire subtree into a single `MeshFragmentScan`. Instead of pulling raw rows to the coordinator to aggregate them, the owner executes the fragment locally and streams only the reduced result.
+Whenever a filter, projection, join, or aggregate touches tables belonging to the **same** remote node (and deparses cleanly via `expr_serializer.cpp`), the optimizer collapses the entire subtree into a single `MeshFragmentScan`. Instead of pulling raw rows to the coordinator to aggregate them, the owner executes the fragment locally and streams only the reduced result.
 
 ### 2. `UNION ALL` partial-aggregate pushdown
 
@@ -53,7 +53,7 @@ When joining a small dimension (`hub.sap.mara` filtered to `FERT`) against a lar
 | `(a) PULL_BOTH` | Pull both sides to coordinator | Both sides tiny or semi-join cost exceeds raw pull | Fast path when round-trip overhead dominates |
 | `(c1) RUNTIME_IN_FILTER` | Collect distinct join keys on coordinator (`MeshSemiJoinCollectFun`), push `WHERE key IN (...)` into remote fragment | Small distinct key set (`ndv <= mesh_in_list_max`, default **`50,000`**) and encoded SQL fits within `mesh_inline_limit` (**`4 MiB`**) | **Exact** (zero false positives); smallest wire overhead for low cardinality |
 | `(c2) BLOOM_SEMI_JOIN` | Build portable SipHash-2-4 Bloom filter (default **`1%` target FPR**), push serialized filter using `mesh_bloom_contains(...)` | Key set exceeds `mesh_in_list_max` or `IN (...)` predicate would exceed `mesh_inline_limit` (`4 MiB`), while compact Bloom fits | **Zero false negatives**; bounds worst-case probe traffic (~1.2× matched rows at 1% FPR) |
-| `(b) SHIP_SMALL_TO_LARGE` | Inline small side as `VALUES (...)` CTE at large side's owner | Small side fits inside `mesh_inline_limit` (`4 MiB`) and shipping + joining reduces total bytes (e.g., aggregate pushed below join) | Hard-capped at `mesh_inline_limit` (`4 MiB`, `sql_deparser.cpp`) |
+| `(b) SHIP_SMALL_TO_LARGE` | Inline small side as `VALUES (...)` CTE at large side's owner | Small side fits inside `mesh_inline_limit` (`4 MiB`) and shipping + joining reduces total bytes (e.g., aggregate pushed below join) | Hard-capped at `mesh_inline_limit` (`4 MiB`, `cost_model.cpp`) |
 
 > **Why `mesh_inline_limit = 4 MiB`?** Quack ships SQL strings over HTTP `POST`. Empirical probing (`M0b R7`) showed inline payloads must stay well-bounded to avoid memory spikes and HTTP request blowups; `4 MiB` (`4,194,304` bytes) is enforced as a hard ceiling across `IN (...)`, serialized Bloom filters, and `VALUES` / `WRITE_STAGE` SQL statements.
 

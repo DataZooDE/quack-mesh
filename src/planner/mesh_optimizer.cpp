@@ -1,12 +1,10 @@
 #include "quack_mesh/mesh_optimizer.hpp"
 #include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/expr_serializer.hpp"
-#include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/router.hpp"
-#include "quack_mesh/sql_deparser.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"

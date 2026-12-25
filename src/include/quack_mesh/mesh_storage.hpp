@@ -8,8 +8,8 @@
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
+#include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/envelope.hpp"
-#include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
 #include <condition_variable>
