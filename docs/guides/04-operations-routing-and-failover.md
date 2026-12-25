@@ -12,7 +12,7 @@ Each active node runs a background `gossip_agent` thread (joined cleanly on `mes
 
 1. Every `pull_interval` (default `5 s`, ±15% jitter via `mt19937_64`), the node pulls `LSDB_DELTA` updates (`since: peer_rx_cursor`) from each direct peer.
 2. Each successful pull updates EWMA-smoothed `rtt_ms` and `mbps` for that link. After **3 consecutive missed pulls**, the link is marked `DOWN`.
-3. Every `30 s` (or immediately on link/key/revocation change), each node originates an Ed25519-signed LSA (`epoch`, `seq+1`). LSAs not refreshed within **120 s** age out (`PruneExpired`), marking the node unreachable without detaching live catalogs.
+3. Every `30 s` (or immediately on link/key/revocation change), each node originates an Ed25519-signed LSA (`epoch`, `seq+1`). LSAs not refreshed within **120 s** age out, marking the node unreachable without detaching live catalogs. The LSDB holds at most 1024 nodes: LSAs of further unknown nodes are ignored, except those of direct peers.
 4. On any LSDB update, the node recomputes directed **Dijkstra** shortest paths (`max_hops = 8`) plus **precomputed link-disjoint and relay-disjoint backup paths** (`alt_path`).
 
 ---
@@ -72,7 +72,7 @@ SELECT node_id, pubkey, prev_pubkey, fingerprint FROM mesh_rotate_key();
 
 ## 5. Revoking a Compromised or Retired Node (`mesh_revoke`)
 
-Revoke a node from any authorized node (e.g., `hub`):
+Any node of the mesh can revoke any other node (e.g., from `hub`):
 
 ```sql
 -- check:multi-node
@@ -80,6 +80,8 @@ CALL mesh_revoke('plant_17', reason := 'decommissioned');
 ```
 
 - Revoking an unknown node fails with `MESH_UNKNOWN_NODE` unless `force := true` is passed (`CALL mesh_revoke('plant_17', force := true)`).
+- There is no separate revocation authority: receivers check that the record is signed by a node whose public key they know (a direct link or an LSDB entry), not whether that node is entitled to revoke the target. Pair only with nodes you trust with this.
+- A revocation is permanent; there is no function to undo it.
 - Every node receiving the signed `RevocationRecord` verifies its Ed25519 `issuer_sig`, purges the revoked node's links/LSA/active `auth_sessions`, and rejects future envelopes or LSAs originated or relayed by that `node_id` or `pubkey` with `MESH_REVOKED`.
 
 ---

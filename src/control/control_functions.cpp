@@ -1050,8 +1050,6 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 						link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(rec.node_id);
 						link.state = "UP";
 						link.source = "mdns";
-						link.disable_ssl = !rec.tls;
-						link.has_disable_ssl_override = true;
 						link.outbound_token = cluster_token;
 						link.last_ok_ms = NowEpochMs();
 						state.links[rec.node_id] = std::move(link);
@@ -3079,40 +3077,21 @@ unique_ptr<GlobalTableFunctionState> MeshTopologyEdgesInit(ClientContext &contex
 			if (kv.first == self_id) {
 				continue;
 			}
-			auto arr = nlohmann::json::parse(kv.second.links_json, nullptr, false);
-			if (!arr.is_array()) {
+			vector<quack_mesh::LsaLink> links;
+			if (!quack_mesh::DecodeLsaLinksJson(kv.second.links_json, links)) {
 				continue;
 			}
-			for (const auto &elem : arr) {
-				if (!elem.is_object()) {
-					continue;
-				}
-				const auto pid_it = elem.find("peer_id");
-				if (pid_it == elem.end() || !pid_it->is_string() || pid_it->get<string>().empty()) {
-					continue;
-				}
-				const string target = pid_it->get<string>();
-				const double rtt_ms = (elem.contains("rtt_ms") && elem["rtt_ms"].is_number())
-				                          ? elem["rtt_ms"].get<double>()
-				                          : 0.0;
-				const double mbps = (elem.contains("mbps") && elem["mbps"].is_number())
-				                        ? elem["mbps"].get<double>()
-				                        : 0.0;
-				const string st = (elem.contains("state") && elem["state"].is_string())
-				                      ? elem["state"].get<string>()
-				                      : "UP";
-				const string uri = (elem.contains("uri") && elem["uri"].is_string())
-				                       ? elem["uri"].get<string>()
-				                       : "";
-				const double val = mbps > 0.0 ? mbps : 1.0;
-				const string status = MapLinkStateToBadge(st);
-				const string label = rtt_ms > 0.0 ? StringUtil::Format("%.1f ms · lsdb", rtt_ms) : "lsdb";
+			for (const auto &ll : links) {
+				const double val = ll.mbps > 0.0 ? ll.mbps : 1.0;
+				const string status = MapLinkStateToBadge(quack_mesh::LinkStateToString(ll.state));
+				const string label = ll.rtt_ms > 0.0 ? StringUtil::Format("%.1f ms · lsdb", ll.rtt_ms) : "lsdb";
 				const string tsec = FormatTransportSecurity(!state_disable_ssl, has_ca, "none");
 				const string authn = FormatEdgeAuthentication(auth_mode, dns_trust, "lsdb", kv.second.pubkey);
 				const string authz = FormatEdgeAuthorization(auth_mode, false);
-				gs->rows.push_back({Value(kv.first), Value(target), Value::DOUBLE(val), Value(label),
-				                    Value("solid"), Value(status), Value(uri), Value(uri), Value::DOUBLE(rtt_ms),
-				                    Value::DOUBLE(mbps), Value("lsdb"), Value(""), Value("none"), Value(""),
+				gs->rows.push_back({Value(kv.first), Value(ll.peer_id), Value::DOUBLE(val), Value(label),
+				                    Value("solid"), Value(status), Value(ll.uri), Value(ll.uri),
+				                    Value::DOUBLE(ll.rtt_ms), Value::DOUBLE(ll.mbps), Value("lsdb"), Value(""),
+				                    Value("none"), Value(""),
 				                    Value(tsec), Value(authn), Value(authz)});
 			}
 		}

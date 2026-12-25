@@ -41,11 +41,6 @@ public:
 	static bool Deserialize(const uint8_t *data, size_t len, BloomFilter &out, std::string &err);
 	static bool Deserialize(const std::vector<uint8_t> &blob, BloomFilter &out, std::string &err);
 
-	/// Bitwise-OR merges `other` into `*this` if parameters (num_bits, num_hashes, seed) match.
-	bool Merge(const BloomFilter &other, std::string &err);
-
-	void Clear();
-
 	uint64_t NumBits() const {
 		return num_bits_;
 	}
@@ -58,21 +53,11 @@ public:
 	uint64_t Seed() const {
 		return seed_;
 	}
-	double TargetFpr() const {
-		return target_fpr_;
-	}
-	size_t SerializedSize() const {
-		return kBloomHeaderBytes + NumBytes();
-	}
-	bool Empty() const {
-		return num_bits_ == 0;
-	}
 
 private:
 	uint64_t num_bits_ = 0;
 	uint8_t num_hashes_ = 0;
 	uint64_t seed_ = kDefaultBloomSeed;
-	double target_fpr_ = kDefaultBloomTargetFpr;
 	std::vector<uint64_t> words_;
 };
 

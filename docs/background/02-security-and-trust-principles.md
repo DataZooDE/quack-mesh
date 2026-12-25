@@ -144,11 +144,13 @@ That proof (`key_rotation_sig`) is stored in `_quack_mesh.config`, persisted alo
 
 When a node's disk or key is compromised, grace windows are the opposite of what you want. `CALL mesh_revoke('<node_id>', ...)` records the peer and its public key in `_quack_mesh.revocations` (`state.revocations` and `state.revoked_pubkeys`) and broadcasts the revocation across the LSDB.
 
+Every participant can do this: a receiver verifies the issuer's Ed25519 signature against the public key it knows from a direct link or the LSDB, and does not check whether the issuer is entitled to revoke the target. One compromised node can therefore revoke others, so pairing a node means trusting it with that.
+
 Revocation checks fail closed on **every path**:
 - `CheckTokenScalarFun` refuses inbound tokens belonging to a revoked `peer_id` or `pubkey`.
 - `CheckAuthorizationScalarFun` invalidates any cached `LINK` session immediately upon revocation.
 - `VerifyOriginForMeshExec` and `VerifyDnsTxtOrigin` reject both `env.origin` and `env.origin_pubkey` with `MESH_REVOKED` — even if DNS/mDNS still serves the old key.
-- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`.
+- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`, and route search skips nodes whose `node_id` or `pubkey` is revoked.
 
 ### Why not mutual TLS (mTLS) instead of Ed25519 envelopes?
 

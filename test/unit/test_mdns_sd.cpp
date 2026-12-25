@@ -149,6 +149,38 @@ TEST_CASE("MdnsService caches peers with clamped TTL [5s,300s], skips self, and 
 	REQUIRE(svc.CachedPeers().empty());
 }
 
+TEST_CASE("MdnsService peer cache is bounded and reuses the space of expired peers", "[mdns][cache]") {
+	Ed25519KeyPair kp;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(kp, err));
+	const std::string pk = Base64UrlEncode(kp.public_key.data(), kp.public_key.size());
+
+	auto now = std::chrono::steady_clock::now();
+	MdnsService svc(MakeTestMdnsConfig("hub", "127.0.0.1", 9500, pk), [&]() { return now; });
+	auto announce = [&](const std::string &node_id, uint16_t port, uint32_t ttl_sec) {
+		std::vector<uint8_t> pkt;
+		REQUIRE(BuildMdnsAnnouncementPacket(MakeTestMdnsConfig(node_id, "10.0.0.17", port, pk), ttl_sec, pkt, err));
+		REQUIRE(svc.IngestPacket(pkt.data(), pkt.size()));
+	};
+
+	announce("plant-17", 9501, 300);
+	for (size_t i = 0; i < 2 * MdnsService::kMaxCachedPeers; ++i) {
+		announce("flood-" + std::to_string(i), 9501, 120);
+	}
+	REQUIRE(svc.CachedPeers().size() == MdnsService::kMaxCachedPeers);
+
+	// A peer that is already known still updates while the cache is full.
+	announce("plant-17", 9502, 300);
+	MdnsPeerRecord rec;
+	REQUIRE(svc.ResolvePeer("plant-17", rec, 0));
+	REQUIRE(rec.port == 9502);
+
+	// Once the flood has expired, new peers are accepted again.
+	now += std::chrono::seconds(121);
+	announce("plant-18", 9501, 120);
+	REQUIRE(svc.CachedPeers().size() == 2);
+}
+
 TEST_CASE("MdnsService live 2-instance loopback announce, browse, resolve, and goodbye", "[mdns][network]") {
 	Ed25519KeyPair kp_hub, kp_plant;
 	std::string err;

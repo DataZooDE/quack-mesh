@@ -859,13 +859,21 @@ bool MdnsService::IngestPacket(const uint8_t *pkt, size_t pkt_len) {
 	bool changed = false;
 	{
 		std::lock_guard<std::mutex> lk(mu_);
+		for (auto it = cache_.begin(); it != cache_.end();) {
+			if (now >= it->second.expires_at) {
+				it = cache_.erase(it);
+			} else {
+				++it;
+			}
+		}
 		for (const auto &g : goodbyes) {
 			if (g != self_lower && cache_.erase(g) > 0) {
 				changed = true;
 			}
 		}
 		for (auto &rec : peers) {
-			if (rec.node_id == self_lower) {
+			if (rec.node_id == self_lower ||
+			    (cache_.size() >= kMaxCachedPeers && cache_.find(rec.node_id) == cache_.end())) {
 				continue;
 			}
 			const uint32_t clamped_ttl = ClampMdnsTtl(rec.ttl_sec);

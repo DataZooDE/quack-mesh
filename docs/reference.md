@@ -187,7 +187,7 @@ Manually configures or removes a directed peer link.
 
 ### `mesh_revoke(node_id, reason := 'revoked', force := false)`
 
-Signs and publishes a `RevocationRecord` in the node's LSA, purges the peer's link/LSA/sessions locally, and propagates the revocation across the mesh via gossip.
+Signs a `RevocationRecord`, purges the peer's link/LSA/sessions locally, and propagates the record across the mesh via gossip (next to the LSAs). Any node of the mesh can revoke any other node; receivers verify the issuer's signature only.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|

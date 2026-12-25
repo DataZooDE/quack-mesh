@@ -2397,6 +2397,13 @@ void HandlePairHello(ClientContext &context, MeshInstanceState &state, const qua
 			throw InvalidInputException("MESH_PAIR_CONFLICT: peer '%s' is already registered with a different pubkey",
 			                            joiner_id);
 		}
+		// A node that others vouch for keeps its key too, until its LSA is past its lifetime.
+		auto known = state.lsdb.find(joiner_id);
+		if (known != state.lsdb.end() && known->second.pubkey != joiner_pub &&
+		    now_ms - known->second.received_at_ms <= quack_mesh::kDefaultLsaTtlMs) {
+			throw InvalidInputException("MESH_PAIR_CONFLICT: node '%s' is already known in the mesh with a different pubkey",
+			                            joiner_id);
+		}
 		if (state.revocations.find(joiner_id) != state.revocations.end() ||
 		    state.revoked_pubkeys.find(joiner_pub) != state.revoked_pubkeys.end()) {
 			throw InvalidInputException("MESH_REVOKED: peer '%s' is revoked", joiner_id);

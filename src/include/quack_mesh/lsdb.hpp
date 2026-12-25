@@ -4,7 +4,6 @@
 
 #include <cstdint>
 #include <map>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,6 +32,9 @@ struct LsaLink {
 	}
 };
 
+/// Strict parser for the signed `links_json` array of an LSA. Returns false on any wrongly typed field.
+bool DecodeLsaLinksJson(const std::string &links_json, std::vector<LsaLink> &out);
+
 struct RevocationRecord {
 	std::string revoked_node_id;
 	std::string revoked_pubkey;
@@ -50,8 +52,6 @@ bool SignRevocation(RevocationRecord &rev, const std::array<uint8_t, kEd25519Pri
                     std::string &err);
 
 /// Verifies `rev.issuer_sig` against issuer's Ed25519 public key.
-bool VerifyRevocationSignature(const RevocationRecord &rev,
-                               const std::array<uint8_t, kEd25519PublicKeyBytes> &issuer_pubkey);
 bool VerifyRevocationSignature(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url);
 
 /// Canonical compact JSON over LSA fields (`node_id`, `epoch`, `seq`, `links_json`, `catalog_digest`,
@@ -94,75 +94,35 @@ struct Lsa {
 	uint64_t rx_seq = 0;
 };
 
-/// HLD §6.3 LSDB_DELTA response payload.
-struct LsdbDeltaPayload {
-	std::string node_id;
-	uint64_t epoch = 0;
-	int64_t uptime_ms = 0;
-	uint64_t head_rx_seq = 0;
-	std::vector<Lsa> lsas;
-};
-
-std::string EncodeLsaJson(const Lsa &lsa);
-bool DecodeLsaJson(const std::string &json_str, Lsa &out, std::string &err);
-
-std::string EncodeLsdbDeltaJson(const LsdbDeltaPayload &payload);
-bool DecodeLsdbDeltaJson(const std::string &json_str, LsdbDeltaPayload &out, std::string &err);
-
 enum class LsaMergeStatus {
 	ACCEPTED,
 	IGNORED_STALE,
 	REJECTED_MALFORMED,
-	REJECTED_REVOKED,
-	REJECTED_INVALID_REVOCATION
+	REJECTED_REVOKED
 };
 
 class Lsdb {
 public:
 	/// Merges a single LSA keeping strictly higher `(epoch, seq)`.
-	/// Validates any embedded signed revocations and rejects LSAs from revoked nodes/pubkeys.
-	/// On ACCEPTED, assigns a monotonically increasing `rx_seq` and sets `received_at_ms = now_ms`.
-	LsaMergeStatus MergeLsa(const Lsa &lsa, int64_t now_ms, std::string *err_out = nullptr);
+	/// Rejects LSAs from revoked nodes/pubkeys. On ACCEPTED, sets `received_at_ms = now_ms`.
+	LsaMergeStatus MergeLsa(const Lsa &lsa, int64_t now_ms);
 
-	/// Merges a batch of LSAs, returning the number of ACCEPTED entries.
-	size_t MergeDeltas(const std::vector<Lsa> &deltas, int64_t now_ms);
-
-	/// Returns all active LSAs with `rx_seq > since_rx_seq`, ordered by `rx_seq` ascending.
-	std::vector<Lsa> GetDeltasSince(uint64_t since_rx_seq) const;
-
-	/// Builds an HLD §6.3 delta payload for a puller with cursor `since_rx_seq`.
-	LsdbDeltaPayload BuildDeltaPayload(uint64_t since_rx_seq, const std::string &self_id, uint64_t self_epoch,
-	                                   int64_t uptime_ms) const;
-
-	/// Removes LSAs where `now_ms - received_at_ms > ttl_ms` (default 120s).
-	/// Returns the pruned node IDs in sorted order.
-	std::vector<std::string> PruneExpired(int64_t now_ms, int64_t ttl_ms = kDefaultLsaTtlMs);
-
-	/// Verifies a signed revocation against `issuer_pubkey_b64url` (or raw key) and records it.
+	/// Verifies a signed revocation against `issuer_pubkey_b64url` and records it.
 	/// Also purges any active LSA belonging to the revoked node_id or pubkey.
 	bool RecordRevocation(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url, std::string &err);
-	bool RecordRevocation(const RevocationRecord &rev,
-	                      const std::array<uint8_t, kEd25519PublicKeyBytes> &issuer_pubkey, std::string &err);
 
 	bool IsRevoked(const std::string &node_id) const;
 	bool IsPubkeyRevoked(const std::string &pubkey_b64url) const;
 	bool IsRevoked(const std::string &node_id, const std::string &pubkey_b64url) const;
 
-	std::optional<Lsa> GetLsa(const std::string &node_id) const;
 	std::vector<Lsa> GetAllLsas() const;
-	std::vector<RevocationRecord> GetRevocations() const;
-
-	size_t Size() const;
-	uint64_t HeadRxSeq() const;
 
 private:
 	bool ApplyVerifiedRevocation(const RevocationRecord &rev);
-	bool ResolveIssuerPubkey(const RevocationRecord &rev, const Lsa &incoming, std::string &pubkey_out) const;
 
 	std::map<std::string, Lsa> lsas_;
 	std::map<std::string, RevocationRecord> revocations_by_node_;
 	std::map<std::string, RevocationRecord> revocations_by_pubkey_;
-	uint64_t next_rx_seq_ = 1;
 };
 
 } // namespace quack_mesh

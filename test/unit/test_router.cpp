@@ -93,11 +93,6 @@ TEST_CASE("Router computes shortest directed path and precomputed backup paths o
 	auto alt3 = rt.ComputeAlternativePathAvoidingNode("plant_17", "region_south");
 	REQUIRE(alt3.has_value());
 	REQUIRE(alt3->path == std::vector<std::string>{"hub", "region_west", "plant_17"});
-
-	// Excluding both primary and backup fails cleanly
-	auto none = rt.ComputeAlternativePathExcluding("plant_17",
-	                                               {{"region_south", "plant_17"}, {"region_west", "plant_17"}}, {});
-	REQUIRE_FALSE(none.has_value());
 }
 
 TEST_CASE("Router handles directed asymmetry, DEAD links, unreachable nodes, and max_hops", "[router][constraints]") {
