@@ -3298,6 +3298,15 @@ PhysicalOperator &MeshCatalog::PlanInsert(ClientContext &context, PhysicalPlanGe
 	return w;
 }
 
+/// UPDATE and DELETE address rows by rowid. A user column of that name would shadow it and match other rows.
+static void CheckRowIdAddressable(const MeshTableEntry &table) {
+	if (table.ColumnExists(Identifier("rowid"))) {
+		throw NotImplementedException("MESH_UNSUPPORTED_ROWID: cannot UPDATE or DELETE remote table '%s', it has a "
+		                              "column named rowid",
+		                              table.name.GetIdentifierName());
+	}
+}
+
 PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGenerator &planner, LogicalDelete &op,
                                           PhysicalOperator &plan) {
 	if (op.return_chunk) {
@@ -3305,6 +3314,7 @@ PhysicalOperator &MeshCatalog::PlanDelete(ClientContext &context, PhysicalPlanGe
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
 	auto &mtable = op.table.Cast<MeshTableEntry>();
+	CheckRowIdAddressable(mtable);
 	auto &bound_ref = op.expressions[0]->Cast<BoundReferenceExpression>();
 	auto &w = planner.Make<PhysicalMeshWrite>(
 	    MeshWriteOpKind::DELETE, *this, mtable.schema.name.GetIdentifierName(), mtable.name.GetIdentifierName(),
@@ -3321,6 +3331,7 @@ PhysicalOperator &MeshCatalog::PlanUpdate(ClientContext &context, PhysicalPlanGe
 	}
 	CheckSingleNodeWriteTarget(context, GetAttached());
 	auto &mtable = op.table.Cast<MeshTableEntry>();
+	CheckRowIdAddressable(mtable);
 	vector<string> col_names;
 	vector<LogicalType> col_types;
 	for (const auto &col : mtable.GetColumns().Physical()) {

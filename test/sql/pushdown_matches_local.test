@@ -207,3 +207,30 @@ query I
 SELECT count(*) > 900 FROM (SELECT random() AS z, sum(x.id) FROM s1.main.fact x JOIN main.dim y ON x.g = y.id GROUP BY z);
 ----
 true
+
+# UPDATE and DELETE address rows by rowid: refuse a table where this name is a user column
+statement ok
+SET GLOBAL mesh_allow_writes = true;
+
+statement ok
+CREATE TABLE main.rid("RowId" INTEGER, v VARCHAR);
+
+statement ok
+INSERT INTO main.rid VALUES (1, 'a'), (1, 'b'), (2, 'c');
+
+statement error
+DELETE FROM s1.main.rid WHERE v = 'a';
+----
+MESH_UNSUPPORTED_ROWID
+
+statement error
+UPDATE s1.main.rid SET v = 'x' WHERE v = 'a';
+----
+MESH_UNSUPPORTED_ROWID
+
+query IT
+SELECT * FROM main.rid ORDER BY v;
+----
+1	a
+1	b
+2	c
