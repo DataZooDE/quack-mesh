@@ -246,6 +246,14 @@ FragmentSqlState GetOrFallbackFragmentState(const FragmentSqlMap &sql_map, const
 	return st;
 }
 
+/// State to add ORDER BY to. SQL looks up output aliases before input columns, so the select list may only consist of
+/// columns under their own name: everything but a bare base table is wrapped.
+FragmentSqlState GetOrderByFragmentState(const FragmentSqlMap &sql_map, const MeshFragmentScanBindData &bind,
+                                         const string &alias) {
+	auto st = GetOrFallbackFragmentState(sql_map, bind, alias);
+	return IsBareBaseTableState(st) ? st : WrapFragmentState(st, alias);
+}
+
 void ApplyDistinctToFragmentState(MeshFragmentScanBindData &bind, FragmentSqlMap &sql_map) {
 	auto st = GetOrFallbackFragmentState(sql_map, bind, "__dist");
 	if (st.has_distinct) {
@@ -393,6 +401,24 @@ BindingMap BuildUnionBranchBindingMap(const vector<ColumnBinding> &union_binding
 	}
 	ApplyProjectionChain(bm, projs_top_down);
 	return bm;
+}
+
+/// Renders ORDER BY items for a state from GetOrderByFragmentState (binding map without inlined expressions).
+bool TryRenderOrderItems(const vector<BoundOrderByNode> &orders, const BindingMap &bm, vector<string> &items) {
+	for (const auto &o : orders) {
+		string expr_sql;
+		if (!o.expression || IsVolatileExpression(*o.expression) || !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
+			return false;
+		}
+		string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+		if (o.null_order == OrderByNullType::NULLS_FIRST) {
+			item += " NULLS FIRST";
+		} else if (o.null_order == OrderByNullType::NULLS_LAST) {
+			item += " NULLS LAST";
+		}
+		items.push_back(std::move(item));
+	}
+	return true;
 }
 
 unique_ptr<Expression> RemapColumnBindingsExpr(ClientContext &context, const Expression &expr,
@@ -1436,28 +1462,10 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 
-		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__ord");
-		const bool can_fuse_ord = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_ord) {
-			st = WrapFragmentState(st, "__ord");
-		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
-
+		auto st = GetOrderByFragmentState(sql_map, child_bind, "__ord");
 		vector<string> ord_items;
-		for (const auto &o : ord.orders) {
-			string expr_sql;
-			if (!o.expression || IsVolatileExpression(*o.expression) ||
-			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
+		if (!TryRenderOrderItems(ord.orders, BuildBindingMapForFragment(child_get, child_bind), ord_items)) {
+			return;
 		}
 		if (!ord_items.empty()) {
 			st.order_by_items = std::move(ord_items);
@@ -1498,29 +1506,10 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 
-		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__topn");
-		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_topn) {
-			st = WrapFragmentState(st, "__topn");
-		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
-
+		auto st = GetOrderByFragmentState(sql_map, child_bind, "__topn");
 		vector<string> ord_items;
-		ord_items.reserve(topn.orders.size());
-		for (const auto &o : topn.orders) {
-			string expr_sql;
-			if (!o.expression || IsVolatileExpression(*o.expression) ||
-			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
+		if (!TryRenderOrderItems(topn.orders, BuildBindingMapForFragment(child_get, child_bind), ord_items)) {
+			return;
 		}
 
 		st.order_by_items = std::move(ord_items);
@@ -3141,32 +3130,11 @@ bool TryPushUnionAllTopN(ClientContext &context, unique_ptr<LogicalOperator> &op
 			continue;
 		}
 		const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__topn");
-		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_topn) {
-			st = WrapFragmentState(st, "__topn");
+		branch_states[b] = GetOrderByFragmentState(sql_map, bbind, "__topn");
+		if (!TryRenderOrderItems(topn.orders, BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind),
+		                         branch_ord_items[b])) {
+			return false;
 		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm =
-		    BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind, inline_exprs ? &st : nullptr);
-
-		vector<string> ord_items;
-		ord_items.reserve(topn.orders.size());
-		for (const auto &o : topn.orders) {
-			string expr_sql;
-			if (!TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return false;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
-		}
-		branch_states[b] = std::move(st);
-		branch_ord_items[b] = std::move(ord_items);
 	}
 
 	// Push ORDER BY ... LIMIT (limit + offset) (NO OFFSET!) into every remote branch; wrap local branches in LogicalTopN

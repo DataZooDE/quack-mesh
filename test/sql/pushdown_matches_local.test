@@ -57,3 +57,44 @@ SELECT count(*) FROM s1.main.probe x JOIN main.build y ON x.u = y.u;
 
 statement ok
 RESET mesh_in_list_max;
+
+# ORDER BY sorts by the input column, not by an output column of the same name
+statement ok
+CREATE TABLE main.ob AS SELECT * FROM (VALUES (1, 30), (2, 20), (3, 40), (4, 10), (4, 10), (5, NULL)) v(a, b);
+
+query II
+SELECT y * -1 AS q, x FROM (SELECT a + 1 AS x, b + 1 AS y FROM s1.main.ob ORDER BY a LIMIT 4) ORDER BY x DESC LIMIT 2;
+----
+-11	5
+-41	4
+
+query II
+SELECT y * -1 AS q, x FROM (SELECT a + 1 AS x, b + 1 AS y FROM s1.main.ob ORDER BY a LIMIT 4) ORDER BY x DESC;
+----
+-11	5
+-41	4
+-21	3
+-31	2
+
+query II
+SELECT q, x FROM (
+  SELECT y * -1 AS q, x FROM (SELECT a + 1 AS x, b + 1 AS y FROM s1.main.ob ORDER BY a LIMIT 4)
+  UNION ALL
+  SELECT y * -1 AS q, x FROM (SELECT a + 1 AS x, b + 1 AS y FROM s1.main.ob ORDER BY a LIMIT 4)
+) ORDER BY x DESC, q LIMIT 3;
+----
+-11	5
+-11	5
+-41	4
+
+query II
+SELECT src, a FROM (SELECT 'a' AS src, a FROM s1.main.ob UNION ALL SELECT 'b', a FROM s1.main.ob) ORDER BY src DESC, a LIMIT 2;
+----
+b	1
+b	2
+
+query II
+SELECT src, a FROM (SELECT -1 AS src, a FROM s1.main.ob UNION ALL SELECT -2, a FROM s1.main.ob) ORDER BY src, a LIMIT 2;
+----
+-2	1
+-2	2
