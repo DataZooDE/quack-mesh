@@ -14,6 +14,12 @@ namespace duckdb {
 
 void RegisterMeshExecFunctions(ExtensionLoader &loader);
 
+/// Throws MESH_AUTHZ_DENIED unless `sql` only reads (QUERY) or writes (WRITE*) user tables of this node. `conn` must be
+/// the connection that runs `sql` afterwards, so that names resolve the same way (e.g. tables created in its
+/// transaction).
+void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
+                    const string &sql);
+
 string QuoteMeshSqlIdentifier(const string &ident);
 string FormatMeshSqlLiteral(const Value &val, const LogicalType &type);
 

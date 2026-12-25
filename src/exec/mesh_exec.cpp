@@ -33,22 +33,25 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/parser/common_table_expression_info.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/parser/parser.hpp"
-#include "duckdb/parser/query_node/cte_node.hpp"
 #include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/query_node/insert_query_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/query_node/set_operation_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
@@ -58,9 +61,11 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+#include "duckdb/planner/binder.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -79,210 +84,280 @@ namespace {
 using Json = nlohmann::json;
 
 // ---------------------------------------------------------------------------
-// Remote SQL Guard (Blocks _quack_mesh.* and secrets/control functions)
+// Remote SQL Guard
 // ---------------------------------------------------------------------------
 
-void CheckExpressionSafe(const ParsedExpression &expr) {
-	if (expr.GetExpressionType() == ExpressionType::FUNCTION) {
-		const auto &fn = expr.Cast<FunctionExpression>();
-		const string lname = StringUtil::Lower(fn.FunctionName().GetIdentifierName());
-		if (quack_mesh::IsForbiddenRemoteMeshFunction(lname)) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: function '%s' is forbidden via remote mesh_exec",
-			                            fn.FunctionName().GetIdentifierName());
-		}
+/// Fail-closed check of remote SQL, run on the connection that will execute it. Only the constructs named here pass.
+/// Every table name must resolve to a CTE in scope or to a user table or view of this node: the binder would try an
+/// unresolved name as a file path or URL (replacement scan).
+struct RemoteSqlGuard {
+	Connection &conn;
+	const quack_mesh::EnvelopeKind kind;
+	const string state_catalog;
+	/// The mesh_tmp table of this write: the only target of WRITE_STAGE, readable by WRITE_COMMIT.
+	const string stage_table;
+
+	[[noreturn]] static void Deny(const string &what) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: %s is forbidden via remote mesh_exec", what);
 	}
-	ParsedExpressionIterator::EnumerateChildren(
-	    expr, [&](const ParsedExpression &child) { CheckExpressionSafe(child); });
-}
 
-void CheckQueryNodeSafe(QueryNode &node, const string &allowed_mesh_tmp_table = "");
-
-bool IsForbiddenInternalSchema(const string &lschema) {
-	return lschema == "_quack_mesh" || lschema == "information_schema" || lschema == "pg_catalog" ||
-	       lschema == "system" || lschema == "temp";
-}
-
-void CheckTableRefSafe(TableRef &ref, const string &allowed_mesh_tmp_table = "") {
-	if (ref.type == TableReferenceType::BASE_TABLE) {
-		const auto &bt = ref.Cast<BaseTableRef>();
-		const auto &qname = bt.GetQualifiedName();
-		const string lschema = StringUtil::Lower(qname.Schema().GetIdentifierName());
-		const string ltable = StringUtil::Lower(qname.Name().GetIdentifierName());
-		const bool is_allowed_stage =
-		    !allowed_mesh_tmp_table.empty() && lschema == "mesh_tmp" &&
-		    (ltable == allowed_mesh_tmp_table || StringUtil::StartsWith(ltable, allowed_mesh_tmp_table + "_"));
-		if (!is_allowed_stage &&
-		    (lschema == "_quack_mesh" || lschema == "mesh_tmp" || ltable.rfind("_quack_mesh", 0) == 0 ||
-		     ltable == "duckdb_secrets" || ltable == "duckdb_settings" || ltable.rfind("pragma_", 0) == 0)) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: access to internal table '%s.%s' is forbidden",
-			                            qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName());
-		}
-	} else if (ref.type == TableReferenceType::TABLE_FUNCTION) {
-		const auto &tf = ref.Cast<TableFunctionRef>();
-		if (tf.function) {
-			CheckExpressionSafe(*tf.function);
-		}
-	} else if (ref.type == TableReferenceType::SUBQUERY) {
-		auto &sq = ref.Cast<SubqueryRef>();
-		if (sq.subquery && sq.subquery->node) {
-			CheckQueryNodeSafe(*sq.subquery->node, allowed_mesh_tmp_table);
-		}
-	} else if (ref.type == TableReferenceType::JOIN) {
-		auto &jr = ref.Cast<JoinRef>();
-		if (jr.left) {
-			CheckTableRefSafe(*jr.left, allowed_mesh_tmp_table);
-		}
-		if (jr.right) {
-			CheckTableRefSafe(*jr.right, allowed_mesh_tmp_table);
-		}
+	/// Other attached databases are private to the owner.
+	bool IsServedCatalog(const Identifier &catalog) {
+		return catalog == Identifier(state_catalog) || catalog == DatabaseManager::GetDefaultDatabase(*conn.context);
 	}
-	ParsedExpressionIterator::EnumerateTableRefChildren(
-	    ref, [&](unique_ptr<ParsedExpression> &expr) { CheckExpressionSafe(*expr); }, [](TableRef &) {});
-}
 
-void CheckQueryNodeSafe(QueryNode &node, const string &allowed_mesh_tmp_table) {
-	for (auto &cte : node.cte_map.map) {
-		if (cte.second && cte.second->query_node) {
-			CheckQueryNodeSafe(*cte.second->query_node, allowed_mesh_tmp_table);
-		}
-	}
-	if (node.type == QueryNodeType::SELECT_NODE) {
-		auto &sel = node.Cast<SelectNode>();
-		if (sel.from_table) {
-			CheckTableRefSafe(*sel.from_table, allowed_mesh_tmp_table);
-		}
-	} else if (node.type == QueryNodeType::SET_OPERATION_NODE) {
-		auto &setop = node.Cast<SetOperationNode>();
-		for (auto &child : setop.children) {
-			if (child) {
-				CheckQueryNodeSafe(*child, allowed_mesh_tmp_table);
+	void CheckExpression(const ParsedExpression &expr, const identifier_set_t &ctes) {
+		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
+			const auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+			if (quack_mesh::IsForbiddenRemoteMeshFunction(StringUtil::Lower(name))) {
+				Deny("function '" + name + "'");
 			}
+		} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			CheckQuery(*expr.Cast<SubqueryExpression>().Subquery()->node, ctes);
 		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { CheckExpression(child, ctes); });
 	}
-	ParsedExpressionIterator::EnumerateQueryNodeChildren(
-	    node, [&](unique_ptr<ParsedExpression> &expr) { CheckExpressionSafe(*expr); },
-	    [&](TableRef &child_ref) { CheckTableRefSafe(child_ref, allowed_mesh_tmp_table); });
-}
 
-void ValidateRemoteQuerySql(const string &sql) {
-	const auto guard_res = quack_mesh::CheckRemoteMeshSqlAllowed(sql);
-	if (!guard_res.allowed) {
-		throw InvalidInputException("%s: %s", guard_res.code, guard_res.reason);
-	}
-	Parser parser(Parser::GetBuiltinParser());
-	parser.ParseQuery(sql);
-	if (parser.statements.size() != 1 || parser.statements[0]->type != StatementType::SELECT_STATEMENT) {
-		throw InvalidInputException("MESH_AUTHZ_DENIED: remote QUERY only permits a single SELECT statement");
-	}
-	auto &sel_stmt = parser.statements[0]->Cast<SelectStatement>();
-	if (!sel_stmt.node) {
-		throw InvalidInputException("MESH_AUTHZ_DENIED: empty SELECT statement");
-	}
-	CheckQueryNodeSafe(*sel_stmt.node);
-}
-
-void ValidateTargetSchemaAndTable(const string &schema_raw, const string &table_raw, bool stage_only,
-                                  const string &expected_stage_table) {
-	const string lschema = StringUtil::Lower(schema_raw.empty() ? "main" : schema_raw);
-	const string ltable = StringUtil::Lower(table_raw);
-	if (stage_only) {
-		if (lschema != "mesh_tmp" || ltable != expected_stage_table) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: WRITE_STAGE may only modify 'mesh_tmp.%s'",
-			                            expected_stage_table);
-		}
-		return;
-	}
-	if (IsForbiddenInternalSchema(lschema) || lschema == "mesh_tmp" || ltable.rfind("_quack_mesh", 0) == 0) {
-		throw InvalidInputException("MESH_AUTHZ_DENIED: remote write to internal table '%s.%s' is forbidden",
-		                            schema_raw, table_raw);
-	}
-}
-
-void ValidateRemoteWriteSql(const string &sql, quack_mesh::EnvelopeKind kind, const string &qid) {
-	Parser parser(Parser::GetBuiltinParser());
-	parser.ParseQuery(sql);
-	const string expected_stage = StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid));
-
-	if (kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
-		if (parser.statements.empty() || parser.statements.size() > 2) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: WRITE_STAGE permits 1 or 2 statements");
-		}
-	} else {
-		if (parser.statements.empty()) {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: remote write requires at least one statement");
+	void CheckExpression(const unique_ptr<ParsedExpression> &expr, const identifier_set_t &ctes) {
+		if (expr) {
+			CheckExpression(*expr, ctes);
 		}
 	}
 
-	const bool stage_only = (kind == quack_mesh::EnvelopeKind::WRITE_STAGE);
-	const string allowed_read_stage = (kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) ? expected_stage : "";
-
-	for (const auto &stmt : parser.statements) {
-		if (stmt->type == StatementType::INSERT_STATEMENT) {
-			auto &ins = stmt->Cast<InsertStatement>();
-			if (!ins.node) {
-				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed INSERT");
-			}
-			ValidateTargetSchemaAndTable(ins.node->qualified_name.Schema().GetIdentifierName(),
-			                             ins.node->qualified_name.Name().GetIdentifierName(), stage_only, expected_stage);
-			if (ins.node->select_statement && ins.node->select_statement->node) {
-				CheckQueryNodeSafe(*ins.node->select_statement->node, allowed_read_stage);
-			}
-			for (const auto &ret : ins.node->returning_list) {
-				if (ret) {
-					CheckExpressionSafe(*ret);
-				}
-			}
-		} else if (!stage_only && stmt->type == StatementType::UPDATE_STATEMENT) {
-			auto &upd = stmt->Cast<UpdateStatement>();
-			if (!upd.node || !upd.node->table || upd.node->table->type != TableReferenceType::BASE_TABLE) {
-				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed UPDATE");
-			}
-			const auto &qname = upd.node->table->Cast<BaseTableRef>().GetQualifiedName();
-			ValidateTargetSchemaAndTable(qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName(), false, "");
-			if (upd.node->from_table) {
-				CheckTableRefSafe(*upd.node->from_table, allowed_read_stage);
-			}
-			if (upd.node->set_info) {
-				if (upd.node->set_info->condition) {
-					CheckExpressionSafe(*upd.node->set_info->condition);
-				}
-				for (const auto &expr : upd.node->set_info->expressions) {
-					if (expr) {
-						CheckExpressionSafe(*expr);
-					}
-				}
-			}
-		} else if (!stage_only && stmt->type == StatementType::DELETE_STATEMENT) {
-			auto &del = stmt->Cast<DeleteStatement>();
-			if (!del.node || !del.node->table || del.node->table->type != TableReferenceType::BASE_TABLE) {
-				throw InvalidInputException("MESH_AUTHZ_DENIED: malformed DELETE");
-			}
-			const auto &qname = del.node->table->Cast<BaseTableRef>().GetQualifiedName();
-			ValidateTargetSchemaAndTable(qname.Schema().GetIdentifierName(), qname.Name().GetIdentifierName(), false, "");
-			for (auto &using_ref : del.node->using_clauses) {
-				if (using_ref) {
-					CheckTableRefSafe(*using_ref, allowed_read_stage);
-				}
-			}
-			if (del.node->condition) {
-				CheckExpressionSafe(*del.node->condition);
-			}
-		} else if (stmt->type == StatementType::CREATE_STATEMENT) {
-			auto &cr = stmt->Cast<CreateStatement>();
-			if (!cr.info || cr.info->type != CatalogType::TABLE_ENTRY) {
-				throw InvalidInputException("MESH_AUTHZ_DENIED: remote CREATE only permits TABLE entries");
-			}
-			auto &tbl_info = cr.info->Cast<CreateTableInfo>();
-			ValidateTargetSchemaAndTable(tbl_info.GetQualifiedName().Schema().GetIdentifierName(),
-			                             tbl_info.GetTableName().GetIdentifierName(), stage_only, expected_stage);
-			if (tbl_info.query && tbl_info.query->node) {
-				CheckQueryNodeSafe(*tbl_info.query->node, allowed_read_stage);
-			}
-		} else {
-			throw InvalidInputException("MESH_AUTHZ_DENIED: statement type not permitted via remote write");
+	void CheckExpressions(const vector<unique_ptr<ParsedExpression>> &exprs, const identifier_set_t &ctes) {
+		for (const auto &expr : exprs) {
+			CheckExpression(expr, ctes);
 		}
 	}
-}
+
+	void CheckTableName(const QualifiedName &name, const identifier_set_t &ctes) {
+		if (name.Schema().empty() && name.Catalog().empty() && ctes.count(name.Name()) > 0) {
+			return;
+		}
+		bool allowed = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
+			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			if (!entry || entry->internal || !IsServedCatalog(entry->ParentCatalog().GetName())) {
+				return;
+			}
+			const string schema = StringUtil::Lower(entry->ParentSchema().name.GetIdentifierName());
+			const string table = StringUtil::Lower(entry->name.GetIdentifierName());
+			if (schema == "mesh_tmp") {
+				allowed = kind == quack_mesh::EnvelopeKind::WRITE_COMMIT &&
+				          (table == stage_table || StringUtil::StartsWith(table, stage_table + "_"));
+			} else {
+				allowed = schema != "_quack_mesh";
+			}
+		});
+		if (!allowed) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: table '%s' does not exist or is not served to the mesh",
+			                            name.ToString());
+		}
+	}
+
+	/// Checks the target of INSERT and CREATE TABLE, which need not exist yet.
+	void CheckWriteTarget(const QualifiedName &name) {
+		bool allowed = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			const auto target = Binder::BindTableName(retriever, name);
+			const string schema = StringUtil::Lower(target.Schema().GetIdentifierName());
+			const string table = StringUtil::Lower(target.Name().GetIdentifierName());
+			if (!target.Catalog().empty() && !IsServedCatalog(target.Catalog())) {
+				return;
+			}
+			if (kind == quack_mesh::EnvelopeKind::WRITE_STAGE) {
+				allowed = schema == "mesh_tmp" && table == stage_table;
+			} else {
+				allowed = schema != "_quack_mesh" && schema != "mesh_tmp" && schema != "information_schema" &&
+				          schema != "pg_catalog" && !StringUtil::StartsWith(table, "_quack_mesh");
+			}
+		});
+		if (!allowed) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: remote write to table '%s' is forbidden", name.ToString());
+		}
+	}
+
+	void CheckTableRef(TableRef &ref, const identifier_set_t &ctes) {
+		switch (ref.type) {
+		case TableReferenceType::BASE_TABLE: {
+			auto &table = ref.Cast<BaseTableRef>();
+			CheckTableName(table.GetQualifiedName(), ctes);
+			if (table.at_clause) {
+				CheckExpression(table.at_clause->ExpressionMutable(), ctes);
+			}
+			break;
+		}
+		case TableReferenceType::SUBQUERY:
+			CheckQuery(*ref.Cast<SubqueryRef>().subquery->node, ctes);
+			break;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			CheckTableRef(*join.left, ctes);
+			CheckTableRef(*join.right, ctes);
+			CheckExpression(join.condition, ctes);
+			break;
+		}
+		case TableReferenceType::TABLE_FUNCTION: {
+			static const case_insensitive_set_t kAllowed = {"range", "generate_series", "unnest", "json_each",
+			                                                "json_tree"};
+			const auto &function = *ref.Cast<TableFunctionRef>().function;
+			const auto &name = function.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
+			if (kAllowed.count(name) == 0) {
+				Deny("table function '" + name + "'");
+			}
+			CheckExpression(function, ctes);
+			break;
+		}
+		case TableReferenceType::EXPRESSION_LIST:
+			for (const auto &row : ref.Cast<ExpressionListRef>().values) {
+				CheckExpressions(row, ctes);
+			}
+			break;
+		case TableReferenceType::EMPTY_FROM:
+			break;
+		default:
+			Deny("FROM clause '" + ref.ToString() + "'");
+		}
+	}
+
+	/// Checks the CTEs of `node` and returns the names that are in scope for the node itself. A CTE sees only the ones
+	/// before it, so `WITH "x.csv" AS (FROM "x.csv") ...` still reads (and is refused as) a file.
+	identifier_set_t CheckCtes(QueryNode &node, identifier_set_t ctes) {
+		for (auto &cte : node.cte_map.map) {
+			CheckExpressions(cte.second->key_targets, ctes);
+			CheckExpressions(cte.second->payload_aggregates, ctes);
+			CheckQuery(*cte.second->query_node, ctes);
+			ctes.insert(cte.first);
+		}
+		return ctes;
+	}
+
+	/// Accepts reads only: a CTE body can also be an INSERT, UPDATE, DELETE, MERGE or COPY node.
+	void CheckQuery(QueryNode &node, const identifier_set_t &outer_ctes) {
+		auto ctes = CheckCtes(node, outer_ctes);
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE: {
+			auto &select = node.Cast<SelectNode>();
+			CheckExpressions(select.select_list, ctes);
+			if (select.from_table) {
+				CheckTableRef(*select.from_table, ctes);
+			}
+			CheckExpression(select.where_clause, ctes);
+			CheckExpressions(select.groups.group_expressions, ctes);
+			CheckExpression(select.having, ctes);
+			CheckExpression(select.qualify, ctes);
+			break;
+		}
+		case QueryNodeType::SET_OPERATION_NODE:
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				CheckQuery(*child, ctes);
+			}
+			break;
+		case QueryNodeType::RECURSIVE_CTE_NODE: {
+			auto &recursive = node.Cast<RecursiveCTENode>();
+			CheckQuery(*recursive.left, ctes);
+			ctes.insert(recursive.ctename);
+			CheckQuery(*recursive.right, ctes);
+			CheckExpressions(recursive.key_targets, ctes);
+			break;
+		}
+		default:
+			Deny("a statement other than SELECT inside a query");
+		}
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+		    node, [&](unique_ptr<ParsedExpression> &expr) { CheckExpression(expr, ctes); });
+	}
+
+	void CheckSetInfo(const unique_ptr<UpdateSetInfo> &set_info, const identifier_set_t &ctes) {
+		if (set_info) {
+			CheckExpressions(set_info->expressions, ctes);
+			CheckExpression(set_info->condition, ctes);
+		}
+	}
+
+	void CheckInsert(InsertQueryNode &node) {
+		CheckWriteTarget(node.qualified_name);
+		const auto ctes = CheckCtes(node, {});
+		if (node.select_statement) {
+			CheckQuery(*node.select_statement->node, ctes);
+		}
+		CheckExpressions(node.returning_list, ctes);
+		if (node.on_conflict_info) {
+			CheckSetInfo(node.on_conflict_info->set_info, ctes);
+			CheckExpression(node.on_conflict_info->condition, ctes);
+		}
+	}
+
+	void CheckUpdate(UpdateQueryNode &node) {
+		const auto ctes = CheckCtes(node, {});
+		CheckTableRef(*node.table, {});
+		if (node.from_table) {
+			CheckTableRef(*node.from_table, ctes);
+		}
+		CheckSetInfo(node.set_info, ctes);
+		CheckExpressions(node.returning_list, ctes);
+	}
+
+	void CheckDelete(DeleteQueryNode &node) {
+		const auto ctes = CheckCtes(node, {});
+		CheckTableRef(*node.table, {});
+		for (auto &ref : node.using_clauses) {
+			CheckTableRef(*ref, ctes);
+		}
+		CheckExpression(node.condition, ctes);
+		CheckExpressions(node.returning_list, ctes);
+	}
+
+	void CheckCreateTable(CreateTableInfo &info) {
+		CheckWriteTarget(info.GetQualifiedName());
+		if (info.query) {
+			CheckQuery(*info.query->node, {});
+		}
+		for (const auto &column : info.columns.Logical()) {
+			if (column.Generated()) {
+				CheckExpression(column.GeneratedExpression(), {});
+			} else if (column.HasDefaultValue()) {
+				CheckExpression(column.DefaultValue(), {});
+			}
+		}
+		for (const auto &constraint : info.constraints) {
+			if (constraint->type == ConstraintType::CHECK) {
+				CheckExpression(constraint->Cast<CheckConstraint>().expression, {});
+			}
+		}
+	}
+
+	void Check(const string &sql) {
+		Parser parser(Parser::GetBuiltinParser());
+		parser.ParseQuery(sql);
+		const bool is_query = kind == quack_mesh::EnvelopeKind::QUERY;
+		const bool is_stage = kind == quack_mesh::EnvelopeKind::WRITE_STAGE;
+		if (parser.statements.empty() || (is_query && parser.statements.size() != 1)) {
+			throw InvalidInputException("MESH_AUTHZ_DENIED: remote QUERY only permits a single SELECT statement and "
+			                            "remote writes require at least one statement");
+		}
+		for (const auto &stmt : parser.statements) {
+			if (is_query && stmt->type == StatementType::SELECT_STATEMENT) {
+				CheckQuery(*stmt->Cast<SelectStatement>().node, {});
+			} else if (!is_query && stmt->type == StatementType::INSERT_STATEMENT) {
+				CheckInsert(*stmt->Cast<InsertStatement>().node);
+			} else if (!is_query && stmt->type == StatementType::CREATE_STATEMENT &&
+			           stmt->Cast<CreateStatement>().info->type == CatalogType::TABLE_ENTRY) {
+				CheckCreateTable(stmt->Cast<CreateStatement>().info->Cast<CreateTableInfo>());
+			} else if (!is_query && !is_stage && stmt->type == StatementType::UPDATE_STATEMENT) {
+				CheckUpdate(*stmt->Cast<UpdateStatement>().node);
+			} else if (!is_query && !is_stage && stmt->type == StatementType::DELETE_STATEMENT) {
+				CheckDelete(*stmt->Cast<DeleteStatement>().node);
+			} else {
+				throw InvalidInputException("MESH_AUTHZ_DENIED: statement type not permitted via remote mesh_exec");
+			}
+		}
+	}
+};
 
 string QualifiedMeshTmpTable(const MeshInstanceState &state, const string &table_name) {
 	return QuoteMeshSqlIdentifier(state.state_catalog) + ".mesh_tmp." + QuoteMeshSqlIdentifier(table_name);
@@ -2222,7 +2297,8 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 						}
 					}
 					if (!intent_sql.empty()) {
-						ValidateRemoteWriteSql(intent_sql, quack_mesh::EnvelopeKind::WRITE, env.qid);
+						Connection intent_conn(*context.db);
+						CheckRemoteSql(state, intent_conn, quack_mesh::EnvelopeKind::WRITE, env.qid, intent_sql);
 						write_probe.sql = intent_sql;
 					} else {
 						write_probe.sql = "INSERT INTO main._quack_mesh_tx_begin_authz VALUES (1)";
@@ -2256,7 +2332,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY) {
-		ValidateRemoteQuerySql(env.sql);
 		if (state.auth_mode == "quack_oauth") {
 			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 			bind_data->has_auth_result = true;
@@ -2447,7 +2522,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (env.qid.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: write envelope missing qid");
 		}
-		ValidateRemoteWriteSql(env.sql, env.kind, env.qid);
 		if (state.auth_mode == "quack_oauth") {
 			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 			bind_data->has_auth_result = true;
@@ -4260,6 +4334,16 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 }
 
 } // namespace
+
+void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
+                    const string &sql) {
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}.Check(sql);
+}
 
 MeshTxStreamController::~MeshTxStreamController() {
 	CloseAndResetStreamNoThrow(stream);

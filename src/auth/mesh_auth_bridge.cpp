@@ -1,5 +1,6 @@
 #include "quack_mesh/mesh_auth_bridge.hpp"
 #include "quack_mesh/auth_bridge_core.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_host.hpp"
 
 #include "duckdb/common/exception.hpp"
@@ -39,6 +40,10 @@ bool IsMeshRemoteWritesDisabled(DatabaseInstance &db) {
 
 void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const quack_mesh::Envelope &env,
                                const MeshAuthResult &auth) {
+	if (env.kind == quack_mesh::EnvelopeKind::QUERY || env.kind == quack_mesh::EnvelopeKind::WRITE ||
+	    env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+		CheckRemoteSql(state, conn, env.kind, env.qid, env.sql);
+	}
 	MeshExecutionBinder binder;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);

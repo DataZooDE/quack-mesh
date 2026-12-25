@@ -1305,6 +1305,185 @@ TEST_CASE("R2-M8: Internal write_log/mesh_tmp bookkeeping succeeds when host bin
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
+TEST_CASE("Remote SQL guard is fail-closed: only reads of the mesh catalog's user tables, no files, no hidden writes",
+          "[mesh_host][remote_sql_guard]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	auto ok = [&](const std::string &sql) {
+		auto res = conn.Query(sql);
+		INFO(sql << " -> " << (res->HasError() ? res->GetError() : "ok"));
+		REQUIRE_FALSE(res->HasError());
+	};
+	const TempDbPath tmp("guard");
+	const std::string csv = tmp.path.string() + ".csv";
+	ok("COPY (SELECT 'hunter2' AS pw) TO " + SqlQuote(csv));
+	ok("CALL mesh_up(node_id := 'hub_guard', listen := '', advertise := 'quack:hub_guard:9500', "
+	   "host_managed_listener := true)");
+	ok("CREATE TABLE t AS SELECT 1::BIGINT AS a");
+	ok("CREATE TABLE pk (id INTEGER PRIMARY KEY, v BIGINT)");
+	ok("CREATE SEQUENCE seq");
+	ok("CREATE VIEW file_view AS SELECT * FROM " + SqlQuote(csv));
+	ok("ATTACH ':memory:' AS private_db");
+	ok("CREATE TABLE private_db.main.secret AS SELECT 'hunter2' AS pw");
+
+	auto &state = GetMeshState(*db.instance);
+	auto run = [&](quack_mesh::EnvelopeKind kind, const std::string &sql, const std::string &tx_id = "") {
+		return conn.Query("SELECT * FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, kind, sql, "", "", {}, nullptr, "", tx_id)) + ")");
+	};
+	auto denied = [&](quack_mesh::EnvelopeKind kind, const std::string &sql) {
+		auto res = run(kind, sql);
+		INFO(sql << " -> " << (res->HasError() ? res->GetError() : "NOT DENIED"));
+		CHECK(res->HasError());
+		CHECK((res->HasError() && res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
+	};
+	auto allowed = [&](quack_mesh::EnvelopeKind kind, const std::string &sql, const std::string &tx_id = "") {
+		auto res = run(kind, sql, tx_id);
+		INFO(sql << " -> " << (res->HasError() ? res->GetError() : "ok"));
+		CHECK_FALSE(res->HasError());
+	};
+	const auto QUERY = quack_mesh::EnvelopeKind::QUERY;
+	const auto WRITE = quack_mesh::EnvelopeKind::WRITE;
+	const std::string file = SqlQuote(csv);
+	const std::string file_id = "\"" + csv + "\"";
+	const std::string file_subquery = "(SELECT count(*) FROM read_text(" + file + "))";
+
+	// Writes hidden in a read (mesh_allow_writes is off here).
+	denied(QUERY, "WITH x AS (INSERT INTO t VALUES (666) RETURNING a) SELECT * FROM x");
+	denied(QUERY, "WITH x AS (UPDATE t SET a = 666 RETURNING a) SELECT * FROM x");
+	denied(QUERY, "SELECT * FROM (WITH x AS (DELETE FROM t RETURNING a) SELECT * FROM x)");
+	denied(QUERY, "SELECT (WITH x AS (DELETE FROM t RETURNING a) SELECT count(*) FROM x)");
+	denied(QUERY, "SELECT setval('seq', 100)");
+	denied(QUERY, "SELECT nextval('seq')");
+	// Files and URLs.
+	denied(QUERY, "SELECT * FROM " + file);
+	denied(QUERY, "SELECT * FROM 'http://127.0.0.1:9/x.csv'");
+	denied(QUERY, "SELECT " + file_subquery);
+	denied(QUERY, "SELECT a FROM t WHERE a IN (SELECT 1 FROM " + file + ")");
+	denied(QUERY, "SELECT a FROM t ORDER BY " + file_subquery);
+	denied(QUERY, "SELECT a FROM t LIMIT " + file_subquery);
+	denied(QUERY, "SELECT * FROM parquet_metadata(" + file + ")");
+	denied(QUERY, "SELECT * FROM (PIVOT (FROM " + file + ") ON pw IN ('hunter2') USING count(*))");
+	// A CTE name is only valid inside its own scope: elsewhere the same name is a file path.
+	denied(QUERY, "WITH " + file_id + " AS (SELECT * FROM " + file_id + ") SELECT * FROM " + file_id);
+	denied(QUERY, "SELECT * FROM (WITH " + file_id + " AS (SELECT 1) SELECT 1), " + file_id);
+	// Dynamic SQL, catalogs, settings, control functions and other databases.
+	denied(QUERY, "SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT 1'))");
+	denied(QUERY, "SELECT * FROM enable_logging()");
+	denied(QUERY, "SELECT * FROM checkpoint()");
+	denied(QUERY, "SELECT * FROM (SHOW ALL TABLES)");
+	denied(QUERY, "SELECT * FROM (DESCRIBE t)");
+	denied(QUERY, "SELECT * FROM pg_settings");
+	denied(QUERY, "SELECT * FROM pg_catalog.pg_settings");
+	denied(QUERY, "SELECT * FROM information_schema.tables");
+	denied(QUERY, "SELECT * FROM sqlite_master");
+	denied(QUERY, "SELECT sum(a ORDER BY getenv('HOME')) FROM t");
+	denied(QUERY, "SELECT count(*) FILTER (WHERE getenv('HOME') = 'x') FROM t");
+	denied(QUERY, "SELECT * REPLACE (getenv('HOME') AS a) FROM t");
+	denied(QUERY, "SELECT json_serialize_plan('SELECT getenv(''HOME'')', optimize := true)");
+	denied(QUERY, "SELECT * FROM private_db.main.secret");
+	denied(QUERY, "SELECT * FROM private_db.secret");
+	for (const char *sql : {"SELECT * FROM /*hide*/ \"_QUACK_MESH\" /*x*/ .invites",
+	                        "SELECT * FROM mesh_invite()",
+	                        "SELECT * FROM \"DUCKDB_SECRETS\"()",
+	                        "SELECT * FROM duckdb_settings()",
+	                        "SELECT * FROM glob('/etc/*')",
+	                        "SELECT * FROM query('SELECT 1')",
+	                        "SELECT * FROM query_table('t')",
+	                        "SELECT * FROM read_text('/etc/passwd')",
+	                        "SELECT * FROM read_blob('/etc/passwd')",
+	                        "SELECT * FROM read_csv_auto('x.csv')",
+	                        "SELECT current_setting('mesh_principal_token')",
+	                        "SELECT 1; SELECT 2",
+	                        "SELECT 1; SET threads = 4",
+	                        "CALL mesh_up()",
+	                        "PRAGMA database_list",
+	                        "SET mesh_allow_writes = true",
+	                        "ATTACH 'x.db' AS other",
+	                        "DETACH private_db",
+	                        "LOAD 'evil'",
+	                        "INSTALL httpfs",
+	                        "COPY t TO 'leak.csv'",
+	                        "EXPLAIN SELECT 1",
+	                        "INSERT INTO t VALUES (1)",
+	                        "",
+	                        "-- only a comment"}) {
+		denied(QUERY, sql);
+	}
+	REQUIRE(conn.Query("SELECT a FROM t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
+
+	// Ordinary reads keep working, including owner views over files.
+	allowed(QUERY, "SELECT * FROM t JOIN main.t t2 USING (a) WHERE a IN (SELECT a FROM t)");
+	allowed(QUERY,
+	        "WITH c AS MATERIALIZED (SELECT a FROM t), d AS (SELECT * FROM c) SELECT (SELECT max(a) FROM d) FROM c");
+	allowed(QUERY, "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r");
+	allowed(QUERY, "SELECT * FROM range(3) UNION ALL SELECT unnest([4, 5]) UNION ALL (VALUES (6))");
+	allowed(QUERY, "SELECT * FROM file_view");
+
+	ok("SET GLOBAL mesh_allow_writes = true");
+	for (const char *sql :
+	     {"INSERT INTO private_db.main.secret VALUES ('x')", "INSERT INTO private_db.secret VALUES ('x')",
+	      "UPDATE private_db.secret SET pw = 'x'", "CREATE TABLE private_db.x0 (a INTEGER)",
+	      "INSERT INTO \"_Quack_Mesh\".config SELECT * FROM t", "UPDATE _quack_mesh.config SET node_id = 'x'",
+	      "DELETE FROM _quack_mesh.revocations", "CREATE TABLE mesh_tmp.x (a INTEGER)", "SELECT 1", "DROP TABLE t",
+	      "CREATE VIEW v AS SELECT 1", "CREATE MACRO m() AS 1", "ALTER TABLE t ADD COLUMN b INTEGER", ""}) {
+		denied(WRITE, sql);
+	}
+	denied(WRITE, "INSERT INTO t SELECT " + file_subquery);
+	denied(WRITE, "INSERT INTO t VALUES (" + file_subquery + ")");
+	denied(WRITE, "INSERT INTO t SELECT 1 WHERE EXISTS (SELECT 1 FROM _quack_mesh.config)");
+	denied(WRITE, "INSERT INTO pk VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = " + file_subquery);
+	denied(WRITE, "WITH x AS (DELETE FROM pk RETURNING id) INSERT INTO t SELECT id FROM x");
+	denied(WRITE, "UPDATE t SET a = " + file_subquery);
+	denied(WRITE, "UPDATE t SET a = 1 RETURNING " + file_subquery);
+	denied(WRITE, "UPDATE " + file_id + " SET pw = 'x'");
+	denied(WRITE, "DELETE FROM t WHERE a = " + file_subquery);
+	denied(WRITE, "DELETE FROM t USING " + file_id);
+	denied(WRITE, "CREATE TABLE x1 AS SELECT * FROM " + file);
+	denied(WRITE, "CREATE TABLE x2 (a VARCHAR DEFAULT (getenv('HOME')))");
+	denied(WRITE, "CREATE TABLE x3 (a VARCHAR, CHECK (a <> getenv('HOME')))");
+
+	allowed(WRITE, "INSERT INTO t SELECT a + 1 FROM t WHERE a = (SELECT max(a) FROM t)");
+	allowed(WRITE, "WITH c AS (SELECT 5 AS a) INSERT INTO t SELECT a FROM c");
+	allowed(WRITE, "UPDATE t SET a = a + 1 FROM (SELECT 1 AS k) s WHERE a = s.k");
+	allowed(WRITE, "DELETE FROM t WHERE a = 5");
+	allowed(WRITE, "INSERT INTO pk VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET v = excluded.v + 1");
+	allowed(WRITE, "CREATE TABLE x4 (a VARCHAR DEFAULT upper('x'))");
+
+	// A table created inside a remote transaction is visible to the guard on that transaction's connection.
+	allowed(quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "tx-guard");
+	allowed(WRITE, "CREATE TABLE in_tx AS SELECT a FROM t", "tx-guard");
+	allowed(QUERY, "SELECT * FROM in_tx", "tx-guard");
+	allowed(quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "tx-guard");
+	ok("CALL mesh_down()");
+	std::filesystem::remove(csv);
+}
+
+TEST_CASE("Remote SQL guard visits every part of a statement once, also when it is deeply nested",
+          "[mesh_host][remote_sql_guard]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_nest', listen := '', advertise := 'quack:hub_nest:9500', "
+	                         "host_managed_listener := true)")
+	                  ->HasError());
+	std::string sql = "SELECT 1 AS a";
+	for (int i = 0; i < 40; ++i) {
+		sql = "SELECT * FROM (" + sql + ")";
+	}
+	auto &state = GetMeshState(*db.instance);
+	auto res = conn.Query("SELECT * FROM mesh_exec(" +
+	                      SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, sql, "", "", {}, nullptr, "",
+	                                              "", NowEpochMs() + 20000)) +
+	                      ")");
+	INFO((res->HasError() ? res->GetError() : ""));
+	REQUIRE_FALSE(res->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
 TEST_CASE("R2-M7: max_lifetime_ms revokes paused in-tx stream even with far-future deadline",
           "[mesh_host][r2_fixes][m7]") {
 	DuckDB db(nullptr);

@@ -33,6 +33,7 @@ void SetMeshRemoteWritesDisabled(DatabaseInstance &db, bool disabled);
 bool IsMeshRemoteWritesDisabled(DatabaseInstance &db);
 
 /// Internal dispatch helpers for invoking host-registered hooks without holding `state.mu`.
+/// `InvokeMeshExecutionBinder` precedes every execution of remote SQL and also runs the remote SQL guard on `conn`.
 void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const quack_mesh::Envelope &env,
                                const MeshAuthResult &auth);
 void InvokeMeshHostConnectionMarker(MeshInstanceState &state, Connection &conn);
