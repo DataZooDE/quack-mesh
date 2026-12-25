@@ -106,7 +106,6 @@ public:
 	DnsSrvResult ResolveSrv(const std::string &service_fqdn) override;
 	DnsTxtResult ResolveTxt(const std::string &fqdn) override;
 
-	void Invalidate(const std::string &fqdn);
 	void Clear();
 
 private:

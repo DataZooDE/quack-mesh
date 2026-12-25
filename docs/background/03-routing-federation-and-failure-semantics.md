@@ -25,7 +25,7 @@ a standard remote scan pushes single-table filters if it can, then **ships the e
 
 ### 1. Single-owner subtree collapsing
 
-Whenever a filter, projection, join, or aggregate touches tables belonging to the **same** remote node (and deparses cleanly via `sql_deparser.cpp`), the optimizer collapses the entire subtree into a single `MeshFragmentScan`. Instead of pulling raw rows to the coordinator to aggregate them, the owner executes the fragment locally and streams only the reduced result.
+Whenever a filter, projection, join, or aggregate touches tables belonging to the **same** remote node (and deparses cleanly via `expr_serializer.cpp`), the optimizer collapses the entire subtree into a single `MeshFragmentScan`. Instead of pulling raw rows to the coordinator to aggregate them, the owner executes the fragment locally and streams only the reduced result.
 
 ### 2. `UNION ALL` partial-aggregate pushdown
 
@@ -53,7 +53,7 @@ When joining a small dimension (`hub.sap.mara` filtered to `FERT`) against a lar
 | `(a) PULL_BOTH` | Pull both sides to coordinator | Both sides tiny or semi-join cost exceeds raw pull | Fast path when round-trip overhead dominates |
 | `(c1) RUNTIME_IN_FILTER` | Collect distinct join keys on coordinator (`MeshSemiJoinCollectFun`), push `WHERE key IN (...)` into remote fragment | Small distinct key set (`ndv <= mesh_in_list_max`, default **`50,000`**) and encoded SQL fits within `mesh_inline_limit` (**`4 MiB`**) | **Exact** (zero false positives); smallest wire overhead for low cardinality |
 | `(c2) BLOOM_SEMI_JOIN` | Build portable SipHash-2-4 Bloom filter (default **`1%` target FPR**), push serialized filter using `mesh_bloom_contains(...)` | Key set exceeds `mesh_in_list_max` or `IN (...)` predicate would exceed `mesh_inline_limit` (`4 MiB`), while compact Bloom fits | **Zero false negatives**; bounds worst-case probe traffic (~1.2× matched rows at 1% FPR) |
-| `(b) SHIP_SMALL_TO_LARGE` | Inline small side as `VALUES (...)` CTE at large side's owner | Small side fits inside `mesh_inline_limit` (`4 MiB`) and shipping + joining reduces total bytes (e.g., aggregate pushed below join) | Hard-capped at `mesh_inline_limit` (`4 MiB`, `sql_deparser.cpp`) |
+| `(b) SHIP_SMALL_TO_LARGE` | Inline small side as `VALUES (...)` CTE at large side's owner | Small side fits inside `mesh_inline_limit` (`4 MiB`) and shipping + joining reduces total bytes (e.g., aggregate pushed below join) | Hard-capped at `mesh_inline_limit` (`4 MiB`, `cost_model.cpp`) |
 
 > **Why `mesh_inline_limit = 4 MiB`?** Quack ships SQL strings over HTTP `POST`. Empirical probing (`M0b R7`) showed inline payloads must stay well-bounded to avoid memory spikes and HTTP request blowups; `4 MiB` (`4,194,304` bytes) is enforced as a hard ceiling across `IN (...)`, serialized Bloom filters, and `VALUES` / `WRITE_STAGE` SQL statements.
 
@@ -67,18 +67,18 @@ Every remote execution records local row counts, byte counts, hop number, and no
 
 ## 2. Link-State Routing & Pull-Based Gossip
 
-In multi-hop paired relay topologies (see [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md)), nodes maintain a replicated **link-state database (LSDB)** containing each peer's signed Link-State Advertisement (LSA): `{node_id, epoch, seq, links, revocations, catalog_digest, stats_digest, pubkey, prev_pubkey}`.
+In multi-hop paired relay topologies (see [Mesh Modes & Discovery Principles](./01-mesh-modes-and-discovery.md)), nodes maintain a replicated **link-state database (LSDB)** containing each peer's signed Link-State Advertisement (LSA): `{node_id, epoch, seq, links, catalog_digest, stats_digest, pubkey, prev_pubkey}`. Signed revocations travel next to the LSAs in the same pull.
 
 ### Why pull gossip instead of push flooding?
 
 Push flooding reacts immediately to changes, *and* amplifies transient link flaps into broadcast storms (`O(E)` duplicate messages per flap). `quack_mesh` uses **periodic pull gossip with monotonic receive cursors (`rx_seq`)**:
 
-- Each node pulls `GetDeltasSince(peer_rx_cursor)` from its direct paired peers every `pull_interval_ms` (default **`5,000 ms`**).
+- Each node pulls the LSAs received after `peer_rx_cursor` from its direct paired peers every `pull_interval_ms` (default **`5,000 ms`**).
 - Each timer tick applies **`±15%` decorrelated jitter** (`interval_ms / 7` span via `mt19937_64`) to prevent synchronized herd spikes on larger meshes (e.g., 20-node clusters).
 - If a peer restarts and reports a lower `remote_head < peer_rx_cursor`, the puller automatically resets `peer_rx_cursor = 0` so no LSAs are silently skipped.
 - **Failure detection & ageing:**
   - A peer is marked `DOWN` after **`3` consecutive failed pulls** (`gossip_agent.cpp`), immediately triggering a self-LSA update and route recomputation.
-  - Remote LSAs older than **`120 s`** (`kDefaultLsaTtlMs`) are pruned (`PruneExpired`), preventing zombie nodes from lingering indefinitely after an ungraceful disconnect.
+  - Remote LSAs older than **`120 s`** (`kDefaultLsaTtlMs`) are pruned, preventing zombie nodes from lingering indefinitely after an ungraceful disconnect.
 
 ### Cost metric & hop-constrained Dijkstra
 

@@ -187,7 +187,7 @@ Manually configures or removes a directed peer link.
 
 ### `mesh_revoke(node_id, reason := 'revoked', force := false)`
 
-Signs and publishes a `RevocationRecord` in the node's LSA, purges the peer's link/LSA/sessions locally, and propagates the revocation across the mesh via gossip.
+Signs a `RevocationRecord`, purges the peer's link/LSA/sessions locally, and propagates the record across the mesh via gossip (next to the LSAs). Any node of the mesh can revoke any other node; receivers verify the issuer's signature only.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -304,7 +304,7 @@ Gathers per-hop trace records from local `_quack_mesh.trace_local` and fans out 
 | `mesh_pool_size_per_peer` | `UBIGINT` | `4` | `AUTOMATIC` | Maximum persistent keep-alive `ATTACH (TYPE quack)` transport slots per peer (`0` disables pooling; capped at `64`; falls back seamlessly to ephemeral `quack_query`). |
 | `mesh_principal_token` | `VARCHAR` | `''` | `SESSION` | Caller bearer JWT forwarded in signed envelopes when `auth_mode = 'quack_oauth'`. (Set per session via `SET mesh_principal_token = '...'`; global assignment is rejected to prevent cross-session JWT leakage.) |
 | `mesh_query_timeout` | `UBIGINT` | `60000` | `AUTOMATIC` | Default remote query deadline in milliseconds (clamped `[50, 86400000]`). |
-| `mesh_stats_ttl_ms` | `BIGINT` | `1500` | `AUTOMATIC` | TTL in milliseconds for cached remote zone-map statistics (negative disables TTL refresh). |
+| `mesh_stats_ttl_ms` | `BIGINT` | `1500` | `AUTOMATIC` | TTL in milliseconds for cached remote zone-map statistics (negative disables TTL refresh). The coordinator prunes with statistics up to this old, so a filter can miss rows that another client wrote within the window. |
 | `mesh_tune_quack_streaming` | `BOOLEAN` | `true` | `AUTOMATIC` | Auto-tune `quack` wide-row streaming defaults on `mesh_up` (`quack_prepare_inline_rows` `24576→1024`, `quack_target_batch_bytes` `32 MiB→4 MiB`, `quack_server_stream_buffer_bytes` `256 MiB→32 MiB`, `quack_fetch_read_ahead` `0→2`), only when still at factory default and `!lock_configuration`. |
 | `mesh_tx_timeout_ms` | `BIGINT` | `60000` | `AUTOMATIC` | Idle lease timeout in milliseconds for owner-side explicit transactions (clamped `[1000, 600000]`). |
 
@@ -345,5 +345,8 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 | `SELECT`, `WHERE`, `JOIN`, `GROUP BY`, `UNION ALL`, `ORDER BY`, `LIMIT`, `EXPLAIN` | Yes | Single-owner subtree pushdown (`MeshFragmentScan`), partial-aggregate pushdown under `UNION ALL`, runtime `IN (...)` & Bloom semi-joins. |
 | `INSERT`, `UPDATE`, `DELETE`, `CREATE TABLE ... AS SELECT` (`CTAS`) | Yes (Single-Owner) | Requires `mesh_allow_writes = true` in `mesh_key` mode (or `quack_oauth` write policy). Cross-node `INSERT ... SELECT` stages via `mesh_tmp`. Multi-node writes in one TX throw `MESH_MULTI_NODE_WRITE`. |
 | `RETURNING` clause | No | Throws `MESH_UNSUPPORTED_RETURNING`. |
+| `UPDATE` / `DELETE` on a table with a column named `rowid` | No | Throws `MESH_UNSUPPORTED_ROWID`. |
+| Writing a `UNION` or `VARIANT` value | No | Throws `MESH_UNSUPPORTED_TYPE`. |
+| Explicit `DEFAULT` of a non-constant column default | No | Throws `MESH_UNSUPPORTED_DEFAULT`; omit the column instead. |
 | `MERGE INTO` | No | Throws `MESH_UNSUPPORTED_MERGE`. |
 | Remote DDL (`CREATE TABLE`, `ALTER`, `DROP`, `CREATE/DROP SCHEMA`) | No | Rejected (`NotImplementedException`); run DDL locally on the owner. |

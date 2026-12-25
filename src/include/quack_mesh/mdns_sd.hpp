@@ -56,6 +56,7 @@ public:
 
 	static constexpr uint32_t kMinPositiveTtlSec = 5;
 	static constexpr uint32_t kMaxPositiveTtlSec = 300;
+	static constexpr size_t kMaxCachedPeers = 1024;
 
 	explicit MdnsService(MdnsConfig config, ClockFn clock = std::chrono::steady_clock::now);
 	~MdnsService();

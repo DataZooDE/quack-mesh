@@ -31,24 +31,13 @@ namespace {
 
 using Json = nlohmann::json;
 
-string HexEncodeSha256(const std::array<uint8_t, quack_mesh::kSha256DigestBytes> &digest) {
+string HexEncode(const uint8_t *data, size_t size) {
 	static constexpr char kHex[] = "0123456789abcdef";
 	string out;
-	out.reserve(digest.size() * 2);
-	for (uint8_t b : digest) {
-		out.push_back(kHex[(b >> 4) & 0x0F]);
-		out.push_back(kHex[b & 0x0F]);
-	}
-	return out;
-}
-
-string HexEncodeBytes(const string &raw) {
-	static constexpr char kHex[] = "0123456789abcdef";
-	string out;
-	out.reserve(raw.size() * 2);
-	for (unsigned char b : raw) {
-		out.push_back(kHex[(b >> 4) & 0x0F]);
-		out.push_back(kHex[b & 0x0F]);
+	out.reserve(size * 2);
+	for (size_t i = 0; i < size; ++i) {
+		out.push_back(kHex[(data[i] >> 4) & 0x0F]);
+		out.push_back(kHex[data[i] & 0x0F]);
 	}
 	return out;
 }
@@ -66,7 +55,12 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 	}
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
-	return HexEncodeSha256(digest);
+	return HexEncode(digest.data(), digest.size());
+}
+
+bool IsInternalMeshSchema(const string &schema_name) {
+	const string lower = StringUtil::Lower(schema_name);
+	return lower == "_quack_mesh" || lower == "mesh_tmp" || lower == "information_schema" || lower == "pg_catalog";
 }
 
 namespace {
@@ -76,7 +70,8 @@ struct CatalogComputeResult {
 	string json;
 };
 
-CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceState &state,
+/// Requires an open transaction on `conn`.
+CatalogComputeResult ComputeCatalogInternal(Connection &conn, MeshInstanceState &state,
                                             bool allow_prepare_unbound_views, bool build_json) {
 	struct ColMeta {
 		string name;
@@ -100,86 +95,75 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 		return {};
 	}
 
-	Connection conn(db);
-	InvokeMeshHostConnectionMarker(state, conn);
-	conn.BeginTransaction();
-	try {
-		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
-		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
-			const string sname = schema_entry.name.GetIdentifierName();
-			const string lsname = StringUtil::Lower(sname);
-			if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
-			    lsname == "pg_catalog") {
+	auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
+	local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
+		const string sname = schema_entry.name.GetIdentifierName();
+		if (IsInternalMeshSchema(sname)) {
+			return;
+		}
+		schema_entry.Scan(*conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (entry.internal) {
 				return;
 			}
-			schema_entry.Scan(*conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-				if (entry.internal) {
-					return;
-				}
-				if (entry.type == CatalogType::VIEW_ENTRY) {
-					auto &view = entry.Cast<ViewCatalogEntry>();
-					auto col_info = view.GetColumnInfo();
-					if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
-						auto &meta = schemas[sname][view.name.GetIdentifierName()];
-						meta.table_type = "VIEW";
-						for (size_t i = 0; i < col_info->names.size(); ++i) {
-							ColMeta cm;
-							cm.name = col_info->names[i].GetIdentifierName();
-							cm.type = col_info->types[i].ToString();
-							meta.columns.push_back(std::move(cm));
-						}
-					} else if (allow_prepare_unbound_views) {
-						views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
+			if (entry.type == CatalogType::VIEW_ENTRY) {
+				auto &view = entry.Cast<ViewCatalogEntry>();
+				auto col_info = view.GetColumnInfo();
+				if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+					auto &meta = schemas[sname][view.name.GetIdentifierName()];
+					meta.table_type = "VIEW";
+					for (size_t i = 0; i < col_info->names.size(); ++i) {
+						ColMeta cm;
+						cm.name = col_info->names[i].GetIdentifierName();
+						cm.type = col_info->types[i].ToString();
+						meta.columns.push_back(std::move(cm));
 					}
-					return;
+				} else if (allow_prepare_unbound_views) {
+					views_to_prepare.emplace_back(sname, view.name.GetIdentifierName());
 				}
-				if (entry.type != CatalogType::TABLE_ENTRY) {
-					return;
-				}
-				auto &tbl = entry.Cast<TableCatalogEntry>();
-				auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
-				meta.table_type = "BASE TABLE";
-				std::unordered_set<idx_t> not_null_logical_cols;
-				for (const auto &constraint : tbl.GetConstraints()) {
-					if (constraint && constraint->type == ConstraintType::NOT_NULL) {
-						auto &nn = constraint->Cast<NotNullConstraint>();
-						not_null_logical_cols.insert(nn.index.index);
-					}
-				}
-				for (const auto &col : tbl.GetColumns().Physical()) {
-					ColMeta cm;
-					cm.name = col.Name().GetIdentifierName();
-					cm.type = col.Type().ToString();
-					if (col.HasDefaultValue()) {
-						cm.default_expr = col.DefaultValue().ToString();
-					}
-					cm.not_null = not_null_logical_cols.count(col.Logical().index) > 0;
-					meta.columns.push_back(std::move(cm));
-				}
-			});
-		});
-		for (const auto &vp : views_to_prepare) {
-			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
-			                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
-			auto prep = conn.Prepare(q);
-			if (prep->HasError()) {
-				continue;
+				return;
 			}
-			auto &meta = schemas[vp.first][vp.second];
-			meta.table_type = "VIEW";
-			const auto &vnames = prep->GetNames();
-			const auto &vtypes = prep->GetTypes();
-			for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+			if (entry.type != CatalogType::TABLE_ENTRY) {
+				return;
+			}
+			auto &tbl = entry.Cast<TableCatalogEntry>();
+			auto &meta = schemas[sname][tbl.name.GetIdentifierName()];
+			meta.table_type = "BASE TABLE";
+			std::unordered_set<idx_t> not_null_logical_cols;
+			for (const auto &constraint : tbl.GetConstraints()) {
+				if (constraint && constraint->type == ConstraintType::NOT_NULL) {
+					auto &nn = constraint->Cast<NotNullConstraint>();
+					not_null_logical_cols.insert(nn.index.index);
+				}
+			}
+			for (const auto &col : tbl.GetColumns().Physical()) {
 				ColMeta cm;
-				cm.name = vnames[i].GetIdentifierName();
-				cm.type = vtypes[i].ToString();
+				cm.name = col.Name().GetIdentifierName();
+				cm.type = col.Type().ToString();
+				if (col.HasDefaultValue()) {
+					cm.default_expr = col.DefaultValue().ToString();
+				}
+				cm.not_null = not_null_logical_cols.count(col.Logical().index) > 0;
 				meta.columns.push_back(std::move(cm));
 			}
+		});
+	});
+	for (const auto &vp : views_to_prepare) {
+		const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
+		                 QuoteMeshSqlIdentifier(vp.first) + "." + QuoteMeshSqlIdentifier(vp.second) + " LIMIT 0";
+		auto prep = conn.Prepare(q);
+		if (prep->HasError()) {
+			continue;
 		}
-		conn.Commit();
-	} catch (...) {
-		conn.Rollback();
-		throw;
+		auto &meta = schemas[vp.first][vp.second];
+		meta.table_type = "VIEW";
+		const auto &vnames = prep->GetNames();
+		const auto &vtypes = prep->GetTypes();
+		for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+			ColMeta cm;
+			cm.name = vnames[i].GetIdentifierName();
+			cm.type = vtypes[i].ToString();
+			meta.columns.push_back(std::move(cm));
+		}
 	}
 
 	Json schemas_json = Json::object();
@@ -229,7 +213,7 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> cat_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), cat_digest);
 	CatalogComputeResult out;
-	out.digest = HexEncodeSha256(cat_digest);
+	out.digest = HexEncode(cat_digest.data(), cat_digest.size());
 	if (build_json) {
 		Json root = Json::object();
 		root["catalog_digest"] = out.digest;
@@ -241,21 +225,34 @@ CatalogComputeResult ComputeCatalogInternal(DatabaseInstance &db, MeshInstanceSt
 
 } // namespace
 
+string ComputeCatalogJson(Connection &conn, MeshInstanceState &state) {
+	return ComputeCatalogInternal(conn, state, /*allow_prepare_unbound_views=*/true, /*build_json=*/true).json;
+}
+
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state) {
-	return ComputeCatalogInternal(db, state, /*allow_prepare_unbound_views=*/true, /*build_json=*/true).json;
+	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
+	conn.BeginTransaction(); // read-only: ends with the connection
+	return ComputeCatalogJson(conn, state);
 }
 
 string ComputeLocalCatalogDigest(DatabaseInstance &db, MeshInstanceState &state) {
-	return ComputeCatalogInternal(db, state, /*allow_prepare_unbound_views=*/false, /*build_json=*/false).digest;
+	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
+	conn.BeginTransaction(); // read-only: ends with the connection
+	return ComputeCatalogInternal(conn, state, /*allow_prepare_unbound_views=*/false, /*build_json=*/false).digest;
 }
 
-void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec) {
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec) {
 	Json spec = Json::parse(schema_hash_spec, nullptr, false);
 	if (spec.is_discarded() || !spec.is_object()) {
 		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
 	}
-	Connection conn(db);
-	InvokeMeshHostConnectionMarker(state, conn);
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
 	for (auto it = spec.begin(); it != spec.end(); ++it) {
 		if (!it.value().is_string()) {
 			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
@@ -271,36 +268,26 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 
 		vector<std::pair<string, string>> cols;
 		bool is_view = false;
-		bool found = false;
-		conn.BeginTransaction();
-		try {
-			auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state.state_catalog));
-			auto entry = local_cat.GetEntry(*conn.context, CatalogType::TABLE_ENTRY, Identifier(sname),
-			                                Identifier(tname), OnEntryNotFound::RETURN_NULL);
-			if (entry) {
-				if (entry->type == CatalogType::VIEW_ENTRY) {
-					is_view = true;
-					found = true;
-				} else if (entry->type == CatalogType::TABLE_ENTRY) {
-					auto &tbl = entry->Cast<TableCatalogEntry>();
-					for (const auto &col : tbl.GetColumns().Physical()) {
-						cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
-					}
-					found = true;
+		conn.context->RunFunctionInTransaction([&]() {
+			auto entry = Catalog::GetCatalog(*conn.context, Identifier(state_catalog))
+			                 .GetEntry(*conn.context, CatalogType::TABLE_ENTRY, Identifier(sname), Identifier(tname),
+			                           OnEntryNotFound::RETURN_NULL);
+			if (!entry || entry->internal || IsInternalMeshSchema(sname)) {
+				return;
+			}
+			if (entry->type == CatalogType::VIEW_ENTRY) {
+				is_view = true;
+			} else if (entry->type == CatalogType::TABLE_ENTRY) {
+				for (const auto &col : entry->Cast<TableCatalogEntry>().GetColumns().Physical()) {
+					cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
 				}
 			}
-			conn.Commit();
-		} catch (...) {
-			conn.Rollback();
-			throw;
-		}
+		});
 		if (is_view) {
-			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state.state_catalog) + "." +
+			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
 			                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
 			auto prep = conn.Prepare(q);
-			if (prep->HasError()) {
-				found = false;
-			} else {
+			if (!prep->HasError()) {
 				const auto &vnames = prep->GetNames();
 				const auto &vtypes = prep->GetTypes();
 				for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
@@ -308,7 +295,7 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 				}
 			}
 		}
-		if (!found || cols.empty()) {
+		if (cols.empty()) {
 			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
 			                            state.node_id);
 		}
@@ -318,6 +305,12 @@ void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, con
 			                            sname, tname, state.node_id, expected, live_hash);
 		}
 	}
+}
+
+void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec) {
+	Connection conn(db);
+	InvokeMeshHostConnectionMarker(state, conn);
+	VerifySchemaHash(conn, state, schema_hash_spec);
 }
 
 namespace {
@@ -355,9 +348,13 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 	std::map<string, std::map<string, TableStatsMeta>> schemas;
 
 	string state_catalog;
+	bool include_values;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
+		// Under quack_oauth, STATS only authenticates and applies no per-table policy: leave out everything derived from
+		// column values. In mesh_key mode every paired peer may read the tables anyway.
+		include_values = state.auth_mode != "quack_oauth";
 	}
 	if (state_catalog.empty()) {
 		return {};
@@ -403,9 +400,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 		auto &local_cat = Catalog::GetCatalog(*conn.context, Identifier(state_catalog));
 		local_cat.ScanSchemas(*conn.context, [&](SchemaCatalogEntry &schema_entry) {
 			const string sname = schema_entry.name.GetIdentifierName();
-			const string lsname = StringUtil::Lower(sname);
-			if (lsname == "_quack_mesh" || lsname == "mesh_tmp" || lsname == "information_schema" ||
-			    lsname == "pg_catalog") {
+			if (IsInternalMeshSchema(sname)) {
 				return;
 			}
 			schema_entry.Scan(*conn.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
@@ -434,7 +429,8 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 						cmeta.ndv = dc > 0 ? std::min<uint64_t>(dc, meta.row_count) : meta.row_count;
 						cmeta.has_null = st->CanHaveNull();
 						cmeta.has_no_null = st->CanHaveNoNull();
-						if (st->GetStatsType() == StatisticsType::NUMERIC_STATS && NumericStats::HasMinMax(*st)) {
+						if (include_values && st->GetStatsType() == StatisticsType::NUMERIC_STATS &&
+						    NumericStats::HasMinMax(*st)) {
 							Value min_v = NumericStats::Min(*st);
 							Value max_v = NumericStats::Max(*st);
 							if (!min_v.IsNull() && !max_v.IsNull()) {
@@ -452,7 +448,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 									cmeta.max_str = max_v.ToString();
 								}
 							}
-						} else if (col.Type().id() == LogicalTypeId::VARCHAR &&
+						} else if (include_values && col.Type().id() == LogicalTypeId::VARCHAR &&
 						           st->GetStatsType() == StatisticsType::STRING_STATS) {
 							cmeta.has_string_stats = true;
 							cmeta.str_has_unicode = StringStats::CanContainUnicode(*st);
@@ -475,8 +471,8 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 									max_type = StringStatsType::TRUNCATED_STATS;
 								}
 								cmeta.has_str_min_max = true;
-								cmeta.str_min_hex = HexEncodeBytes(min_raw);
-								cmeta.str_max_hex = HexEncodeBytes(max_raw);
+								cmeta.str_min_hex = HexEncode(reinterpret_cast<const uint8_t *>(min_raw.data()), min_raw.size());
+								cmeta.str_max_hex = HexEncode(reinterpret_cast<const uint8_t *>(max_raw.data()), max_raw.size());
 								cmeta.str_min_exact = (min_type == StringStatsType::EXACT_STATS);
 								cmeta.str_max_exact = (max_type == StringStatsType::EXACT_STATS);
 							}
@@ -558,7 +554,7 @@ StatsComputeResult ComputeStatsInternal(DatabaseInstance &db, MeshInstanceState 
 	std::array<uint8_t, quack_mesh::kSha256DigestBytes> st_digest{};
 	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(digest_input.data()), digest_input.size(), st_digest);
 	StatsComputeResult out;
-	out.digest = HexEncodeSha256(st_digest);
+	out.digest = HexEncode(st_digest.data(), st_digest.size());
 	if (build_json) {
 		Json root = Json::object();
 		root["stats_digest"] = out.digest;

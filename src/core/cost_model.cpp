@@ -198,18 +198,20 @@ void EvaluateDirectionalStrategies(const SideEvalInfo &build, const SideEvalInfo
 
 } // namespace
 
-std::string JoinStrategyToString(JoinStrategy strategy) {
+std::string FragmentExecStrategyToString(FragmentExecStrategy strategy) {
 	switch (strategy) {
-	case JoinStrategy::PULL_BOTH:
-		return "PULL_BOTH";
-	case JoinStrategy::RUNTIME_IN_FILTER:
+	case FragmentExecStrategy::REMOTE_PUSHDOWN:
+		return "REMOTE_PUSHDOWN";
+	case FragmentExecStrategy::PARTIAL_AGG_PUSHDOWN:
+		return "PARTIAL_AGG_PUSHDOWN";
+	case FragmentExecStrategy::RUNTIME_IN_FILTER:
 		return "RUNTIME_IN_FILTER";
-	case JoinStrategy::BLOOM_SEMI_JOIN:
+	case FragmentExecStrategy::BLOOM_SEMI_JOIN:
 		return "BLOOM_SEMI_JOIN";
-	case JoinStrategy::SHIP_SMALL_TO_LARGE:
+	case FragmentExecStrategy::SHIP_SMALL_TO_LARGE:
 		return "SHIP_SMALL_TO_LARGE";
 	}
-	return "PULL_BOTH";
+	return "REMOTE_PUSHDOWN";
 }
 
 double RouteCostMultiplier(const RouteEntry &route, const std::string &from, const std::string &to) {

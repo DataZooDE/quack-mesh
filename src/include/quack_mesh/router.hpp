@@ -64,13 +64,6 @@ struct RouteEntry {
 
 class RoutingTable {
 public:
-	const std::string &SelfId() const {
-		return self_id_;
-	}
-	size_t MaxHops() const {
-		return max_hops_;
-	}
-
 	/// Returns route entry for `dest` (includes unreachable entries for known LSDB nodes,
 	/// or nullopt if `dest` is unknown).
 	std::optional<RouteEntry> GetRoute(const std::string &dest) const;
@@ -87,11 +80,6 @@ public:
 	/// Returns an alternative route to `dest` avoiding relay node `failed_relay` entirely.
 	std::optional<RouteEntry> ComputeAlternativePathAvoidingNode(const std::string &dest,
 	                                                             const std::string &failed_relay) const;
-
-	/// General exclusion query avoiding multiple failed links and/or nodes.
-	std::optional<RouteEntry> ComputeAlternativePathExcluding(
-	    const std::string &dest, const std::set<std::pair<std::string, std::string>> &excluded_links,
-	    const std::set<std::string> &excluded_nodes) const;
 
 private:
 	friend RoutingTable ComputeRoutes(const Lsdb &lsdb, const std::string &self_id, size_t max_hops,

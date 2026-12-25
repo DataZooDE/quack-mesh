@@ -25,6 +25,10 @@ Envelope MakeSampleEnvelope() {
 	return env;
 }
 
+bool VerifiesWith(const Envelope &env, const Ed25519KeyPair &kp) {
+	return VerifyEnvelopeSignature(env, Base64UrlEncode(kp.public_key.data(), kp.public_key.size()));
+}
+
 } // namespace
 
 TEST_CASE("Envelope JSON and base64url wire encode/decode roundtrip", "[envelope][codec]") {
@@ -62,7 +66,7 @@ TEST_CASE("Envelope JSON and base64url wire encode/decode roundtrip", "[envelope
 	REQUIRE(DecodeEnvelopeWire(wire, decoded_wire, err));
 	REQUIRE(decoded_wire.qid == env.qid);
 	REQUIRE(decoded_wire.sig == env.sig);
-	REQUIRE(VerifyEnvelopeSignature(decoded_wire, kp.public_key));
+	REQUIRE(VerifiesWith(decoded_wire, kp));
 
 	EnvelopeKind pk1, pk2;
 	REQUIRE(ParseEnvelopeKind("PAIR_HELLO", pk1));
@@ -112,18 +116,18 @@ TEST_CASE("Envelope signature covers canonical fields excluding hop and sig, sur
 	Envelope env = MakeSampleEnvelope();
 	const std::string canonical0 = EnvelopeCanonicalBytes(env);
 	REQUIRE(SignEnvelope(env, kp.private_key, err));
-	REQUIRE(VerifyEnvelopeSignature(env, kp.public_key));
-	REQUIRE_FALSE(VerifyEnvelopeSignature(env, other_kp.public_key));
+	REQUIRE(VerifiesWith(env, kp));
+	REQUIRE_FALSE(VerifiesWith(env, other_kp));
 
 	// Forwarding increments hop without invalidating origin sig
 	REQUIRE(ForwardEnvelope(env, err));
 	REQUIRE(env.hop == 1);
 	REQUIRE(EnvelopeCanonicalBytes(env) == canonical0);
-	REQUIRE(VerifyEnvelopeSignature(env, kp.public_key));
+	REQUIRE(VerifiesWith(env, kp));
 
 	REQUIRE(ForwardEnvelope(env, err));
 	REQUIRE(env.hop == 2);
-	REQUIRE(VerifyEnvelopeSignature(env, kp.public_key));
+	REQUIRE(VerifiesWith(env, kp));
 
 	// Cannot forward past the final owner hop
 	REQUIRE_FALSE(ForwardEnvelope(env, err));
@@ -132,31 +136,31 @@ TEST_CASE("Envelope signature covers canonical fields excluding hop and sig, sur
 	{
 		Envelope tampered = env;
 		tampered.sql = "DROP TABLE mes.orders";
-		REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+		REQUIRE_FALSE(VerifiesWith(tampered, kp));
 	}
 	{
 		Envelope tampered = env;
 		tampered.route.push_back("evil_node");
-		REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+		REQUIRE_FALSE(VerifiesWith(tampered, kp));
 	}
 	{
 		Envelope tampered = env;
 		tampered.principal = "admin";
-		REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+		REQUIRE_FALSE(VerifiesWith(tampered, kp));
 	}
 	{
 		Envelope tampered = env;
 		tampered.deadline_ms += 1000;
-		REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+		REQUIRE_FALSE(VerifiesWith(tampered, kp));
 	}
 	{
 		Envelope tampered = env;
 		tampered.kind = EnvelopeKind::WRITE;
-		REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+		REQUIRE_FALSE(VerifiesWith(tampered, kp));
 	}
 }
 
-TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature", "[envelope][validation]") {
+TEST_CASE("Envelope receiver rules: hop, loop, max_hops, and deadline", "[envelope][validation]") {
 	Ed25519KeyPair kp;
 	std::string err;
 	REQUIRE(GenerateEd25519KeyPair(kp, err));
@@ -167,7 +171,7 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 	REQUIRE(SignEnvelope(env, kp.private_key, err));
 
 	SECTION("valid relay hop passes") {
-		auto res = ValidateAndVerifyEnvelope(env, "region_south", now_ms, kp.public_key);
+		auto res = ValidateEnvelopeForHop(env, "region_south", now_ms);
 		REQUIRE(res.ok());
 		REQUIRE(res.code == EnvelopeErrorCode::OK);
 	}
@@ -235,14 +239,6 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		REQUIRE(res_past.code == EnvelopeErrorCode::MESH_DEADLINE);
 	}
 
-	SECTION("bad signature yields MESH_BAD_SIGNATURE") {
-		Ed25519KeyPair wrong_kp;
-		REQUIRE(GenerateEd25519KeyPair(wrong_kp, err));
-		auto res = ValidateAndVerifyEnvelope(env, "region_south", now_ms, wrong_kp.public_key);
-		REQUIRE_FALSE(res.ok());
-		REQUIRE(res.code == EnvelopeErrorCode::MESH_BAD_SIGNATURE);
-	}
-
 	SECTION("WRITE_COMMIT allows batch = -1 while other kinds reject negative batch") {
 		Envelope commit_env = env;
 		commit_env.kind = EnvelopeKind::WRITE_COMMIT;
@@ -253,7 +249,7 @@ TEST_CASE("Envelope receiver rules: hop, loop, max_hops, deadline, and signature
 		REQUIRE(DecodeEnvelopeWire(wire, decoded, err));
 		REQUIRE(decoded.kind == EnvelopeKind::WRITE_COMMIT);
 		REQUIRE(decoded.batch == -1);
-		REQUIRE(VerifyEnvelopeSignature(decoded, kp.public_key));
+		REQUIRE(VerifiesWith(decoded, kp));
 
 		Envelope bad_query = env;
 		bad_query.kind = EnvelopeKind::QUERY;
@@ -292,7 +288,7 @@ TEST_CASE("Envelope optional origin_pubkey preserves backward compatibility and 
 	Envelope legacy_decoded;
 	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
 	REQUIRE(legacy_decoded.origin_pubkey.empty());
-	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(legacy_decoded, kp));
 
 	// Non-empty origin_pubkey roundtrips and is covered by canonical signature
 	Envelope dns_env = MakeSampleEnvelope();
@@ -304,20 +300,20 @@ TEST_CASE("Envelope optional origin_pubkey preserves backward compatibility and 
 	Envelope dns_decoded;
 	REQUIRE(DecodeEnvelopeJson(dns_json, dns_decoded, err));
 	REQUIRE(dns_decoded.origin_pubkey == pk_b64);
-	REQUIRE(VerifyEnvelopeSignature(dns_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(dns_decoded, kp));
 
 	// Tampering, stripping, or injecting origin_pubkey invalidates signature
 	Envelope tampered = dns_decoded;
 	tampered.origin_pubkey = other_pk_b64;
-	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(tampered, kp));
 
 	Envelope stripped = dns_decoded;
 	stripped.origin_pubkey.clear();
-	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(stripped, kp));
 
 	Envelope injected = legacy_decoded;
 	injected.origin_pubkey = pk_b64;
-	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(injected, kp));
 
 	// Non-string origin_pubkey rejected on decode
 	Envelope bad;
@@ -343,7 +339,7 @@ TEST_CASE("Envelope optional tz preserves backward compatibility and is covered 
 	Envelope legacy_decoded;
 	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
 	REQUIRE(legacy_decoded.tz.empty());
-	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(legacy_decoded, kp));
 
 	// Non-empty tz roundtrips via JSON and wire and is covered by canonical signature
 	Envelope tz_env = MakeSampleEnvelope();
@@ -355,20 +351,20 @@ TEST_CASE("Envelope optional tz preserves backward compatibility and is covered 
 	Envelope tz_decoded;
 	REQUIRE(DecodeEnvelopeWire(EncodeEnvelopeWire(tz_env), tz_decoded, err));
 	REQUIRE(tz_decoded.tz == "America/New_York");
-	REQUIRE(VerifyEnvelopeSignature(tz_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(tz_decoded, kp));
 
 	// Tampering, stripping, or injecting tz invalidates signature
 	Envelope tampered = tz_decoded;
 	tampered.tz = "Asia/Tokyo";
-	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(tampered, kp));
 
 	Envelope stripped = tz_decoded;
 	stripped.tz.clear();
-	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(stripped, kp));
 
 	Envelope injected = legacy_decoded;
 	injected.tz = "UTC";
-	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(injected, kp));
 
 	// Non-string tz rejected on decode
 	Envelope bad;
@@ -405,7 +401,7 @@ TEST_CASE("Envelope TX kinds and optional tx_id preserve backward compatibility 
 	Envelope legacy_decoded;
 	REQUIRE(DecodeEnvelopeJson(legacy_json, legacy_decoded, err));
 	REQUIRE(legacy_decoded.tx_id.empty());
-	REQUIRE(VerifyEnvelopeSignature(legacy_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(legacy_decoded, kp));
 
 	// Non-empty tx_id round-trips via JSON and base64url wire, survives hop forwarding, and is covered by signature
 	Envelope tx_env = MakeSampleEnvelope();
@@ -423,20 +419,20 @@ TEST_CASE("Envelope TX kinds and optional tx_id preserve backward compatibility 
 	REQUIRE(tx_decoded.kind == EnvelopeKind::TX_BEGIN);
 	REQUIRE(tx_decoded.tx_id == "tx-01JGX000000000000000000099");
 	REQUIRE(tx_decoded.hop == 1);
-	REQUIRE(VerifyEnvelopeSignature(tx_decoded, kp.public_key));
+	REQUIRE(VerifiesWith(tx_decoded, kp));
 
 	// Tampering, stripping, or injecting tx_id invalidates Ed25519 signature
 	Envelope tampered = tx_decoded;
 	tampered.tx_id = "tx-hijacked";
-	REQUIRE_FALSE(VerifyEnvelopeSignature(tampered, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(tampered, kp));
 
 	Envelope stripped = tx_decoded;
 	stripped.tx_id.clear();
-	REQUIRE_FALSE(VerifyEnvelopeSignature(stripped, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(stripped, kp));
 
 	Envelope injected = legacy_decoded;
 	injected.tx_id = "tx-injected";
-	REQUIRE_FALSE(VerifyEnvelopeSignature(injected, kp.public_key));
+	REQUIRE_FALSE(VerifiesWith(injected, kp));
 
 	// Non-string tx_id rejected on decode
 	Envelope bad;

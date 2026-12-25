@@ -135,21 +135,6 @@ std::optional<RouteEntry> RoutingTable::ComputeAlternativePathAvoidingNode(const
 	return RunDijkstra(dest, {}, {failed_relay});
 }
 
-std::optional<RouteEntry> RoutingTable::ComputeAlternativePathExcluding(
-    const std::string &dest, const std::set<std::pair<std::string, std::string>> &excluded_links,
-    const std::set<std::string> &excluded_nodes) const {
-	if (self_id_.empty() || known_nodes_.find(dest) == known_nodes_.end()) {
-		return std::nullopt;
-	}
-	if (excluded_nodes.count(self_id_) > 0 || excluded_nodes.count(dest) > 0) {
-		return std::nullopt;
-	}
-	if (dest == self_id_) {
-		return primary_routes_.count(self_id_) ? std::optional<RouteEntry>(primary_routes_.at(self_id_)) : std::nullopt;
-	}
-	return RunDijkstra(dest, excluded_links, excluded_nodes);
-}
-
 std::optional<RouteEntry> RoutingTable::RunDijkstra(const std::string &dest,
                                                     const std::set<std::pair<std::string, std::string>> &excluded_links,
                                                     const std::set<std::string> &excluded_nodes) const {

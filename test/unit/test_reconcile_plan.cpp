@@ -199,6 +199,14 @@ TEST_CASE("ComputeReconcilePlan enforces self-protection, revocation, conflict, 
 		REQUIRE(p2[0].op == ReconcileOp::CONFLICT);
 	}
 
+	SECTION("a node with conflicting decisions gets no link action") {
+		auto p = ComputeReconcilePlan(snap, {{"n9", "quack:10.0.0.9:9494", "pk9", "", false}},
+		                              {{"n9", "revoke", "stolen", "alice"}, {"n9", "approve", "ok", "bob"}});
+		REQUIRE(p.size() == 1);
+		REQUIRE(p[0].op == ReconcileOp::CONFLICT);
+		REQUIRE(p[0].target == "n9");
+	}
+
 	SECTION("duplicate identical decisions collapse cleanly") {
 		snap.pending.push_back({"plant-dup", "pk-dup", "quack:10.0.0.12:9494"});
 		auto p = ComputeReconcilePlan(snap, {},

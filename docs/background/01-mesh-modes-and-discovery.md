@@ -121,7 +121,7 @@ When two laptops, a dev cluster, or edge sensors sit on the same L2 subnet or Do
 
 - `PTR`: `_quack-mesh._tcp.local` → `<node_id>._quack-mesh._tcp.local`
 - `SRV`: `<node_id>._quack-mesh._tcp.local` → `<node_id>.local:<port>`
-- `TXT`: `v=1`, `node=<node_id>`, `pk=<43-char-canonical-base64url>`, `tls=<0|1>`
+- `TXT`: `v=1`, `node=<node_id>`, `pk=<43-char-canonical-base64url>`, `tls=<0|1>` (informational: the link always follows the local node's own `disable_ssl`)
 - `A`: `<node_id>.local` → local IPv4 address
 
 Because it speaks standard DNS-SD, standard OS tools (`avahi-browse`, `dns-sd`) see `quack_mesh` nodes natively.

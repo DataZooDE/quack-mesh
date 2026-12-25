@@ -144,11 +144,13 @@ That proof (`key_rotation_sig`) is stored in `_quack_mesh.config`, persisted alo
 
 When a node's disk or key is compromised, grace windows are the opposite of what you want. `CALL mesh_revoke('<node_id>', ...)` records the peer and its public key in `_quack_mesh.revocations` (`state.revocations` and `state.revoked_pubkeys`) and broadcasts the revocation across the LSDB.
 
+Every participant can do this: a receiver verifies the issuer's Ed25519 signature against the public key it knows from a direct link or the LSDB, and does not check whether the issuer is entitled to revoke the target. One compromised node can therefore revoke others, so pairing a node means trusting it with that.
+
 Revocation checks fail closed on **every path**:
 - `CheckTokenScalarFun` refuses inbound tokens belonging to a revoked `peer_id` or `pubkey`.
 - `CheckAuthorizationScalarFun` invalidates any cached `LINK` session immediately upon revocation.
 - `VerifyOriginForMeshExec` and `VerifyDnsTxtOrigin` reject both `env.origin` and `env.origin_pubkey` with `MESH_REVOKED` — even if DNS/mDNS still serves the old key.
-- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`.
+- Forwarding refuses to send to a revoked next hop with `MESH_REVOKED`, and route search skips nodes whose `node_id` or `pubkey` is revoked.
 
 ### Why not mutual TLS (mTLS) instead of Ed25519 envelopes?
 
@@ -298,10 +300,10 @@ sequenceDiagram
 ### How `quack-mesh` propagates and enforces user identity
 
 1. **Session-scoped caller token:** The caller sets `SET mesh_principal_token = '<jwt>';` on their DuckDB session. `quack-mesh` explicitly registers `reject_global_scope` (`src/exec/mesh_exec.cpp`) so `SET GLOBAL mesh_principal_token` is **refused** — one user's bearer JWT can never leak into another user's session.
-2. **Signed end-to-end propagation:** An RAII `ScopedMeshPrincipalToken` places the caller's JWT into the envelope's `principal` field. Because `principal` is inside the canonical Ed25519 signed payload, no relay can strip, swap, or forge it in transit.
+2. **Signed end-to-end propagation:** An RAII `ScopedMeshPrincipalToken` places the caller's JWT into the envelope's `principal` field. Because `principal` is inside the canonical Ed25519 signed payload, no relay can strip, swap, or forge it in transit. It is signed, not encrypted: every relay and the owner on the route see the bearer token.
 3. **Fail-closed verification on the owner (`src/auth/mesh_auth_bridge.cpp`):**
    - **Data & write envelopes (`QUERY`, `WRITE`, `WRITE_STAGE`, `WRITE_COMMIT`):** Whenever `auth_mode == 'quack_oauth'`, the owner delegates directly to `quack_oauth_authorize_sql(principal, sql)` — statelessly validating the JWT (`authn:*` → `MESH_AUTHN_FAILED`), inspecting the SQL AST, evaluating `main.quack_oauth_policies` (or the configured policy table / default scope policy; `authz:*` → `MESH_AUTHZ_DENIED`), and emitting the official `authz_allow` / `authz_deny` / `token_rejected` event into DuckDB's logger and the configured `audit_table` without mutating `session_principals`.
-   - **Catalog & metadata envelopes (`CATALOG`, `STATS`):** Whenever `auth_mode == 'quack_oauth'`, `quack_oauth_authorize_sql(principal, NULL)` enforces stateless JWT authentication fail-closed before returning schema or row-count metadata.
+   - **Catalog & metadata envelopes (`CATALOG`, `STATS`):** Whenever `auth_mode == 'quack_oauth'`, `quack_oauth_authorize_sql(principal, NULL)` enforces stateless JWT authentication fail-closed before returning schema or row-count metadata. No table policy applies here, so in this mode `STATS` leaves out column values (min/max, string bounds) and the coordinator does not prune shards by them.
    - **Control envelopes (`PING`, `LSDB_DELTA`, `TRACE`):** On flat-discovery nodes using `dns_trust := 'oauth'` (for non-paired peers), `require_oauth_for_control` ensures even control probes must present a valid JWT — closing the unauthenticated-probe gap.
    - **Pinning *after* JWT verification:** In `dns_trust := 'oauth'`, `maybe_pin_after_oauth()` defers TOFU pinning of an unknown 1-hop peer's public key until **after** `VerifyAndAuthorizeOAuthEnvelope` succeeds. An unauthenticated scanner can never pollute `_quack_mesh.links`.
 
@@ -326,13 +328,14 @@ CTEs, `WHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `GROUP BY`, `ORDER BY`/`LIMIT` mod
 
 **Narrow `ATTACH (TYPE quack)` catalog-introspection boundary & automatic pool opt-out:** To support persistent TCP keep-alive pooling without changing upstream `quack`, `CheckAuthorizationImpl` allows **only** the two exact whitespace-normalized read-only catalog-introspection queries issued by `ATTACH ... (TYPE quack)` (`duckdb_schemas()` tree and `duckdb_tables() UNION ALL duckdb_views()`), and **strictly excludes** `auth_mode = 'quack_oauth'` (zero pre-JWT schema leakage), `INVITE` sessions, listeners with an installed `host_execution_binder`, and any `CLUSTER` session that is not `cluster_token`-verified under `dns_trust = 'tofu'` with an empty revocation list (so `dns_txt`, `network`, tokenless `CLUSTER` sessions, and clusters with revocations fall back automatically to ephemeral `quack_query`). On the outbound side, `MeshTransportPool` automatically declines pooling and falls back to ephemeral `quack_query` whenever `auth_mode = 'quack_oauth'`, `enable_external_access = false`, `host_connection_marker` is installed, `ssl_ca_file` / `ca_cert_file` / `http_proxy` / non-default `enable_server_cert_verification` is configured, or an operator `TYPE quack` secret sets `ssl_fingerprint`, `extra_http_headers`, or custom TLS fields.
 
-### Remote SQL parser & AST guard (`CheckRemoteMeshSqlAllowed` + AST walk)
+### Remote SQL guard (`CheckRemoteSql`)
 
-Inside the decoded envelope, `QUERY` allows only a single `SELECT` statement; `WRITE`/`WRITE_STAGE`/`WRITE_COMMIT` allow only permitted DML / `CREATE TABLE` targets (with `WRITE_STAGE` strictly confined to its own `mesh_tmp.q_<sanitized_qid>` table). Both lexer-level (`src/core/auth_bridge_core.cpp`) and AST-level (`src/exec/mesh_exec.cpp`) guards block:
+The owner parses the SQL inside a decoded envelope and checks the syntax tree on the connection that then executes it (`src/exec/mesh_exec.cpp`). The check is an allowlist, so a construct it does not know is refused with `MESH_AUTHZ_DENIED`:
 
-- **Internal schemas & tables:** `_quack_mesh`, `information_schema`, `pg_catalog`, `system`, `temp`, `mesh_tmp` (outside the caller's own `WRITE_STAGE`), `duckdb_secrets`, `duckdb_settings`, and `pragma_*`.
-- **Statement starters:** `PRAGMA`, `SET`, `RESET`, `ATTACH`, `DETACH`, `LOAD`, `INSTALL`, `COPY`, `EXPORT`, `IMPORT`, `USE`.
-- **Dangerous functions:** All `pragma_*`, `mesh_*` (except `mesh_bloom_contains`, needed for Bloom semi-joins), `quack_*`, `duckdb_*`, `read_csv*`, `read_json*`, `read_ndjson*`, `read_parquet*`, `read_text*`, `read_blob*`, `csv_scan`, `parquet_scan`, `json_scan`, `sqlite_scan`/`sqlite_attach`, `postgres_scan`/`postgres_attach`, `mysql_scan`, `iceberg_scan`, `delta_scan`, `glob`, `query`, `query_table`, `current_setting`, `getenv`, `sniff_csv`, `which_secret`, and `http_get`/`http_post`/`http_put`/`http_delete`.
+- **Statements:** `QUERY` is a single `SELECT`, and every CTE and subquery in it must be a `SELECT` too (DuckDB also accepts `INSERT`, `UPDATE` and `DELETE` as a CTE body). `WRITE` and `WRITE_COMMIT` are `INSERT`, `UPDATE`, `DELETE` or `CREATE TABLE`; `WRITE_STAGE` may only create and fill its own `mesh_tmp.q_<sanitized_qid>` table. A statement with more than 1000 nested levels is refused.
+- **Tables:** each name must resolve to a CTE in scope or to a user table or view in the default database or `state_catalog`. Internal schemas and views (`_quack_mesh`, `mesh_tmp`, `information_schema`, `pg_catalog`, `duckdb_*`, …), other attached databases, and names that match nothing are refused. The last rule is what stops `FROM '/etc/passwd.csv'` and `FROM 'http://…'`. Internal schemas also look missing to the `schema_hash` check, which runs before the SQL. To serve a file or another database, create a view over it on the owner.
+- **`FROM` clause:** tables, joins, subqueries, `VALUES`, and the table functions `range`, `generate_series`, `unnest`, `json_each` and `json_tree`. All other table functions, `PIVOT`, `SHOW`, `DESCRIBE` and `SUMMARIZE` are refused.
+- **Scalar functions:** `mesh_*` (except `mesh_bloom_contains`, needed for Bloom semi-joins), `quack_*`, `tunnel_*`, `http_*`, `getenv`, `current_setting`, `nextval`, `setval`, `write_log` and `json_serialize_plan` are refused. This is the one denylist: an extension or macro on the owner that adds a scalar function with side effects makes it callable by peers.
 
 ### Deny-by-default remote writes (`mesh_allow_writes = false`)
 

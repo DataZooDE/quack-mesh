@@ -14,7 +14,15 @@ namespace duckdb {
 
 void RegisterMeshExecFunctions(ExtensionLoader &loader);
 
+/// Throws MESH_AUTHZ_DENIED unless `sql` only reads (QUERY) or writes (WRITE*) user tables of this node. `conn` must be
+/// the connection that runs `sql` afterwards, so that names resolve the same way (e.g. tables created in its
+/// transaction).
+void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
+                    const string &sql);
+
 string QuoteMeshSqlIdentifier(const string &ident);
+/// False for types whose text does not say which member type it has (UNION, VARIANT, also nested).
+bool HasMeshSqlLiteral(const LogicalType &type);
 string FormatMeshSqlLiteral(const Value &val, const LogicalType &type);
 
 /// Computes deterministic 64-hex-char SHA-256 schema hash for a table's ordered (name, type) pairs.
@@ -23,8 +31,14 @@ string ComputeTableSchemaHash(const string &schema_name, const string &table_nam
 
 /// Builds canonical CATALOG JSON payload (`catalog_digest`, `schemas -> tables -> {schema_hash, table_type, columns}`).
 string ComputeCatalogJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
+/// The same as seen by the open transaction of `conn`.
+string ComputeCatalogJson(Connection &conn, MeshInstanceState &state);
+
+/// Schemas that peers must never see: they are left out of CATALOG and STATS and look missing to every other request.
+bool IsInternalMeshSchema(const string &schema_name);
 
 /// Builds canonical STATS JSON payload (`stats_digest`, `schemas -> tables -> {row_count, approx_bytes, columns -> {ndv, min, max, has_null, has_no_null}}`).
+/// Under auth_mode = 'quack_oauth' everything derived from column values (min, max, string bounds) is left out.
 string ComputeStatsJsonAndDigest(DatabaseInstance &db, MeshInstanceState &state);
 
 /// Lightweight digest-only helpers for PublishSelfLsa (never trigger remote catalog binds).
@@ -108,7 +122,9 @@ private:
 	MeshInstanceState *state_ = nullptr;
 };
 
-/// Verifies comma-separated `schema.table=hash` pairs against local catalog; throws MESH_SCHEMA_CHANGED on mismatch.
+/// Verifies a JSON object of `"schema.table": "hash"` pairs against the local catalog as seen by `conn` (or by a new
+/// connection); throws MESH_SCHEMA_CHANGED on mismatch.
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec);
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
@@ -136,8 +152,9 @@ PooledTransportResult SubmitMeshEnvelopeForRoute(DatabaseInstance &db, MeshInsta
                                                  const string &sql, const string &schema_hash = "",
                                                  const string &qid = "", int64_t batch = 0, int64_t timeout_ms = 60000);
 
-/// Marks a direct link as SUSPECT for 15s and recomputes the routing table.
-void MarkLinkSuspect(DatabaseInstance &db, MeshInstanceState &state, const string &peer_id);
+/// Marks a direct link as SUSPECT for 15s and recomputes the routing table. In memory only: the gossip agent persists
+/// the links.
+void MarkLinkSuspect(MeshInstanceState &state, const string &peer_id);
 
 /// Computes a backup route avoiding the failed link / relay in `failed_route`.
 vector<string> FindAlternativeRoute(MeshInstanceState &state, const string &dest_node,

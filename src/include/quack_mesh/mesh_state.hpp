@@ -42,6 +42,8 @@ struct MeshAuthResult;
 
 inline constexpr size_t kMaxTraceRingEntries = 4096;
 inline constexpr size_t kMaxBindSchemaCacheEntries = 256;
+/// Route computation is quadratic in the number of nodes and runs under `state.mu` (about 1.7 s at this size).
+inline constexpr size_t kMaxLsdbEntries = 1024;
 
 struct MeshBindSchemaCacheEntry {
 	string key;
@@ -252,7 +254,12 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	~MeshInstanceState() override;
 
 	mutable std::mutex mu;
+	/// Serializes the mesh's own statements on its state tables. Never held while SQL of a peer runs: that can take
+	/// minutes, or need this lock itself when it reads from another node.
 	std::mutex db_write_mu;
+	/// Serializes remote writes, write_log and mesh_tmp. May be held when db_write_mu is taken, not the other way
+	/// round.
+	std::mutex remote_write_mu;
 	std::mutex lifecycle_mu;
 
 	bool initialized = false;
@@ -324,7 +331,6 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::deque<std::pair<string, uint64_t>> auth_session_order;
 	uint64_t next_auth_session_seq = 1;
 
-	quack_mesh::Lsdb pure_lsdb;
 	quack_mesh::RoutingTable routing_table;
 	std::vector<quack_mesh::RevocationRecord> revocation_records;
 	MeshLastQueryInfo last_query_info;
@@ -431,9 +437,6 @@ string SanitizeIdentifierSuffix(const string &raw);
 string GenerateRandomBase64UrlToken(size_t num_bytes);
 string GenerateQid();
 
-/// Resolves `requested_catalog` (or active default catalog) and updates `state.state_catalog` & `state.state_in_memory`.
-void ResolveStateCatalog(ClientContext &context, MeshInstanceState &state, const string &requested_catalog);
-
 /// Creates `_quack_mesh.*` schema & tables inside `state.state_catalog`.
 void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state);
 
@@ -488,6 +491,7 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
                           const string &revoked_pubkey, int64_t revoked_at_ms, const string &reason,
                           const string &issuer_id, const string &issuer_sig);
 void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsaRecord &lsa);
+void DeleteLsaRow(DatabaseInstance &db, MeshInstanceState &state, const string &node_id);
 void RecordTraceLocal(DatabaseInstance &db, MeshInstanceState &state, const string &qid, const string &role,
                       const string &peer_in, const string &peer_out, int64_t t0_ms, int64_t t_first_ms,
                       int64_t t_end_ms, int64_t rows, int64_t bytes, const string &error, int32_t attempt = 1,
@@ -542,13 +546,13 @@ private:
 /// Restores all `_quack_mesh.*` tables + secrets into `state`. Returns false if `_quack_mesh.config` is missing/empty.
 bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state);
 
-/// Updates self LSA from current `state.links` + revocations, updates `pure_lsdb` & `routing_table`, & persists.
+/// Signs a new self LSA from current `state.links`, updates `routing_table`, & persists. Throws if signing fails.
 void PublishSelfLsa(DatabaseInstance &db, MeshInstanceState &state);
 
-/// Recomputes `state.routing_table` from `state.pure_lsdb` under `state.mu`.
+/// Recomputes `state.routing_table` from `state.lsdb` & revocations (call under `state.mu`).
 void RecomputeRoutingTableLocked(MeshInstanceState &state);
 
-/// Serializes / merges LSAs + revocations JSON (supports both M1 sync JSON and HLD §6.3 LsdbDeltaPayload).
+/// Serializes / merges LSAs + signed revocations JSON. Merging skips records that are malformed or badly signed.
 string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq = 0);
 void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json);
 
@@ -570,7 +574,6 @@ void StopMdnsService(MeshInstanceState &state);
 bool ResolveAndRegisterTunnelPeer(DatabaseInstance &db, MeshInstanceState &state, const string &node_id,
                                   string &target_out, string &err_out);
 bool ResolveAndRegisterMdnsPeer(MeshInstanceState &state, const string &node_id, string &addr_out, string &err_out);
-bool HasAnyLazyDiscovery(const MeshInstanceState &state);
 
 /// Background gossip agent lifecycle (implemented in src/control/gossip_agent.cpp).
 void StartBackgroundGossipAgent(DatabaseInstance &db, MeshInstanceState &state);

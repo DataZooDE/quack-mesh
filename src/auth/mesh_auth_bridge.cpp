@@ -1,9 +1,11 @@
 #include "quack_mesh/mesh_auth_bridge.hpp"
 #include "quack_mesh/auth_bridge_core.hpp"
+#include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_host.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_context.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/settings.hpp"
 
@@ -39,6 +41,14 @@ bool IsMeshRemoteWritesDisabled(DatabaseInstance &db) {
 
 void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const quack_mesh::Envelope &env,
                                const MeshAuthResult &auth) {
+	if (env.kind == quack_mesh::EnvelopeKind::QUERY || env.kind == quack_mesh::EnvelopeKind::WRITE ||
+	    env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
+		// Without this an unknown name makes DuckDB look for similar ones in every attached catalog: that asks other
+		// mesh nodes, and the error message shows names of databases that are not served to the mesh.
+		conn.context->config.user_settings.SetUserSetting(CatalogErrorMaxSchemasSetting::SettingIndex,
+		                                                  Value::UBIGINT(0));
+		CheckRemoteSql(state, conn, env.kind, env.qid, env.sql);
+	}
 	MeshExecutionBinder binder;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
@@ -77,11 +87,6 @@ MeshAuthResult QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanc
 
 	Connection conn(db);
 	InvokeMeshHostConnectionMarker(state, conn);
-	if (state.disable_ssl && !Settings::Get<LockConfigurationSetting>(db)) {
-		// Envelope principal is carried inside an Ed25519-signed mesh envelope rather than plaintext HTTP headers.
-		conn.Query("SET quack_oauth_trust_plaintext = true");
-	}
-
 	auto res = conn.Query(authz_sql);
 	if (res->HasError()) {
 		const string qerr = res->GetError();

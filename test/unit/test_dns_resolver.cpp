@@ -422,14 +422,11 @@ TEST_CASE("CachingDnsResolver clamps positive TTL [5s,300s], caches NXDOMAIN 10s
 	REQUIRE_FALSE(cache.ResolveTxt("_quack-mesh.flaky.mesh.local").found);
 	REQUIRE(fake->txt_calls == 4);
 
-	// Invalidate & Clear
+	// Clear
 	fake->next_host = {true, false, {"10.0.0.2"}, 60, ""};
 	REQUIRE(cache.ResolveHost("hub.mesh.local").found);
 	REQUIRE(fake->host_calls == 3);
-	cache.Invalidate("HUB.mesh.local.");
-	REQUIRE(cache.ResolveHost("hub.mesh.local").found);
-	REQUIRE(fake->host_calls == 4);
 	cache.Clear();
 	REQUIRE(cache.ResolveHost("hub.mesh.local").found);
-	REQUIRE(fake->host_calls == 5);
+	REQUIRE(fake->host_calls == 4);
 }

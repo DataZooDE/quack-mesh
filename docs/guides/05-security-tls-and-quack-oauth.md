@@ -13,7 +13,7 @@
 | **Transport** | Link TLS (`ssl_cert_file`, `ssl_key_file`, `ssl_ca_file`, `disable_ssl := false`) or `quack-tunnel` | Encrypts hop-to-hop traffic and rejects untrusted/rogue server CAs. |
 | **Link Admission** | Per-peer `quack` token (`quack_mesh_check_token`) + AST callback (`quack_mesh_check_authorization`) | Peer credentials may call `FROM mesh_exec('<literal>')` **only** (never ad-hoc SQL) and must satisfy `route[hop-1] == session.id`. |
 | **Envelope & LSDB Integrity** | Ed25519 signatures on envelopes (excluding `hop`/`sig`), LSAs, `key_rotation_sig`, and `RevocationRecord` | Relays cannot tamper with SQL, routes, or `principal`; unsigned/unknown-issuer revocations fail closed. |
-| **Remote SQL Guard** | `CheckRemoteMeshSqlAllowed` + DuckDB AST inspector | Blocks `_quack_mesh.*`, `mesh_tmp` (outside `WRITE_STAGE`), control/secret functions (`mesh_up`, `duckdb_secrets`, `duckdb_settings`, `pragma_*`), external/file readers (`read_text`, `read_csv_auto`, `read_parquet`, `glob`), `current_setting`/`getenv`, and admin statements (`PRAGMA`, `SET`, `ATTACH`, `COPY`). |
+| **Remote SQL Guard** | `CheckRemoteSql` (syntax-tree allowlist on the owner) | Remote SQL may only read or write user tables and views of the default database or `state_catalog`. Files, URLs, internal schemas, other attached databases, unlisted table functions, and control or environment functions are refused with `MESH_AUTHZ_DENIED`. |
 | **User AuthN / AuthZ** | `quack-oauth` (`auth_mode := 'quack_oauth'`) | Delegates to `quack_oauth_authorize_sql(token, sql)` for stateless JWT verification, SQL AST AuthZ, `quack_oauth_policies` evaluation, and unified `quack-oauth` audit sink emission (`audit_table` + DuckDB logger) on every `QUERY`, `WRITE`, `CATALOG`, and `STATS` request. |
 
 ---
@@ -81,6 +81,8 @@ CALL mesh_up(
     auth_mode := 'quack_oauth'
 );
 ```
+
+> **Listeners beyond loopback:** `quack-oauth` refuses to validate tokens (`MESH_AUTHN_FAILED: … bound to a non-loopback host`) while a `quack` listener is bound to anything but loopback, as in the example above. Tokens travel inside the envelope, which is signed but not encrypted, so first protect the link with TLS (section 2) or `quack-tunnel`. Then confirm it once per owner process with `SET GLOBAL quack_oauth_trust_plaintext = true;`. The mesh never sets this for you, because it applies to every `quack-oauth` user in the process.
 
 ### Step 2: Forward the caller's session JWT on the coordinator (`hub`)
 

@@ -26,8 +26,6 @@ set(PURE_SOURCES
     src/core/router.cpp
     src/core/bloom.cpp
     src/core/cost_model.cpp
-    src/core/sql_deparser.cpp
-    src/core/fragment_planner.cpp
     src/core/auth_bridge_core.cpp
     src/core/dns_naming.cpp
     src/core/dns_resolver.cpp
@@ -91,8 +89,6 @@ if(QUACK_MESH_BUILD_TESTS)
             test/unit/test_router.cpp
             test/unit/test_bloom.cpp
             test/unit/test_cost_model.cpp
-            test/unit/test_sql_deparser.cpp
-            test/unit/test_fragment_planner.cpp
             test/unit/test_auth_bridge_core.cpp
             test/unit/test_dns_naming.cpp
             test/unit/test_dns_resolver.cpp

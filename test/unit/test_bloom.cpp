@@ -28,7 +28,7 @@ TEST_CASE("BloomFilter has zero false negatives and deterministic binary seriali
 	const std::vector<uint8_t> blob1 = bf.Serialize();
 	const std::vector<uint8_t> blob2 = bf.Serialize();
 	REQUIRE(blob1 == blob2);
-	REQUIRE(blob1.size() == bf.SerializedSize());
+	REQUIRE(blob1.size() == kBloomHeaderBytes + bf.NumBytes());
 
 	BloomFilter restored;
 	REQUIRE(BloomFilter::Deserialize(blob1, restored, err));
@@ -154,19 +154,4 @@ TEST_CASE("BloomFilter rejects malformed blobs and invalid parameters", "[bloom]
 		}
 		REQUIRE_FALSE(BloomFilter::Deserialize(blob, bad, err));
 	}
-}
-
-TEST_CASE("BloomFilter Merge combines matching filters and rejects mismatched filters", "[bloom][merge]") {
-	BloomFilter a(500, 0.01, 42);
-	BloomFilter b(500, 0.01, 42);
-	BloomFilter diff_seed(500, 0.01, 99);
-
-	a.Add("k1");
-	b.Add("k2");
-
-	std::string err;
-	REQUIRE(a.Merge(b, err));
-	REQUIRE(a.Contains("k1"));
-	REQUIRE(a.Contains("k2"));
-	REQUIRE_FALSE(a.Merge(diff_seed, err));
 }

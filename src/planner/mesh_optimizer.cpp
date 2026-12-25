@@ -1,12 +1,10 @@
 #include "quack_mesh/mesh_optimizer.hpp"
 #include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/expr_serializer.hpp"
-#include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 #include "quack_mesh/mesh_state.hpp"
 #include "quack_mesh/mesh_storage.hpp"
 #include "quack_mesh/router.hpp"
-#include "quack_mesh/sql_deparser.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
@@ -39,7 +37,6 @@
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
-#include "duckdb/planner/filter/expression_filter.hpp"
 #include "duckdb/planner/operator/logical_aggregate.hpp"
 #include "duckdb/planner/operator/logical_comparison_join.hpp"
 #include "duckdb/planner/operator/logical_cteref.hpp"
@@ -59,7 +56,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <unordered_map>
 
 namespace duckdb {
@@ -70,41 +66,6 @@ using Json = nlohmann::json;
 
 inline constexpr idx_t kMaxTopNPushdownLimit = 100000;
 inline constexpr idx_t kMaxTopNPushdownOffset = 100000;
-
-bool IsSignedInt64CompatibleType(const LogicalType &type) {
-	switch (type.id()) {
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-		return true;
-	default:
-		return false;
-	}
-}
-
-bool IsBareIntegerLiteral(const string &sql) {
-	if (sql.empty()) {
-		return false;
-	}
-	for (char c : sql) {
-		if (!std::isdigit(static_cast<unsigned char>(c))) {
-			return false;
-		}
-	}
-	return true;
-}
-
-string SafeGroupBySql(const string &expr_sql) {
-	if (IsBareIntegerLiteral(expr_sql)) {
-		return expr_sql.size() <= 18 ? ("CAST(" + expr_sql + " AS BIGINT)")
-		                             : ("CAST(" + expr_sql + " AS HUGEINT)");
-	}
-	return expr_sql;
-}
 
 // ---------------------------------------------------------------------------
 // W3: Flat Fragment SQL Builder / Flattener (per-optimization-pass side-table)
@@ -264,6 +225,14 @@ FragmentSqlState GetOrFallbackFragmentState(const FragmentSqlMap &sql_map, const
 	return st;
 }
 
+/// State to add ORDER BY to. SQL looks up output aliases before input columns, so the select list may only consist of
+/// columns under their own name: everything but a bare base table is wrapped.
+FragmentSqlState GetOrderByFragmentState(const FragmentSqlMap &sql_map, const MeshFragmentScanBindData &bind,
+                                         const string &alias) {
+	auto st = GetOrFallbackFragmentState(sql_map, bind, alias);
+	return IsBareBaseTableState(st) ? st : WrapFragmentState(st, alias);
+}
+
 void ApplyDistinctToFragmentState(MeshFragmentScanBindData &bind, FragmentSqlMap &sql_map) {
 	auto st = GetOrFallbackFragmentState(sql_map, bind, "__dist");
 	if (st.has_distinct) {
@@ -355,20 +324,13 @@ void MeshSemiJoinCollectFun(DataChunk &args, ExpressionState &state, Vector &res
 				break;
 			}
 			}
-		} else if (key_vec.GetType().InternalType() == PhysicalType::VARCHAR) {
+		} else {
 			auto *ptr = UnifiedVectorFormat::GetData<string_t>(vdata);
 			for (idx_t i = 0; i < count; ++i) {
 				const auto idx = vdata.sel->get_index(i);
 				if (vdata.validity.RowIsValid(idx)) {
 					const auto &s = ptr[idx];
 					sj.str_keys.emplace(s.GetData(), s.GetSize());
-				}
-			}
-		} else {
-			for (idx_t i = 0; i < count; ++i) {
-				Value v = key_vec.GetValue(i);
-				if (!v.IsNull()) {
-					sj.str_keys.insert(v.ToString());
 				}
 			}
 		}
@@ -418,6 +380,24 @@ BindingMap BuildUnionBranchBindingMap(const vector<ColumnBinding> &union_binding
 	}
 	ApplyProjectionChain(bm, projs_top_down);
 	return bm;
+}
+
+/// Renders ORDER BY items for a state from GetOrderByFragmentState (binding map without inlined expressions).
+bool TryRenderOrderItems(const vector<BoundOrderByNode> &orders, const BindingMap &bm, vector<string> &items) {
+	for (const auto &o : orders) {
+		string expr_sql;
+		if (!o.expression || IsVolatileExpression(*o.expression) || !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
+			return false;
+		}
+		string item = expr_sql + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
+		if (o.null_order == OrderByNullType::NULLS_FIRST) {
+			item += " NULLS FIRST";
+		} else if (o.null_order == OrderByNullType::NULLS_LAST) {
+			item += " NULLS LAST";
+		}
+		items.push_back(std::move(item));
+	}
+	return true;
 }
 
 unique_ptr<Expression> RemapColumnBindingsExpr(ClientContext &context, const Expression &expr,
@@ -988,7 +968,6 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		st.from_is_base_table = true;
 
 		std::unordered_set<string> used_names;
-		std::unordered_map<size_t, size_t> col_idx_to_frag_pos;
 		if (projected.empty()) {
 			used_names.insert("__empty");
 			bind->column_names.push_back("__empty");
@@ -997,10 +976,6 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 			st.col_exprs.push_back("TRUE");
 		} else {
 			for (size_t i = 0; i < projected.size(); ++i) {
-				const size_t src_col_idx = proj_ids.empty() ? i : static_cast<size_t>(proj_ids[i]);
-				if (col_idx_to_frag_pos.find(src_col_idx) == col_idx_to_frag_pos.end()) {
-					col_idx_to_frag_pos[src_col_idx] = bind->column_names.size();
-				}
 				const auto cid = projected[i];
 				if (cid == COLUMN_IDENTIFIER_EMPTY) {
 					string out_name = "__empty_" + std::to_string(i);
@@ -1030,136 +1005,18 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				}
 			}
 		}
-		const size_t num_orig_projected = bind->column_names.size();
 
-		vector<string> where_clauses = old_bind.pushed_where_clauses;
-		vector<unique_ptr<Expression>> residual_filters;
-		vector<size_t> residual_col_idxs;
-		if (get.table_filters.HasFilters()) {
-			BindingMap bm;
-			for (size_t i = 0; i < col_ids.size(); ++i) {
-				const auto cid = col_ids[i].GetPrimaryIndex();
-				if (cid < old_bind.column_names.size()) {
-					bm[ColumnBinding(get.table_index, ProjectionIndex(i))] = {
-					    QuoteMeshSqlIdentifier(old_bind.column_names[cid]), old_bind.column_types[cid]};
-				}
-			}
-			for (size_t i = 0; i < col_ids.size(); ++i) {
-				auto tf = get.table_filters.TryGetFilterByColumnIndex(ProjectionIndex(i));
-				if (!tf) {
-					continue;
-				}
-				const auto primary = col_ids[i].GetPrimaryIndex();
-				if (primary >= old_bind.column_names.size()) {
-					continue;
-				}
-				auto col_expr = make_uniq<BoundColumnRefExpression>(
-				    old_bind.column_types[primary], ColumnBinding(get.table_index, ProjectionIndex(i)));
-				auto bound_filter = tf->ToExpression(*col_expr);
-				if (!bound_filter) {
-					continue;
-				}
-				vector<unique_ptr<Expression>> conjuncts;
-				SplitConjunctionAnd(std::move(bound_filter), conjuncts);
-				for (auto &conj : conjuncts) {
-					string clause;
-					if (conj && !IsVolatileExpression(*conj) && !ContainsAggregateState(*conj) &&
-					    TryDeparseBoundExpr(*conj, bm, clause)) {
-						where_clauses.push_back(std::move(clause));
-					} else if (conj) {
-						residual_filters.push_back(std::move(conj));
-						residual_col_idxs.push_back(i);
-					}
-				}
-			}
-		}
-
-		// Ensure any column referenced by a residual table_filter is emitted by the MeshFragmentScan
-		for (size_t col_idx : residual_col_idxs) {
-			if (col_idx_to_frag_pos.find(col_idx) != col_idx_to_frag_pos.end()) {
-				continue;
-			}
-			const auto primary = col_ids[col_idx].GetPrimaryIndex();
-			if (primary >= old_bind.column_names.size()) {
-				continue;
-			}
-			const string &cname = old_bind.column_names[primary];
-			string out_name = cname;
-			if (!used_names.insert(out_name).second) {
-				out_name = "__rf" + std::to_string(bind->column_names.size());
-				while (!used_names.insert(out_name).second) {
-					out_name += "_";
-				}
-			}
-			col_idx_to_frag_pos[col_idx] = bind->column_names.size();
-			bind->column_names.push_back(out_name);
-			bind->column_types.push_back(old_bind.column_types[primary]);
-			st.col_names.push_back(std::move(out_name));
-			st.col_exprs.push_back(QuoteMeshSqlIdentifier(cname));
-		}
-
-		st.where_clauses = std::move(where_clauses);
 		bind->sql = RenderFragmentSql(st);
 
 		quack_mesh::TableStats ts;
 		QueryRemoteTableStats(context, old_bind.remote_node_id, old_bind.schema_name, old_bind.table_name, ts);
 		bind->est_rows = ts.stats_known ? ts.row_count : 1000;
 		bind->est_bytes = ts.stats_known ? ts.bytes : 32000;
-		if (!st.where_clauses.empty() && bind->est_rows > 10) {
-			bind->est_rows = std::max<uint64_t>(bind->est_rows / 5, 1);
-			bind->est_bytes = std::max<uint64_t>(bind->est_bytes / 5, 32);
-		}
 
 		const auto *bind_ptr = bind.get();
 		sql_map[bind_ptr] = std::move(st);
 		const auto old_bindings = get.GetColumnBindings();
-		if (residual_filters.empty()) {
-			op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
-		} else {
-			const bool is_root = (op.get() == &root_op);
-			const auto old_table_index = get.table_index;
-			auto new_get = MakeFragmentGetNoRemap(optimizer, std::move(bind));
-			const auto new_get_bindings = new_get->GetColumnBindings();
-			const auto new_get_types = new_get->types;
-
-			vector<ColumnBinding> src_bindings;
-			vector<ColumnBinding> dst_bindings;
-			vector<LogicalType> dst_types;
-			src_bindings.reserve(col_idx_to_frag_pos.size());
-			dst_bindings.reserve(col_idx_to_frag_pos.size());
-			dst_types.reserve(col_idx_to_frag_pos.size());
-			for (const auto &kv : col_idx_to_frag_pos) {
-				if (kv.second < new_get_bindings.size() && kv.second < new_get_types.size()) {
-					src_bindings.emplace_back(old_table_index, ProjectionIndex(kv.first));
-					dst_bindings.push_back(new_get_bindings[kv.second]);
-					dst_types.push_back(new_get_types[kv.second]);
-				}
-			}
-
-			auto residual_filter = make_uniq<LogicalFilter>();
-			for (auto &rf : residual_filters) {
-				residual_filter->expressions.push_back(
-				    RemapColumnBindingsExpr(context, *rf, src_bindings, dst_bindings, dst_types));
-			}
-			if (new_get_bindings.size() > num_orig_projected) {
-				residual_filter->projection_map.reserve(num_orig_projected);
-				for (size_t p = 0; p < num_orig_projected; ++p) {
-					residual_filter->projection_map.emplace_back(ProjectionIndex(p));
-				}
-			}
-			residual_filter->children.push_back(std::move(new_get));
-			residual_filter->ResolveOperatorTypes();
-			const auto new_filter_bindings = residual_filter->GetColumnBindings();
-			op = std::move(residual_filter);
-			if (!is_root) {
-				ScopedBindingReplacer replacer;
-				replacer.stop_at = op.get();
-				for (size_t i = 0; i < old_bindings.size() && i < new_filter_bindings.size(); ++i) {
-					replacer.replacement_bindings.emplace_back(old_bindings[i], new_filter_bindings[i]);
-				}
-				replacer.VisitOperator(root_op);
-			}
-		}
+		op = MakeFragmentGet(optimizer, std::move(bind), old_bindings, root_op);
 		return;
 	}
 
@@ -1353,7 +1210,7 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 				return;
 			}
 			const string col = "__g" + std::to_string(i);
-			group_sqls.push_back(SafeGroupBySql(gsql));
+			group_sqls.push_back(gsql);
 			out_exprs.push_back(std::move(gsql));
 			out_names.push_back(col);
 			out_types.push_back(agg.groups[i]->GetReturnType());
@@ -1584,28 +1441,10 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 
-		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__ord");
-		const bool can_fuse_ord = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_ord) {
-			st = WrapFragmentState(st, "__ord");
-		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
-
+		auto st = GetOrderByFragmentState(sql_map, child_bind, "__ord");
 		vector<string> ord_items;
-		for (const auto &o : ord.orders) {
-			string expr_sql;
-			if (!o.expression || IsVolatileExpression(*o.expression) ||
-			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
+		if (!TryRenderOrderItems(ord.orders, BuildBindingMapForFragment(child_get, child_bind), ord_items)) {
+			return;
 		}
 		if (!ord_items.empty()) {
 			st.order_by_items = std::move(ord_items);
@@ -1646,29 +1485,10 @@ void CollapseSingleOwnerRecursive(ClientContext &context, Optimizer &optimizer, 
 		auto &child_get = op->children[0]->Cast<LogicalGet>();
 		auto &child_bind = child_get.bind_data->Cast<MeshFragmentScanBindData>();
 
-		auto st = GetOrFallbackFragmentState(sql_map, child_bind, "__topn");
-		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_topn) {
-			st = WrapFragmentState(st, "__topn");
-		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm = BuildBindingMapForFragment(child_get, child_bind, inline_exprs ? &st : nullptr);
-
+		auto st = GetOrderByFragmentState(sql_map, child_bind, "__topn");
 		vector<string> ord_items;
-		ord_items.reserve(topn.orders.size());
-		for (const auto &o : topn.orders) {
-			string expr_sql;
-			if (!o.expression || IsVolatileExpression(*o.expression) ||
-			    !TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
+		if (!TryRenderOrderItems(topn.orders, BuildBindingMapForFragment(child_get, child_bind), ord_items)) {
+			return;
 		}
 
 		st.order_by_items = std::move(ord_items);
@@ -2465,7 +2285,7 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 		vector<string> grp_parts;
 		for (size_t i = 0; i < agg.groups.size(); ++i) {
 			const string &gsql = branch_group_sqls[b][i];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
@@ -2485,7 +2305,7 @@ bool TryPushUnionAllPartialAggregates(ClientContext &context, Optimizer &optimiz
 					dist_expr_sql = "(CASE WHEN (" + branch_filter_sqls[b][i] + ") THEN (" + dist_expr_sql +
 					                ") ELSE CAST(NULL AS " + sp.arg_type.ToString() + ") END)";
 				}
-				grp_parts.push_back(SafeGroupBySql(dist_expr_sql));
+				grp_parts.push_back(dist_expr_sql);
 				out_exprs.push_back(std::move(dist_expr_sql));
 				break;
 			}
@@ -2960,7 +2780,7 @@ bool TryPushMaterializedCtePartialAgg(ClientContext &context, Optimizer &optimiz
 		vector<string> grp_parts;
 		for (size_t k = 0; k < num_dist_groups; ++k) {
 			const string &gsql = branch_dist_group_sqls[b][k];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
@@ -3289,32 +3109,11 @@ bool TryPushUnionAllTopN(ClientContext &context, unique_ptr<LogicalOperator> &op
 			continue;
 		}
 		const auto &bbind = setop.children[b]->Cast<LogicalGet>().bind_data->Cast<MeshFragmentScanBindData>();
-		auto st = GetOrFallbackFragmentState(sql_map, bbind, "__topn");
-		const bool can_fuse_topn = st.order_by_items.empty() && !st.has_limit && !st.has_offset;
-		if (!can_fuse_topn) {
-			st = WrapFragmentState(st, "__topn");
+		branch_states[b] = GetOrderByFragmentState(sql_map, bbind, "__topn");
+		if (!TryRenderOrderItems(topn.orders, BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind),
+		                         branch_ord_items[b])) {
+			return false;
 		}
-		const bool inline_exprs = CanInlineExpressions(st);
-		const BindingMap bm =
-		    BuildUnionBranchBindingMap(union_bindings, mid_projs, bbind, inline_exprs ? &st : nullptr);
-
-		vector<string> ord_items;
-		ord_items.reserve(topn.orders.size());
-		for (const auto &o : topn.orders) {
-			string expr_sql;
-			if (!TryDeparseBoundExpr(*o.expression, bm, expr_sql)) {
-				return false;
-			}
-			string item = SafeGroupBySql(expr_sql) + (o.type == OrderType::ASCENDING ? " ASC" : " DESC");
-			if (o.null_order == OrderByNullType::NULLS_FIRST) {
-				item += " NULLS FIRST";
-			} else if (o.null_order == OrderByNullType::NULLS_LAST) {
-				item += " NULLS LAST";
-			}
-			ord_items.push_back(std::move(item));
-		}
-		branch_states[b] = std::move(st);
-		branch_ord_items[b] = std::move(ord_items);
 	}
 
 	// Push ORDER BY ... LIMIT (limit + offset) (NO OFFSET!) into every remote branch; wrap local branches in LogicalTopN
@@ -3631,7 +3430,7 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			return false;
 		}
 		auto sg = SubstituteProjectionExpr(*agg.groups[i], mid_projs);
-		if (!sg || ContainsAggregateState(*sg)) {
+		if (!sg || IsVolatileExpression(*sg) || ContainsAggregateState(*sg)) {
 			return false;
 		}
 		const bool uses_fact = expr_uses_any(*sg, fact_tables);
@@ -3640,7 +3439,7 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 			return false;
 		}
 		if (uses_fact) {
-			if (IsVolatileExpression(*sg) || !expr_uses_only(*sg, fact_tables)) {
+			if (!expr_uses_only(*sg, fact_tables)) {
 				return false;
 			}
 			for (size_t b = 0; b < num_branches; ++b) {
@@ -3778,12 +3577,12 @@ bool TryPushPartialAggBelowJoin(ClientContext &context, Optimizer &optimizer, un
 		vector<string> grp_parts;
 		for (size_t k = 0; k < fact_join_keys.size(); ++k) {
 			const string &ksql = branch_jk_sqls[b][k];
-			grp_parts.push_back(SafeGroupBySql(ksql));
+			grp_parts.push_back(ksql);
 			out_exprs.push_back(ksql);
 		}
 		for (size_t fg = 0; fg < fact_group_indices.size(); ++fg) {
 			const string &gsql = branch_fg_sqls[b][fg];
-			grp_parts.push_back(SafeGroupBySql(gsql));
+			grp_parts.push_back(gsql);
 			out_exprs.push_back(gsql);
 		}
 		for (size_t i = 0; i < agg_specs.size(); ++i) {
@@ -4022,6 +3821,11 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 	for (size_t i = 0; i < join.conditions.size(); ++i) {
 		const auto &cond = join.conditions[i];
 		if (cond.IsComparison() && cond.GetComparisonType() == ExpressionType::COMPARE_EQUAL) {
+			// ALG-3: keys travel as int64 or as text; any other type does not survive the round trip
+			const auto &key_type = cond.GetRHS().GetReturnType();
+			if (!MeshSemiJoinState::IsSignedInt64Compatible(key_type) && key_type.id() != LogicalTypeId::VARCHAR) {
+				continue;
+			}
 			const auto *lr = unwrap_col_ref(cond.GetLHS());
 			const auto *rr = unwrap_col_ref(cond.GetRHS());
 			if (lr && rr) {
@@ -4136,9 +3940,7 @@ void PlanCrossNodeJoinsRecursive(ClientContext &context, unique_ptr<LogicalOpera
 	sj_state->planned_strategy = planned_strategy;
 	sj_state->mesh_in_list_max = cfg.mesh_in_list_max;
 	sj_state->mesh_inline_limit = cfg.mesh_inline_limit;
-	sj_state->key_type = build_key_expr.GetReturnType();
-	// ALG-3: restrict int64 fast-path to types that fit losslessly in int64_t (avoid UBIGINT/HUGEINT overflow)
-	sj_state->is_integral = IsSignedInt64CompatibleType(build_key_expr.GetReturnType());
+	sj_state->is_integral = MeshSemiJoinState::IsSignedInt64Compatible(build_key_expr.GetReturnType());
 
 	const auto frag_strategy = (planned_strategy == quack_mesh::JoinStrategy::BLOOM_SEMI_JOIN)
 	                               ? quack_mesh::FragmentExecStrategy::BLOOM_SEMI_JOIN

@@ -8,14 +8,13 @@
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/transaction/transaction.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
+#include "quack_mesh/cost_model.hpp"
 #include "quack_mesh/envelope.hpp"
-#include "quack_mesh/fragment_planner.hpp"
 #include "quack_mesh/mesh_state.hpp"
 
 #include <condition_variable>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -250,13 +249,9 @@ struct MeshSemiJoinState {
 	quack_mesh::JoinStrategy planned_strategy = quack_mesh::JoinStrategy::RUNTIME_IN_FILTER;
 	uint64_t mesh_in_list_max = quack_mesh::kDefaultMeshInListMax;
 	uint64_t mesh_inline_limit = quack_mesh::kDefaultMeshInlineLimitBytes;
-	LogicalType key_type = LogicalType::VARCHAR;
 	std::unordered_set<string> str_keys;
 	std::unordered_set<int64_t> int_keys;
 	bool is_integral = false;
-	bool finalized = false;
-	std::optional<string> cached_predicate;
-	string cached_probe_col_sql;
 
 	bool IsEmptyLocked() const {
 		return is_integral ? int_keys.empty() : str_keys.empty();
@@ -286,7 +281,6 @@ struct MeshScanBindData : public TableFunctionData {
 	string schema_hash;
 	vector<string> column_names;
 	vector<LogicalType> column_types;
-	vector<string> pushed_where_clauses;
 };
 
 struct MeshFragmentScanBindData : public TableFunctionData {
@@ -313,7 +307,7 @@ struct MeshParallelUnionScanBindData : public TableFunctionData {
 
 TableFunction MakeMeshParallelUnionScanFunction();
 
-/// Registers the `"mesh"` StorageExtension and multi-node write OptimizerExtension.
+/// Registers the `"mesh"` StorageExtension and the post-bind write check (PlannerExtension).
 void RegisterMeshStorage(ExtensionLoader &loader);
 
 /// Automatically attaches `'mesh:<peer>' AS <peer> (TYPE mesh)` for every non-self, non-revoked peer in links/LSDB.
