@@ -809,6 +809,67 @@ TEST_CASE("FindRouteToNode never uses a node whose public key is revoked", "[mes
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
 
+TEST_CASE("PAIR_HELLO cannot take over a node known from the LSDB under a different key", "[mesh_host][pairing]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	auto inv_res = conn.Query("SELECT token FROM mesh_invite(auto_approve := true, max_uses := 3)");
+	REQUIRE_FALSE(inv_res->HasError());
+	quack_mesh::InviteToken invite;
+	std::string err;
+	REQUIRE(quack_mesh::ParseAndVerifyInviteToken(inv_res->Fetch()->GetValue(0, 0).ToString(), NowEpochMs(), invite,
+	                                              err));
+	auto pair_hello = [&](const std::string &node_id, const TestNodeKey &key) {
+		const nlohmann::json payload = {{"node_id", node_id},
+		                                {"pubkey", key.pub},
+		                                {"advertise_uri", "quack:" + node_id + ":9500"},
+		                                {"token_id", invite.token_id},
+		                                {"secret_nonce", invite.secret_nonce},
+		                                {"reverse_link_token", "rev-" + node_id}};
+		return conn.Query("SELECT status FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::PAIR_HELLO, payload.dump(), "",
+		                                          node_id, {node_id, "hub"}, &key.keys)) +
+		                  ")");
+	};
+	auto require_approved = [&](const std::string &node_id, const TestNodeKey &key) {
+		auto res = pair_hello(node_id, key);
+		INFO("PAIR_HELLO error: " << (res->HasError() ? res->GetError() : ""));
+		REQUIRE_FALSE(res->HasError());
+		REQUIRE(res->Fetch()->GetValue(0, 0).ToString() == "APPROVED");
+	};
+
+	TestNodeKey far_key, evil, rebuilt;
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({MakeSignedLsaJson("far", 1, "[]", far_key)}));
+	REQUIRE(state.lsdb.at("far").pubkey == far_key.pub);
+
+	auto takeover = pair_hello("far", evil);
+	REQUIRE(takeover->HasError());
+	REQUIRE(takeover->GetError().find("MESH_PAIR_CONFLICT") != std::string::npos);
+	REQUIRE(state.links.count("far") == 0);
+	REQUIRE(state.invites.at(invite.token_id).remaining_uses == 3);
+
+	// The real node pairs directly, and again after a lost reply.
+	require_approved("far", far_key);
+	require_approved("far", far_key);
+
+	// A node rebuilt with a new key can pair once its old LSA is past the LSA lifetime.
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_drop('far')")->HasError());
+	REQUIRE(pair_hello("far", rebuilt)->HasError());
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.lsdb.at("far").received_at_ms -= quack_mesh::kDefaultLsaTtlMs + 1;
+	}
+	require_approved("far", rebuilt);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
 TEST_CASE("C1: Owner tx mesh_down() and background reaper release DatabaseInstance without cycle or std::terminate",
           "[mesh_host][tx][c1]") {
 	// (a) Calling CALL mesh_down() closes all active owner txs and immediately releases DatabaseInstance
