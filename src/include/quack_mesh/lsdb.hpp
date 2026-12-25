@@ -85,13 +85,9 @@ struct Lsa {
 	uint64_t epoch = 0;
 	uint64_t seq = 0;
 	std::vector<LsaLink> links;
-	std::vector<RevocationRecord> revocations;
-	std::string catalog_digest;
-	std::string stats_digest;
 	std::string pubkey;
 	std::string prev_pubkey;
 	int64_t received_at_ms = 0;
-	uint64_t rx_seq = 0;
 };
 
 enum class LsaMergeStatus {
