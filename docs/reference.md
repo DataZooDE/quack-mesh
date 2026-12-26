@@ -187,7 +187,7 @@ Manually configures or removes a directed peer link.
 
 ### `mesh_revoke(node_id, reason := 'revoked', force := false)`
 
-Signs a `RevocationRecord`, purges the peer's link/LSA/sessions locally, and propagates the record across the mesh via gossip (next to the LSAs). Any node of the mesh can revoke any other node; receivers verify the issuer's signature only.
+Signs a `RevocationRecord` with the local node's identity key and purges the peer's link/LSA/sessions locally. Because no separate revocation-authority role exists in the current schema, remote peers reject cross-node revocations; operators must run `mesh_revoke` on each node enforcing the revocation. Gossiped revocations are accepted only for valid self-revocations (`issuer_id == revoked_node_id` with non-empty matching `revoked_pubkey`; LSDB-only self-revocations blacklist the key without banning the unpinned `node_id`) and replays signed by the local node.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
@@ -321,7 +321,8 @@ All tables live under `<state_catalog>._quack_mesh` (remote `mesh_exec` queries 
 | `_quack_mesh.invites` | `token_id` | `token_id`, `expires_at`, `reusable`, `remaining_uses`, `ephemeral`, `auto_approve`, `tags` |
 | `_quack_mesh.pending_peers` | `node_id` | `node_id`, `pubkey`, `advertise_uri`, `requested_at`, `status` |
 | `_quack_mesh.revocations` | `revoked_node_id` | `revoked_node_id`, `revoked_pubkey`, `revoked_at`, `reason`, `issuer_id`, `issuer_sig` |
-| `_quack_mesh.lsa` | `node_id` | `node_id`, `epoch`, `seq`, `links_json`, `catalog_digest`, `stats_digest`, `pubkey`, `sig`, `rotation_sig`, `received_at`, `rx_seq` |
+| `_quack_mesh.revoked_pubkeys` | `pubkey` | `pubkey`, `revoked_node_id`, `revoked_at`, `reason`, `issuer_id`, `issuer_sig` |
+| `_quack_mesh.lsa` | `node_id` | `node_id`, `epoch`, `seq`, `links_json`, `catalog_digest`, `stats_digest`, `pubkey`, `prev_pubkey`, `sig`, `rotation_sig`, `received_at`, `rx_seq` |
 | `_quack_mesh.write_log` | `(qid, batch)` | `qid`, `batch` (`0` single-batch or `-1` `WRITE_COMMIT` or `>0` `WRITE_STAGE`), `applied_at`, `rows` |
 | `_quack_mesh.trace_local` | — | `qid`, `attempt`, `hop`, `node_id`, `role`, `peer_in`, `peer_out`, `t0`, `t_first`, `t_end`, `rows`, `bytes`, `snapshot`, `error` |
 | `mesh_tmp` (schema) | — | Owner-side staging schema (`mesh_tmp.q_<qid>`) for multi-batch `WRITE_STAGE` uploads (`> 4 MiB`), GC'd after TTL. |

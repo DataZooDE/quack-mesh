@@ -2149,6 +2149,13 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 		    "MESH_UNKNOWN_NODE: node '%s' is not known in links or LSDB (pass force := true to revoke anyway)",
 		    target_id);
 	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		auto existing_rev = state.revocations.find(target_id);
+		if (existing_rev != state.revocations.end() && !existing_rev->second.empty() && revoked_pubkey.empty()) {
+			revoked_pubkey = existing_rev->second; // monotonic: sign & persist existing known key
+		}
+	}
 
 	quack_mesh::RevocationRecord rev;
 	rev.revoked_node_id = target_id;
@@ -2164,19 +2171,39 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	}
 
 	int64_t revoke_tunnel_id = -1;
+	vector<string> lsas_to_delete;
+	bool should_persist_rev = false;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
-		state.revocations[target_id] = revoked_pubkey;
+		auto existing_rev = state.revocations.find(target_id);
+		const bool already_same_or_stronger =
+		    existing_rev != state.revocations.end() && (!existing_rev->second.empty() || revoked_pubkey.empty());
+		if (!already_same_or_stronger) {
+			state.revocations[target_id] = revoked_pubkey;
+			state.revocation_records.push_back(rev);
+			should_persist_rev = true;
+		}
 		if (!revoked_pubkey.empty()) {
 			state.revoked_pubkeys.insert(revoked_pubkey);
 		}
-		state.revocation_records.push_back(rev);
 		auto lit = state.links.find(target_id);
 		if (lit != state.links.end()) {
 			revoke_tunnel_id = lit->second.tunnel_id;
 			state.links.erase(lit);
 		}
-		state.lsdb.erase(target_id);
+		if (state.lsdb.erase(target_id) > 0) {
+			lsas_to_delete.push_back(target_id);
+		}
+		if (!revoked_pubkey.empty()) {
+			for (auto it = state.lsdb.begin(); it != state.lsdb.end();) {
+				if (it->second.pubkey == revoked_pubkey || it->second.prev_pubkey == revoked_pubkey) {
+					lsas_to_delete.push_back(it->first);
+					it = state.lsdb.erase(it);
+				} else {
+					++it;
+				}
+			}
+		}
 		state.pending_peers.erase(target_id);
 		EvictAuthSessionsLocked(state, target_id);
 		RecomputeRoutingTableLocked(state);
@@ -2186,7 +2213,16 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	}
 	DeletePeerSecrets(context, state, target_id);
 	DeleteLinkRow(*context.db, state, target_id);
-	PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id, rev.issuer_sig);
+	DeleteLsaRow(*context.db, state, target_id);
+	for (const auto &nid : lsas_to_delete) {
+		if (nid != target_id) {
+			DeleteLsaRow(*context.db, state, nid);
+		}
+	}
+	if (should_persist_rev) {
+		PersistRevocationRow(*context.db, state, target_id, revoked_pubkey, now_ms, reason, state.node_id,
+		                     rev.issuer_sig);
+	}
 	EvictTransportPoolPeer(state, target_id);
 	PublishSelfLsa(*context.db, state);
 

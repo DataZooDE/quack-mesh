@@ -36,6 +36,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cctype>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <iomanip>
@@ -161,11 +162,14 @@ bool VerifyKeyRotationChain(const string &node_id, const string &known_pub, cons
 	if (known_pub.empty() || target_pub.empty()) {
 		return false;
 	}
+	if (revoked_pubkeys.count(known_pub) > 0 || revoked_pubkeys.count(target_pub) > 0) {
+		return false;
+	}
 	if (known_pub == target_pub) {
 		return true;
 	}
 	// Fast path: single-step rotation directly from known_pub -> target_pub.
-	if (rec_prev_pub == known_pub && !rec_rot_sig.empty() &&
+	if (rec_prev_pub == known_pub && revoked_pubkeys.count(rec_prev_pub) == 0 && !rec_rot_sig.empty() &&
 	    quack_mesh::VerifyLsaRotation(node_id, target_pub, rec_rot_sig, known_pub)) {
 		return true;
 	}
@@ -197,7 +201,8 @@ bool VerifyKeyRotationChain(const string &node_id, const string &known_pub, cons
 			if (e.prev_pubkey != cur) {
 				continue;
 			}
-			if (revoked_pubkeys.find(e.new_pubkey) != revoked_pubkeys.end()) {
+			if (revoked_pubkeys.find(e.prev_pubkey) != revoked_pubkeys.end() ||
+			    revoked_pubkeys.find(e.new_pubkey) != revoked_pubkeys.end()) {
 				continue;
 			}
 			if (visited.count(e.new_pubkey) != 0) {
@@ -214,6 +219,624 @@ bool VerifyKeyRotationChain(const string &node_id, const string &known_pub, cons
 		}
 	}
 	return false;
+}
+
+inline constexpr size_t kMaxLsdbSyncBatchItems = kMaxLsdbEntries * 4;
+inline constexpr size_t kMaxLsdbSyncJsonBytes = 8 * 1024 * 1024;
+inline constexpr int64_t kMaxRevokedTimestampMs = 4102444800000LL; // 2100-01-01T00:00:00Z
+
+string ResolveRevocationIssuerPubkeyLocked(const MeshInstanceState &state, const quack_mesh::RevocationRecord &rev) {
+	if (rev.issuer_id.empty()) {
+		return {};
+	}
+	if (rev.issuer_id == state.node_id) {
+		return state.identity_pubkey_b64;
+	}
+	if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end() && !lit->second.pubkey.empty()) {
+		return lit->second.pubkey;
+	}
+	if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end() && !lsit->second.pubkey.empty()) {
+		return lsit->second.pubkey;
+	}
+	return {};
+}
+
+/// Authorizes a revocation strictly for:
+///   1) local administrative revocations signed by state.node_id, or
+///   2) self-revocations where issuer_id == revoked_node_id and non-empty revoked_pubkey == issuer_pub.
+/// No parent/admin role exists in the current schema, so arbitrary cross-node revocations are rejected fail-closed.
+bool IsRevocationAuthorizedLocked(const MeshInstanceState &state, const quack_mesh::RevocationRecord &rev,
+                                  const string &issuer_pub) {
+	if (rev.revoked_node_id.empty() || rev.issuer_id.empty() || rev.issuer_sig.empty() || issuer_pub.empty()) {
+		return false;
+	}
+	if (rev.revoked_node_id == state.node_id) {
+		return false;
+	}
+	if (rev.issuer_id == state.node_id) {
+		return true;
+	}
+	if (rev.issuer_id == rev.revoked_node_id) {
+		return !rev.revoked_pubkey.empty() && rev.revoked_pubkey == issuer_pub;
+	}
+	return false;
+}
+
+bool DecodeLsaAdjacencyRefs(const string &links_json, std::unordered_map<string, string> &out) {
+	out.clear();
+	const Json arr = Json::parse(links_json, nullptr, false);
+	if (!arr.is_array() || arr.size() > kMaxLsdbEntries) {
+		return false;
+	}
+	for (const auto &item : arr) {
+		if (!item.is_object()) {
+			return false;
+		}
+		auto pid_it = item.find("peer_id");
+		if (pid_it == item.end() || !pid_it->is_string() || pid_it->get_ref<const string &>().empty()) {
+			return false;
+		}
+		const string &peer_id = pid_it->get_ref<const string &>();
+		auto uri_it = item.find("uri");
+		if (uri_it != item.end() && !uri_it->is_string()) {
+			return false;
+		}
+		auto state_it = item.find("state");
+		if (state_it != item.end()) {
+			if (!state_it->is_string()) {
+				return false;
+			}
+			quack_mesh::LinkState ls;
+			if (!state_it->get_ref<const string &>().empty() &&
+			    !quack_mesh::ParseLinkState(state_it->get_ref<const string &>(), ls)) {
+				return false;
+			}
+		}
+		for (const char *metric_key : {"rtt_ms", "mbps"}) {
+			auto mit = item.find(metric_key);
+			if (mit != item.end()) {
+				if (!mit->is_number()) {
+					return false;
+				}
+				const double val = mit->get<double>();
+				if (!std::isfinite(val) || val < 0.0) {
+					return false;
+				}
+			}
+		}
+		string pubkey;
+		auto pk_it = item.find("pubkey");
+		if (pk_it != item.end()) {
+			if (!pk_it->is_string()) {
+				return false;
+			}
+			pubkey = pk_it->get<string>();
+		}
+		auto [it, inserted] = out.emplace(peer_id, pubkey);
+		if (!inserted) {
+			if (!pubkey.empty() && !it->second.empty() && it->second != pubkey) {
+				return false; // conflicting duplicate link entries in a single signed LSA
+			}
+			if (it->second.empty() && !pubkey.empty()) {
+				it->second = std::move(pubkey);
+			}
+		}
+	}
+	return true;
+}
+
+using VoucherRefMap = std::unordered_map<string, std::unordered_map<string, string>>;
+using VouchersByTarget = std::unordered_map<string, std::unordered_set<string>>;
+
+void RemoveVoucherRefs(const string &voucher_id, VoucherRefMap &voucher_refs, VouchersByTarget &vouchers_by_target) {
+	if (auto old_it = voucher_refs.find(voucher_id); old_it != voucher_refs.end()) {
+		for (const auto &kv : old_it->second) {
+			if (auto vit = vouchers_by_target.find(kv.first); vit != vouchers_by_target.end()) {
+				vit->second.erase(voucher_id);
+				if (vit->second.empty()) {
+					vouchers_by_target.erase(vit);
+				}
+			}
+		}
+		voucher_refs.erase(old_it);
+	}
+}
+
+void ReplaceVoucherRefs(const string &voucher_id, std::unordered_map<string, string> new_refs,
+                        VoucherRefMap &voucher_refs, VouchersByTarget &vouchers_by_target) {
+	RemoveVoucherRefs(voucher_id, voucher_refs, vouchers_by_target);
+	for (const auto &kv : new_refs) {
+		if (kv.first != voucher_id) {
+			vouchers_by_target[kv.first].insert(voucher_id);
+		}
+	}
+	voucher_refs.emplace(voucher_id, std::move(new_refs));
+}
+
+/// Returns true iff an unknown node's LSA is vouched for by trusted peers at hop depth < kDefaultMaxHops.
+/// If ANY trusted voucher supplies a non-empty `pubkey`, empty vouches cannot bypass it, and conflicting
+/// non-empty pubkeys (not compatible via equality or a valid key-rotation chain) fail closed.
+bool IsLsaVouchedByTrustedPeers(const MeshLsaRecord &rec, const VoucherRefMap &voucher_refs,
+                                const VouchersByTarget &vouchers_by_target,
+                                const std::unordered_map<string, size_t> &hop_depth,
+                                const std::unordered_set<string> &revoked_pubkeys, size_t &admitted_depth_out) {
+	auto vit = vouchers_by_target.find(rec.node_id);
+	if (vit == vouchers_by_target.end() || vit->second.empty()) {
+		return false;
+	}
+	bool has_eligible_voucher = false;
+	bool has_pinned_voucher = false;
+	size_t min_depth = std::numeric_limits<size_t>::max();
+	std::unordered_set<string> distinct_pubs;
+	for (const auto &voucher_id : vit->second) {
+		auto dit = hop_depth.find(voucher_id);
+		if (dit == hop_depth.end() || dit->second >= quack_mesh::kDefaultMaxHops) {
+			continue;
+		}
+		auto rit = voucher_refs.find(voucher_id);
+		if (rit == voucher_refs.end()) {
+			continue;
+		}
+		auto tit = rit->second.find(rec.node_id);
+		if (tit == rit->second.end()) {
+			continue;
+		}
+		has_eligible_voucher = true;
+		min_depth = std::min(min_depth, dit->second);
+		if (!tit->second.empty()) {
+			has_pinned_voucher = true;
+			distinct_pubs.insert(tit->second);
+		}
+	}
+	if (!has_eligible_voucher) {
+		return false;
+	}
+	if (has_pinned_voucher) {
+		for (const auto &ref_pub : distinct_pubs) {
+			if (ref_pub == rec.pubkey) {
+				continue;
+			}
+			if (!VerifyKeyRotationChain(rec.node_id, ref_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
+			                            rec.rotation_chain, revoked_pubkeys)) {
+				return false;
+			}
+		}
+	}
+	admitted_depth_out = min_depth + 1;
+	return true;
+}
+
+void PurgeRevokedPubkeyFromLsdbLocked(MeshInstanceState &state, const string &pubkey,
+                                      vector<string> &lsas_to_delete) {
+	if (pubkey.empty()) {
+		return;
+	}
+	for (auto it = state.lsdb.begin(); it != state.lsdb.end();) {
+		if (it->second.pubkey == pubkey || it->second.prev_pubkey == pubkey) {
+			lsas_to_delete.push_back(it->first);
+			it = state.lsdb.erase(it);
+		} else {
+			++it;
+		}
+	}
+}
+
+int64_t ClampRevocationTimestampMs(int64_t ts_ms) {
+	if (ts_ms < 0 || ts_ms > kMaxRevokedTimestampMs) {
+		return NowEpochMs();
+	}
+	return ts_ms;
+}
+
+void ApplySyncRevocationsLocked(MeshInstanceState &state, const Json &revs_arr,
+                                vector<quack_mesh::RevocationRecord> &revs_to_persist,
+                                vector<quack_mesh::RevocationRecord> &pubkeys_to_persist,
+                                vector<string> &links_to_delete, vector<string> &lsas_to_delete) {
+	// Cap Ed25519 signature verifications rather than raw array prefix index so >kMaxLsdbSyncBatchItems
+	// ignored/already-applied/cross-node entries cannot mask a valid revocation later in the array.
+	size_t verifications = 0;
+	for (const auto &r : revs_arr) {
+		if (verifications >= kMaxLsdbSyncBatchItems) {
+			break;
+		}
+		if (!r.is_object() || !r.contains("revoked_node_id") || !r.contains("revoked_pubkey")) {
+			continue;
+		}
+		quack_mesh::RevocationRecord rev;
+		try {
+			rev.revoked_node_id = r["revoked_node_id"].get<string>();
+			rev.revoked_pubkey = r["revoked_pubkey"].get<string>();
+			rev.revoked_at_ms = r.value("revoked_at_ms", NowEpochMs());
+			rev.reason = r.value("reason", string("lsdb_sync"));
+			rev.issuer_id = r.value("issuer_id", string());
+			rev.issuer_sig = r.value("issuer_sig", string());
+		} catch (const Json::exception &) {
+			continue; // wrongly typed field: skip this record only
+		}
+		// Reject extreme timestamps that could fail TIMESTAMP serialization or mismatch after reload.
+		if (rev.revoked_at_ms < 0 || rev.revoked_at_ms > kMaxRevokedTimestampMs) {
+			continue;
+		}
+		const bool is_local_admin = (rev.issuer_id == state.node_id);
+		// Skip cheap O(1) duplicates BEFORE consuming Ed25519 verification budget.
+		if (is_local_admin) {
+			auto existing_rev = state.revocations.find(rev.revoked_node_id);
+			if (existing_rev != state.revocations.end() &&
+			    (!existing_rev->second.empty() || rev.revoked_pubkey.empty())) {
+				continue; // monotonic: already revoked (never downgrade non-empty pubkey to empty)
+			}
+		} else {
+			if (state.revocations.count(rev.revoked_node_id) > 0) {
+				continue;
+			}
+			auto lit_early = state.links.find(rev.revoked_node_id);
+			const bool has_matching_link = (lit_early != state.links.end() && !lit_early->second.pubkey.empty() &&
+			                                lit_early->second.pubkey == rev.revoked_pubkey);
+			if (!has_matching_link && state.revoked_pubkeys.count(rev.revoked_pubkey) > 0) {
+				continue;
+			}
+		}
+		const string issuer_pub = ResolveRevocationIssuerPubkeyLocked(state, rev);
+		if (!IsRevocationAuthorizedLocked(state, rev, issuer_pub)) {
+			continue;
+		}
+		++verifications;
+		if (!quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
+			continue;
+		}
+		auto lit = state.links.find(rev.revoked_node_id);
+		const bool is_pinned_self =
+		    (!is_local_admin && lit != state.links.end() && lit->second.pubkey == issuer_pub);
+
+		if (is_local_admin || is_pinned_self) {
+			auto existing_rev = state.revocations.find(rev.revoked_node_id);
+			if (existing_rev != state.revocations.end() &&
+			    (!existing_rev->second.empty() || rev.revoked_pubkey.empty())) {
+				continue; // monotonic: already revoked (never downgrade non-empty pubkey to empty)
+			}
+			state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+			if (!rev.revoked_pubkey.empty()) {
+				state.revoked_pubkeys.insert(rev.revoked_pubkey);
+			}
+			state.revocation_records.push_back(rev);
+			if (lit != state.links.end()) {
+				links_to_delete.push_back(rev.revoked_node_id);
+				state.links.erase(lit);
+			}
+			if (state.lsdb.erase(rev.revoked_node_id) > 0) {
+				lsas_to_delete.push_back(rev.revoked_node_id);
+			}
+			PurgeRevokedPubkeyFromLsdbLocked(state, rev.revoked_pubkey, lsas_to_delete);
+			for (auto sit = state.auth_sessions.begin(); sit != state.auth_sessions.end();) {
+				if (sit->second.id == rev.revoked_node_id) {
+					sit = state.auth_sessions.erase(sit);
+				} else {
+					++sit;
+				}
+			}
+			revs_to_persist.push_back(std::move(rev));
+		} else {
+			// Unpinned (LSDB-only) self-revocation: permanently blacklist the compromised pubkey in
+			// `_quack_mesh.revoked_pubkeys` without banning an unpinned node_id or touching `_quack_mesh.revocations`.
+			if (state.revoked_pubkeys.count(rev.revoked_pubkey) > 0) {
+				continue;
+			}
+			state.revoked_pubkeys.insert(rev.revoked_pubkey);
+			state.revocation_records.push_back(rev);
+			PurgeRevokedPubkeyFromLsdbLocked(state, rev.revoked_pubkey, lsas_to_delete);
+			pubkeys_to_persist.push_back(std::move(rev));
+		}
+	}
+}
+
+std::unordered_map<string, size_t> ComputeHopDepthsLocked(const MeshInstanceState &state,
+                                                           const VoucherRefMap &voucher_refs) {
+	std::unordered_map<string, size_t> hop_depth;
+	std::queue<string> depth_q;
+	for (const auto &kv : state.links) {
+		if (!kv.second.pubkey.empty() && state.revocations.count(kv.first) == 0 &&
+		    state.revoked_pubkeys.count(kv.second.pubkey) == 0) {
+			hop_depth[kv.first] = 1;
+			depth_q.push(kv.first);
+		}
+	}
+	while (!depth_q.empty()) {
+		const string cur = depth_q.front();
+		depth_q.pop();
+		const size_t d = hop_depth[cur];
+		if (d >= quack_mesh::kDefaultMaxHops) {
+			continue;
+		}
+		auto rit = voucher_refs.find(cur);
+		if (rit == voucher_refs.end()) {
+			continue;
+		}
+		for (const auto &kv : rit->second) {
+			if (state.lsdb.count(kv.first) > 0 && hop_depth.find(kv.first) == hop_depth.end()) {
+				hop_depth[kv.first] = d + 1;
+				depth_q.push(kv.first);
+			}
+		}
+	}
+	return hop_depth;
+}
+
+void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<MeshLsaRecord> &to_persist,
+                         vector<MeshPeerLink> &rotated_links_to_persist) {
+	const int64_t now_ms = NowEpochMs();
+	struct CandidateLsa {
+		MeshLsaRecord rec;
+		std::unordered_map<string, string> refs;
+	};
+	vector<CandidateLsa> candidates;
+	const size_t limit = std::min(lsas_arr.size(), kMaxLsdbSyncBatchItems);
+	candidates.reserve(limit);
+	for (size_t i = 0; i < limit; ++i) {
+		const auto &item = lsas_arr[i];
+		if (!item.is_object() || !item.contains("node_id") || !item.contains("epoch") || !item.contains("seq") ||
+		    !item.contains("pubkey") || !item["epoch"].is_number_integer() || !item["seq"].is_number_integer()) {
+			continue;
+		}
+		CandidateLsa cand;
+		auto &rec = cand.rec;
+		try {
+			rec.node_id = item["node_id"].get<string>();
+			rec.epoch = item["epoch"].get<int64_t>();
+			rec.seq = item["seq"].get<int64_t>();
+			rec.links_json = item.value("links_json", string("[]"));
+			rec.catalog_digest = item.value("catalog_digest", string());
+			rec.stats_digest = item.value("stats_digest", string());
+			rec.pubkey = item["pubkey"].get<string>();
+			rec.prev_pubkey = item.value("prev_pubkey", string());
+			rec.sig = item.value("sig", string());
+			rec.rotation_sig = item.value("rotation_sig", string());
+			if (item.contains("rotation_chain")) {
+				rec.rotation_chain = DecodeRotationChain(item["rotation_chain"]);
+			}
+		} catch (const Json::exception &) {
+			continue; // wrongly typed field: skip this record only
+		}
+		if (rec.node_id.empty() || rec.node_id == state.node_id || rec.sig.empty() ||
+		    state.revocations.find(rec.node_id) != state.revocations.end() ||
+		    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end() ||
+		    (!rec.prev_pubkey.empty() && state.revoked_pubkeys.find(rec.prev_pubkey) != state.revoked_pubkeys.end())) {
+			continue;
+		}
+		// Reject stale updates for already-known LSDB entries BEFORE JSON link decoding and Ed25519 verification.
+		if (auto cur_it = state.lsdb.find(rec.node_id); cur_it != state.lsdb.end()) {
+			if (rec.epoch < cur_it->second.epoch ||
+			    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
+				continue;
+			}
+		}
+		// The signature covers `links_json` as an opaque string, so validate & decode it in one pass here.
+		if (!DecodeLsaAdjacencyRefs(rec.links_json, cand.refs)) {
+			continue;
+		}
+		if (!quack_mesh::VerifyLsaFields(rec.node_id, rec.epoch, rec.seq, rec.links_json, rec.catalog_digest,
+		                                 rec.stats_digest, rec.pubkey, rec.prev_pubkey, rec.sig, rec.pubkey)) {
+			continue;
+		}
+		candidates.push_back(std::move(cand));
+	}
+
+	// Sort ascending by (epoch, seq) so multi-step updates for the same node apply in order.
+	std::sort(candidates.begin(), candidates.end(), [](const CandidateLsa &a, const CandidateLsa &b) {
+		if (a.rec.epoch != b.rec.epoch) {
+			return a.rec.epoch < b.rec.epoch;
+		}
+		if (a.rec.seq != b.rec.seq) {
+			return a.rec.seq < b.rec.seq;
+		}
+		return a.rec.node_id < b.rec.node_id;
+	});
+
+	// Seed voucher refs from existing non-revoked remote LSDB entries (exclude self so unpinned links cannot vouch).
+	VoucherRefMap voucher_refs;
+	VouchersByTarget vouchers_by_target;
+	for (const auto &kv : state.lsdb) {
+		if (kv.first == state.node_id || state.revocations.count(kv.first) > 0 ||
+		    state.revoked_pubkeys.count(kv.second.pubkey) > 0 ||
+		    (!kv.second.prev_pubkey.empty() && state.revoked_pubkeys.count(kv.second.prev_pubkey) > 0)) {
+			continue;
+		}
+		std::unordered_map<string, string> refs;
+		if (DecodeLsaAdjacencyRefs(kv.second.links_json, refs)) {
+			ReplaceVoucherRefs(kv.first, std::move(refs), voucher_refs, vouchers_by_target);
+		}
+	}
+
+	auto accept_known = [&](CandidateLsa &cand) -> bool {
+		auto &rec = cand.rec;
+		auto cur_it = state.lsdb.find(rec.node_id);
+		auto lit = state.links.find(rec.node_id);
+		const bool has_pinned_link = (lit != state.links.end() && !lit->second.pubkey.empty());
+		if (cur_it == state.lsdb.end() && !has_pinned_link) {
+			return false;
+		}
+		if (cur_it != state.lsdb.end()) {
+			if (rec.epoch < cur_it->second.epoch ||
+			    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
+				return false;
+			}
+		}
+		string known_pub;
+		if (has_pinned_link) {
+			known_pub = lit->second.pubkey;
+		} else if (cur_it != state.lsdb.end() && !cur_it->second.pubkey.empty()) {
+			known_pub = cur_it->second.pubkey;
+		}
+		if (!known_pub.empty() && rec.pubkey != known_pub) {
+			if (!VerifyKeyRotationChain(rec.node_id, known_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
+			                            rec.rotation_chain, state.revoked_pubkeys)) {
+				return false;
+			}
+			if (has_pinned_link) {
+				lit->second.prev_pubkey = known_pub;
+				lit->second.pubkey = rec.pubkey;
+				rotated_links_to_persist.push_back(lit->second);
+			}
+		}
+		rec.received_at_ms = now_ms;
+		rec.rx_seq = state.next_rx_seq++;
+		state.lsdb[rec.node_id] = rec;
+		ReplaceVoucherRefs(rec.node_id, std::move(cand.refs), voucher_refs, vouchers_by_target);
+		to_persist.push_back(rec);
+		return true;
+	};
+
+	// Pass 1: Admit updates for directly pinned links and already-known LSDB entries first,
+	// so voucher_refs reflects each known peer's latest signed adjacency before admitting newcomers.
+	vector<bool> handled(candidates.size(), false);
+	std::unordered_map<string, vector<size_t>> pending_by_node;
+	for (size_t i = 0; i < candidates.size(); ++i) {
+		const auto &nid = candidates[i].rec.node_id;
+		auto lit = state.links.find(nid);
+		const bool is_known = (lit != state.links.end() && !lit->second.pubkey.empty()) || state.lsdb.count(nid) > 0;
+		if (is_known) {
+			handled[i] = true;
+			accept_known(candidates[i]);
+		} else {
+			pending_by_node[nid].push_back(i);
+		}
+	}
+
+	// Compute BFS hop depths from pinned direct links (bounded by kDefaultMaxHops).
+	std::unordered_map<string, size_t> hop_depth = ComputeHopDepthsLocked(state, voucher_refs);
+
+	// Pass 2: Stage tentative BFS admissions (bounded by kDefaultMaxHops, relaxing hop_depth on shorter paths),
+	// then run a final fixed-point conflict & reachability rollback so late-discovered conflicting vouchers
+	// always fail closed before anything is committed or persisted.
+	std::queue<string> work_q;
+	std::unordered_set<string> in_queue;
+	std::unordered_set<string> tentative_nodes;
+	auto enqueue_target = [&](const string &target_id) {
+		if (pending_by_node.count(target_id) > 0 && in_queue.insert(target_id).second) {
+			work_q.push(target_id);
+		}
+	};
+	auto relax_depth_from = [&](const string &root_id) {
+		std::queue<string> rq;
+		rq.push(root_id);
+		while (!rq.empty()) {
+			const string cur = rq.front();
+			rq.pop();
+			auto cdit = hop_depth.find(cur);
+			if (cdit == hop_depth.end() || cdit->second >= quack_mesh::kDefaultMaxHops) {
+				continue;
+			}
+			auto rit = voucher_refs.find(cur);
+			if (rit == voucher_refs.end()) {
+				continue;
+			}
+			const size_t next_d = cdit->second + 1;
+			for (const auto &edge : rit->second) {
+				if (state.lsdb.count(edge.first) > 0) {
+					auto dit = hop_depth.find(edge.first);
+					if (dit == hop_depth.end() || next_d < dit->second) {
+						hop_depth[edge.first] = next_d;
+						rq.push(edge.first);
+					}
+				}
+				enqueue_target(edge.first);
+			}
+		}
+	};
+	for (const auto &kv : hop_depth) {
+		if (kv.second >= quack_mesh::kDefaultMaxHops) {
+			continue;
+		}
+		auto rit = voucher_refs.find(kv.first);
+		if (rit == voucher_refs.end()) {
+			continue;
+		}
+		for (const auto &edge : rit->second) {
+			enqueue_target(edge.first);
+		}
+	}
+
+	while (!work_q.empty()) {
+		const string nid = work_q.front();
+		work_q.pop();
+		in_queue.erase(nid);
+		auto pit = pending_by_node.find(nid);
+		if (pit == pending_by_node.end()) {
+			continue;
+		}
+		bool admitted_or_updated = false;
+		for (size_t idx : pit->second) {
+			if (handled[idx]) {
+				continue;
+			}
+			auto &cand = candidates[idx];
+			if (state.lsdb.count(nid) > 0) {
+				handled[idx] = true;
+				auto cur_it = state.lsdb.find(nid);
+				if (cand.rec.epoch < cur_it->second.epoch ||
+				    (cand.rec.epoch == cur_it->second.epoch && cand.rec.seq <= cur_it->second.seq)) {
+					continue;
+				}
+				if (cand.rec.pubkey != cur_it->second.pubkey &&
+				    !VerifyKeyRotationChain(nid, cur_it->second.pubkey, cand.rec.pubkey, cand.rec.prev_pubkey,
+				                            cand.rec.rotation_sig, cand.rec.rotation_chain, state.revoked_pubkeys)) {
+					continue;
+				}
+				cand.rec.received_at_ms = now_ms;
+				state.lsdb[nid] = cand.rec;
+				ReplaceVoucherRefs(nid, std::move(cand.refs), voucher_refs, vouchers_by_target);
+				admitted_or_updated = true;
+				continue;
+			}
+			if (state.lsdb.size() >= kMaxLsdbEntries) {
+				break;
+			}
+			size_t admitted_depth = 0;
+			if (!IsLsaVouchedByTrustedPeers(cand.rec, voucher_refs, vouchers_by_target, hop_depth,
+			                                state.revoked_pubkeys, admitted_depth)) {
+				continue;
+			}
+			handled[idx] = true;
+			cand.rec.received_at_ms = now_ms;
+			state.lsdb[nid] = cand.rec;
+			tentative_nodes.insert(nid);
+			hop_depth[nid] = admitted_depth;
+			ReplaceVoucherRefs(nid, std::move(cand.refs), voucher_refs, vouchers_by_target);
+			admitted_or_updated = true;
+		}
+		if (admitted_or_updated) {
+			relax_depth_from(nid);
+		}
+	}
+
+	// Final fixed-point conflict & reachability rollback for tentative admissions.
+	// Recompute hop depths from pinned direct links on each pass so disconnected tentative cycles
+	// (e.g., X <-> Y whose sole upstream voucher rolled back) can never keep each other alive.
+	bool rolled_back = true;
+	while (rolled_back) {
+		rolled_back = false;
+		hop_depth = ComputeHopDepthsLocked(state, voucher_refs);
+		for (auto it = tentative_nodes.begin(); it != tentative_nodes.end();) {
+			const string nid = *it;
+			size_t check_depth = 0;
+			if (hop_depth.find(nid) == hop_depth.end() ||
+			    !IsLsaVouchedByTrustedPeers(state.lsdb.at(nid), voucher_refs, vouchers_by_target, hop_depth,
+			                                state.revoked_pubkeys, check_depth)) {
+				RemoveVoucherRefs(nid, voucher_refs, vouchers_by_target);
+				state.lsdb.erase(nid);
+				it = tentative_nodes.erase(it);
+				rolled_back = true;
+			} else {
+				++it;
+			}
+		}
+	}
+
+	// Commit surviving tentative admissions with monotonic rx_seq and enqueue persistence.
+	for (const auto &nid : tentative_nodes) {
+		auto &rec = state.lsdb.at(nid);
+		rec.rx_seq = state.next_rx_seq++;
+		to_persist.push_back(rec);
+	}
 }
 
 bool TableHasColumn(DatabaseInstance &db, const string &catalog_name, const string &table_name,
@@ -508,10 +1131,20 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	                 "issuer_sig VARCHAR NOT NULL)");
 
 	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "revoked_pubkeys") +
+	                 " (pubkey VARCHAR PRIMARY KEY, revoked_node_id VARCHAR NOT NULL, "
+	                 "revoked_at TIMESTAMP NOT NULL, reason VARCHAR NOT NULL, issuer_id VARCHAR NOT NULL, "
+	                 "issuer_sig VARCHAR NOT NULL)");
+
+	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "lsa") +
 	                 " (node_id VARCHAR PRIMARY KEY, epoch BIGINT NOT NULL, seq BIGINT NOT NULL, "
 	                 "links_json VARCHAR NOT NULL, catalog_digest VARCHAR NOT NULL, stats_digest VARCHAR NOT NULL, "
-	                 "pubkey VARCHAR NOT NULL, sig VARCHAR DEFAULT '', received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	                 "pubkey VARCHAR NOT NULL, prev_pubkey VARCHAR DEFAULT '', sig VARCHAR DEFAULT '', "
+	                 "received_at TIMESTAMP NOT NULL, rx_seq BIGINT NOT NULL)");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
+	                 " ADD COLUMN IF NOT EXISTS prev_pubkey VARCHAR DEFAULT ''");
 	ExecWriteSql(db, state,
 	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
 	                 " ADD COLUMN IF NOT EXISTS sig VARCHAR DEFAULT ''");
@@ -822,11 +1455,26 @@ void PersistRevocationRow(DatabaseInstance &db, MeshInstanceState &state, const 
                           const string &revoked_pubkey, int64_t revoked_at_ms, const string &reason,
                           const string &issuer_id, const string &issuer_sig) {
 	const string tbl = QualifiedMeshTable(state, "revocations");
+	const int64_t safe_ts = ClampRevocationTimestampMs(revoked_at_ms);
 	const string sql = StringUtil::Format(
 	    "INSERT OR REPLACE INTO %s "
 	    "(revoked_node_id, revoked_pubkey, revoked_at, reason, issuer_id, issuer_sig) "
 	    "VALUES (%s, %s, TIMESTAMP %s, %s, %s, %s)",
-	    tbl, SqlQuote(revoked_node_id), SqlQuote(revoked_pubkey), SqlQuote(FormatEpochMsUtc(revoked_at_ms)),
+	    tbl, SqlQuote(revoked_node_id), SqlQuote(revoked_pubkey), SqlQuote(FormatEpochMsUtc(safe_ts)),
+	    SqlQuote(reason), SqlQuote(issuer_id), SqlQuote(issuer_sig));
+	ExecWriteSql(db, state, sql);
+}
+
+void PersistRevokedPubkeyRow(DatabaseInstance &db, MeshInstanceState &state, const string &pubkey,
+                             const string &revoked_node_id, int64_t revoked_at_ms, const string &reason,
+                             const string &issuer_id, const string &issuer_sig) {
+	const string tbl = QualifiedMeshTable(state, "revoked_pubkeys");
+	const int64_t safe_ts = ClampRevocationTimestampMs(revoked_at_ms);
+	const string sql = StringUtil::Format(
+	    "INSERT OR REPLACE INTO %s "
+	    "(pubkey, revoked_node_id, revoked_at, reason, issuer_id, issuer_sig) "
+	    "VALUES (%s, %s, TIMESTAMP %s, %s, %s, %s)",
+	    tbl, SqlQuote(pubkey), SqlQuote(revoked_node_id), SqlQuote(FormatEpochMsUtc(safe_ts)),
 	    SqlQuote(reason), SqlQuote(issuer_id), SqlQuote(issuer_sig));
 	ExecWriteSql(db, state, sql);
 }
@@ -836,20 +1484,20 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 	const string rot_chain_sql = SqlQuote(EncodeRotationChain(lsa.rotation_chain).dump());
 	const string sql = StringUtil::Format(
 	    "INSERT INTO %s "
-	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, sig, rotation_sig, "
+	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, prev_pubkey, sig, rotation_sig, "
 	    "rotation_chain_json, received_at, rx_seq) "
-	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
 	    "ON CONFLICT (node_id) DO UPDATE SET "
 	    "epoch = excluded.epoch, seq = excluded.seq, links_json = excluded.links_json, "
 	    "catalog_digest = excluded.catalog_digest, stats_digest = excluded.stats_digest, "
-	    "pubkey = excluded.pubkey, sig = excluded.sig, rotation_sig = excluded.rotation_sig, "
-	    "rotation_chain_json = excluded.rotation_chain_json, "
+	    "pubkey = excluded.pubkey, prev_pubkey = excluded.prev_pubkey, sig = excluded.sig, "
+	    "rotation_sig = excluded.rotation_sig, rotation_chain_json = excluded.rotation_chain_json, "
 	    "received_at = excluded.received_at, rx_seq = excluded.rx_seq "
 	    "WHERE excluded.epoch > %s.epoch OR (excluded.epoch = %s.epoch AND excluded.seq > %s.seq)",
 	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
 	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
-	    SqlQuote(lsa.sig), SqlQuote(lsa.rotation_sig), rot_chain_sql, SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)),
-	    static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
+	    SqlQuote(lsa.prev_pubkey), SqlQuote(lsa.sig), SqlQuote(lsa.rotation_sig), rot_chain_sql,
+	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
 	ExecWriteSql(db, state, sql);
 }
 
@@ -1056,11 +1704,62 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rev.reason = chunk->GetValue(3, r).ToString();
 			rev.issuer_id = chunk->GetValue(4, r).ToString();
 			rev.issuer_sig = chunk->GetValue(5, r).ToString();
-			l_revocations[rev.revoked_node_id] = rev.revoked_pubkey;
-			if (!rev.revoked_pubkey.empty()) {
-				l_revoked_pubkeys.insert(rev.revoked_pubkey);
+			if (rev.revoked_node_id.empty() || rev.revoked_node_id == l_node_id || rev.issuer_id.empty() ||
+			    rev.issuer_sig.empty()) {
+				continue;
 			}
-			l_revocation_records.push_back(std::move(rev));
+			if (rev.issuer_id == l_node_id) {
+				auto existing_rev = l_revocations.find(rev.revoked_node_id);
+				if (existing_rev == l_revocations.end() ||
+				    (existing_rev->second.empty() && !rev.revoked_pubkey.empty())) {
+					l_revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+				}
+				if (!rev.revoked_pubkey.empty()) {
+					l_revoked_pubkeys.insert(rev.revoked_pubkey);
+				}
+				l_revocation_records.push_back(std::move(rev));
+			} else if (rev.issuer_id == rev.revoked_node_id && !rev.revoked_pubkey.empty() &&
+			           quack_mesh::VerifyRevocationSignature(rev, rev.revoked_pubkey)) {
+				// `_quack_mesh.revocations` stores only pinned self-revocations (both node_id + pubkey ban).
+				auto existing_rev = l_revocations.find(rev.revoked_node_id);
+				if (existing_rev == l_revocations.end() || existing_rev->second.empty()) {
+					l_revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+				}
+				l_revoked_pubkeys.insert(rev.revoked_pubkey);
+				l_revocation_records.push_back(std::move(rev));
+			}
+		}
+	}
+
+	// Restore unpinned (LSDB-only) key-only tombstones strictly into l_revoked_pubkeys (never banning node_id).
+	auto rpk_tbl_check = ExecReadSql(
+	    db, StringUtil::Format("SELECT count(*) FROM information_schema.tables "
+	                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' "
+	                           "AND table_name = 'revoked_pubkeys'",
+	                           SqlQuote(state.state_catalog)));
+	auto rpk_tbl_chunk = rpk_tbl_check->Fetch();
+	if (rpk_tbl_chunk && rpk_tbl_chunk->size() > 0 && rpk_tbl_chunk->GetValue(0, 0).GetValue<int64_t>() > 0) {
+		auto rpk_res = ExecReadSql(db, "SELECT pubkey, revoked_node_id, epoch_ms(revoked_at), reason, issuer_id, "
+		                               "issuer_sig FROM " +
+		                                   QualifiedMeshTable(state, "revoked_pubkeys"));
+		while (auto chunk = rpk_res->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				quack_mesh::RevocationRecord rev;
+				rev.revoked_pubkey = chunk->GetValue(0, r).ToString();
+				rev.revoked_node_id = chunk->GetValue(1, r).ToString();
+				rev.revoked_at_ms = chunk->GetValue(2, r).GetValue<int64_t>();
+				rev.reason = chunk->GetValue(3, r).ToString();
+				rev.issuer_id = chunk->GetValue(4, r).ToString();
+				rev.issuer_sig = chunk->GetValue(5, r).ToString();
+				if (rev.revoked_pubkey.empty() || rev.revoked_node_id.empty() || rev.revoked_node_id == l_node_id ||
+				    rev.issuer_id != rev.revoked_node_id || rev.issuer_sig.empty()) {
+					continue;
+				}
+				if (quack_mesh::VerifyRevocationSignature(rev, rev.revoked_pubkey)) {
+					l_revoked_pubkeys.insert(rev.revoked_pubkey);
+					l_revocation_records.push_back(std::move(rev));
+				}
+			}
 		}
 	}
 
@@ -1068,10 +1767,12 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	int64_t l_lsa_seq = 0;
 	int64_t max_rx = 0;
 	const bool lsa_has_rot_chain = TableHasColumn(db, state.state_catalog, "lsa", "rotation_chain_json");
+	const bool lsa_has_prev_pubkey = TableHasColumn(db, state.state_catalog, "lsa", "prev_pubkey");
 	auto lsa_res = ExecReadSql(
 	    db, string("SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, COALESCE(sig, ''), "
 	               "COALESCE(rotation_sig, ''), epoch_ms(received_at), rx_seq, ") +
-	            (lsa_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + " FROM " +
+	            (lsa_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + ", " +
+	            (lsa_has_prev_pubkey ? "COALESCE(prev_pubkey, '')" : "''") + " FROM " +
 	            QualifiedMeshTable(state, "lsa") + " ORDER BY node_id = " + SqlQuote(l_node_id) +
 	            " DESC, received_at DESC LIMIT " + std::to_string(kMaxLsdbEntries));
 	while (auto chunk = lsa_res->Fetch()) {
@@ -1090,9 +1791,14 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.rx_seq = chunk->GetValue(10, r).GetValue<int64_t>();
 			rec.rotation_chain =
 			    DecodeRotationChain(Json::parse(chunk->GetValue(11, r).ToString(), nullptr, false));
+			rec.prev_pubkey = chunk->GetValue(12, r).ToString();
 			max_rx = std::max(max_rx, rec.rx_seq);
 			if (rec.node_id == l_node_id) {
 				l_lsa_seq = std::max(l_lsa_seq, rec.seq);
+			}
+			if (l_revocations.count(rec.node_id) > 0 || l_revoked_pubkeys.count(rec.pubkey) > 0 ||
+			    (!rec.prev_pubkey.empty() && l_revoked_pubkeys.count(rec.prev_pubkey) > 0)) {
+				continue;
 			}
 			l_lsdb[rec.node_id] = std::move(rec);
 		}
@@ -1188,31 +1894,21 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 	const int64_t now_ms = NowEpochMs();
 	quack_mesh::Lsdb rebuilt;
-	for (const auto &rev : state.revocation_records) {
-		string err;
-		string issuer_pub;
-		if (rev.issuer_id == state.node_id) {
-			issuer_pub = state.identity_pubkey_b64;
-		} else {
-			auto lit = state.links.find(rev.issuer_id);
-			if (lit != state.links.end()) {
-				issuer_pub = lit->second.pubkey;
-			} else {
-				auto lsit = state.lsdb.find(rev.issuer_id);
-				if (lsit != state.lsdb.end()) {
-					issuer_pub = lsit->second.pubkey;
-				}
-			}
-		}
-		if (!issuer_pub.empty() && !rev.issuer_sig.empty()) {
-			rebuilt.RecordRevocation(rev, issuer_pub, err);
-		}
+	// Apply authoritative verified revocation maps directly:
+	//   - state.revocations holds node_id bans (local admin + pinned self-revocations)
+	//   - state.revoked_pubkeys holds pubkey-only tombstones (surviving key rotation & LSDB-only self-revocations)
+	for (const auto &kv : state.revocations) {
+		rebuilt.RecordTrustedRevocation(kv.first, kv.second);
+	}
+	for (const auto &pk : state.revoked_pubkeys) {
+		rebuilt.RecordTrustedRevocation("", pk);
 	}
 
 	for (const auto &kv : state.lsdb) {
 		const auto &rec = kv.second;
 		if (state.revocations.find(rec.node_id) != state.revocations.end() ||
-		    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
+		    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end() ||
+		    (!rec.prev_pubkey.empty() && state.revoked_pubkeys.find(rec.prev_pubkey) != state.revoked_pubkeys.end())) {
 			continue;
 		}
 		quack_mesh::Lsa lsa;
@@ -1347,7 +2043,7 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 }
 
 void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const string &sync_json) {
-	if (sync_json.empty()) {
+	if (sync_json.empty() || sync_json.size() > kMaxLsdbSyncJsonBytes) {
 		return;
 	}
 	Json root = Json::parse(sync_json, nullptr, false);
@@ -1358,148 +2054,35 @@ void MergeLsdbSyncJson(DatabaseInstance &db, MeshInstanceState &state, const str
 	vector<MeshLsaRecord> to_persist;
 	vector<MeshPeerLink> rotated_links_to_persist;
 	vector<quack_mesh::RevocationRecord> revs_to_persist;
+	vector<quack_mesh::RevocationRecord> pubkeys_to_persist;
+	vector<string> links_to_delete;
+	vector<string> lsas_to_delete;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
-		auto revs_it = root.find("revocations");
-		if (revs_it != root.end() && revs_it->is_array()) {
-			for (const auto &r : *revs_it) {
-				if (!r.is_object() || !r.contains("revoked_node_id") || !r.contains("revoked_pubkey")) {
-					continue;
-				}
-				quack_mesh::RevocationRecord rev;
-				try {
-					rev.revoked_node_id = r["revoked_node_id"].get<string>();
-					rev.revoked_pubkey = r["revoked_pubkey"].get<string>();
-					rev.revoked_at_ms = r.value("revoked_at_ms", NowEpochMs());
-					rev.reason = r.value("reason", string("lsdb_sync"));
-					rev.issuer_id = r.value("issuer_id", string());
-					rev.issuer_sig = r.value("issuer_sig", string());
-				} catch (const Json::exception &) {
-					continue; // wrongly typed field: skip this record only
-				}
-
-				if (!rev.revoked_node_id.empty() &&
-				    state.revocations.find(rev.revoked_node_id) == state.revocations.end()) {
-					// [CRIT-08] Fail closed: require non-empty issuer_id, issuer_sig, known issuer_pub, and valid sig.
-					if (rev.issuer_id.empty() || rev.issuer_sig.empty()) {
-						continue;
-					}
-					string issuer_pub;
-					if (rev.issuer_id == state.node_id) {
-						issuer_pub = state.identity_pubkey_b64;
-					} else if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end()) {
-						issuer_pub = lit->second.pubkey;
-					} else if (auto lsit = state.lsdb.find(rev.issuer_id); lsit != state.lsdb.end()) {
-						issuer_pub = lsit->second.pubkey;
-					}
-					if (issuer_pub.empty() || !quack_mesh::VerifyRevocationSignature(rev, issuer_pub)) {
-						continue;
-					}
-					state.revocations[rev.revoked_node_id] = rev.revoked_pubkey;
-					if (!rev.revoked_pubkey.empty()) {
-						state.revoked_pubkeys.insert(rev.revoked_pubkey);
-					}
-					state.revocation_records.push_back(rev);
-					state.links.erase(rev.revoked_node_id);
-					state.lsdb.erase(rev.revoked_node_id);
-					for (auto sit = state.auth_sessions.begin(); sit != state.auth_sessions.end();) {
-						if (sit->second.id == rev.revoked_node_id) {
-							sit = state.auth_sessions.erase(sit);
-						} else {
-							++sit;
-						}
-					}
-					revs_to_persist.push_back(std::move(rev));
-				}
-			}
+		if (auto revs_it = root.find("revocations"); revs_it != root.end() && revs_it->is_array()) {
+			ApplySyncRevocationsLocked(state, *revs_it, revs_to_persist, pubkeys_to_persist, links_to_delete,
+			                           lsas_to_delete);
 		}
-
-		auto lsas_it = root.find("lsas");
-		if (lsas_it != root.end() && lsas_it->is_array()) {
-			const int64_t now_ms = NowEpochMs();
-			for (const auto &item : *lsas_it) {
-				if (!item.is_object() || !item.contains("node_id") || !item.contains("epoch") ||
-				    !item.contains("seq") || !item.contains("pubkey") || !item["epoch"].is_number_integer() ||
-				    !item["seq"].is_number_integer()) {
-					continue;
-				}
-				MeshLsaRecord rec;
-				try {
-					rec.node_id = item["node_id"].get<string>();
-					rec.epoch = item["epoch"].get<int64_t>();
-					rec.seq = item["seq"].get<int64_t>();
-					rec.links_json = item.value("links_json", string("[]"));
-					rec.catalog_digest = item.value("catalog_digest", string());
-					rec.stats_digest = item.value("stats_digest", string());
-					rec.pubkey = item["pubkey"].get<string>();
-					rec.prev_pubkey = item.value("prev_pubkey", string());
-					rec.sig = item.value("sig", string());
-					rec.rotation_sig = item.value("rotation_sig", string());
-					if (item.contains("rotation_chain")) {
-						rec.rotation_chain = DecodeRotationChain(item["rotation_chain"]);
-					}
-				} catch (const Json::exception &) {
-					continue; // wrongly typed field: skip this record only
-				}
-				if (rec.node_id.empty() || rec.node_id == state.node_id || rec.sig.empty() ||
-				    state.revocations.find(rec.node_id) != state.revocations.end() ||
-				    state.revoked_pubkeys.find(rec.pubkey) != state.revoked_pubkeys.end()) {
-					continue;
-				}
-				auto cur_it = state.lsdb.find(rec.node_id);
-				auto lit = state.links.find(rec.node_id);
-				if (cur_it != state.lsdb.end()) {
-					if (rec.epoch < cur_it->second.epoch ||
-					    (rec.epoch == cur_it->second.epoch && rec.seq <= cur_it->second.seq)) {
-						continue;
-					}
-				} else if (lit == state.links.end() && state.lsdb.size() >= kMaxLsdbEntries) {
-					continue;
-				}
-				// The signature covers `links_json` as an opaque string, so its content is checked here, before it
-				// is stored and gossiped on.
-				vector<quack_mesh::LsaLink> links;
-				if (!quack_mesh::DecodeLsaLinksJson(rec.links_json, links) || links.size() > kMaxLsdbEntries) {
-					continue;
-				}
-				// [CRIT-07 / BUG-9] Verify LSA signature against rec.pubkey; if pubkey changed from known_pub,
-				// require either a direct rotation_sig from known_pub OR a cryptographically verified
-				// rotation_chain from known_pub -> ... -> rec.pubkey (supports back-to-back rotations).
-				if (!quack_mesh::VerifyLsaFields(rec.node_id, rec.epoch, rec.seq, rec.links_json, rec.catalog_digest,
-				                                 rec.stats_digest, rec.pubkey, rec.prev_pubkey, rec.sig, rec.pubkey)) {
-					continue;
-				}
-				string known_pub;
-				if (lit != state.links.end() && !lit->second.pubkey.empty()) {
-					known_pub = lit->second.pubkey;
-				} else if (cur_it != state.lsdb.end() && !cur_it->second.pubkey.empty()) {
-					known_pub = cur_it->second.pubkey;
-				}
-				if (!known_pub.empty() && rec.pubkey != known_pub) {
-					if (!VerifyKeyRotationChain(rec.node_id, known_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
-					                            rec.rotation_chain, state.revoked_pubkeys)) {
-						continue;
-					}
-					if (lit != state.links.end()) {
-						lit->second.prev_pubkey = known_pub;
-						lit->second.pubkey = rec.pubkey;
-						rotated_links_to_persist.push_back(lit->second);
-					}
-				}
-				rec.received_at_ms = now_ms;
-				rec.rx_seq = state.next_rx_seq++;
-				state.lsdb[rec.node_id] = rec;
-				to_persist.push_back(rec);
-			}
+		if (auto lsas_it = root.find("lsas"); lsas_it != root.end() && lsas_it->is_array()) {
+			ApplySyncLsasLocked(state, *lsas_it, to_persist, rotated_links_to_persist);
 		}
 		RecomputeRoutingTableLocked(state);
 	}
 
+	for (const auto &peer_id : links_to_delete) {
+		DeleteLinkRow(db, state, peer_id);
+		EvictTransportPoolPeer(state, peer_id);
+	}
+	for (const auto &node_id : lsas_to_delete) {
+		DeleteLsaRow(db, state, node_id);
+	}
 	for (const auto &rev : revs_to_persist) {
-		DeleteLinkRow(db, state, rev.revoked_node_id);
 		PersistRevocationRow(db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms, rev.reason,
 		                     rev.issuer_id.empty() ? state.node_id : rev.issuer_id, rev.issuer_sig);
-		EvictTransportPoolPeer(state, rev.revoked_node_id);
+	}
+	for (const auto &rev : pubkeys_to_persist) {
+		PersistRevokedPubkeyRow(db, state, rev.revoked_pubkey, rev.revoked_node_id, rev.revoked_at_ms, rev.reason,
+		                        rev.issuer_id, rev.issuer_sig);
 	}
 	for (const auto &rec : to_persist) {
 		PersistLsaRow(db, state, rec);
