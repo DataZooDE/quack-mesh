@@ -308,8 +308,7 @@ struct RemoteSqlGuard {
 			} else if (entry->type == CatalogType::VIEW_ENTRY) {
 				auto &view = entry->Cast<ViewCatalogEntry>();
 				if (view.query && view.query->node) {
-					view_key = StringUtil::Lower(entry->ParentCatalog().GetName().GetIdentifierName()) + "." + schema +
-					           "." + table;
+					view_key = StringUtil::Lower(entry->ParentSchema().GetQualifiedName(entry->name).ToString());
 					// Mirror Binder::GetSearchPath(view.ParentCatalog(), view.ParentSchema().GetSchemaPath(), true)
 					// exactly, including the INVALID_SCHEMA sentinel for schema-qualified catalog lookups.
 					const auto &vcat_name = view.ParentCatalog().GetName();

@@ -1428,31 +1428,51 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		}
 
 		// Shared one-way unmanaged -> managed upgrade helper (fails closed if any existing revocation or
-		// key tombstone would be dropped/resurrected on reload under the new admin_pubkey).
-		auto apply_admin_upgrade = [&]() -> bool {
-			if (!has_admin_pubkey_param || !state.admin_pubkey_b64.empty()) {
-				return false;
+		// key-only tombstone would be dropped/resurrected on reload under the new admin_pubkey).
+		// Runs under state.mu for identity snapshot + check + mutation; returns rollback closure on SQL failure.
+		std::vector<quack_mesh::RevocationRecord> prev_rev_records_snapshot;
+		string prev_admin_pubkey_snapshot;
+		bool admin_upgrade_applied = false;
+		auto rollback_admin_upgrade = [&]() {
+			if (!admin_upgrade_applied) {
+				return;
 			}
-			const string target_admin_pub = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
-			if (target_admin_pub.empty()) {
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.admin_pubkey_b64 = std::move(prev_admin_pubkey_snapshot);
+			state.revocation_records = std::move(prev_rev_records_snapshot);
+			admin_upgrade_applied = false;
+		};
+		auto apply_admin_upgrade = [&]() -> bool {
+			if (!has_admin_pubkey_param) {
 				return false;
 			}
 			vector<quack_mesh::RevocationRecord> resigned_revs;
-			const bool is_self_admin = (target_admin_pub == state.identity_pubkey_b64);
 			{
 				std::lock_guard<std::mutex> guard(state.mu);
 				if (!state.admin_pubkey_b64.empty()) {
 					return false;
 				}
+				const string target_admin_pub = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
+				if (target_admin_pub.empty()) {
+					throw InvalidInputException(
+					    "mesh_up: cannot set admin_pubkey := 'self' when local identity public key is empty");
+				}
+				const bool is_self_admin = (target_admin_pub == state.identity_pubkey_b64);
 				// Verify every active revocation/tombstone is compatible with target_admin_pub.
 				std::unordered_set<string> covered_nodes;
 				std::unordered_set<string> covered_pubkeys;
 				for (const auto &rev : state.revocation_records) {
+					// LoadStateFromSql only loads _quack_mesh.revoked_pubkeys in unmanaged mode, so any
+					// key-only tombstone (empty revoked_node_id) would vanish on reload in managed mode.
+					if (rev.revoked_node_id.empty()) {
+						throw InvalidInputException(
+						    "mesh_up: cannot upgrade to admin_pubkey while key-only revoked_pubkeys tombstone "
+						    "exists for '%s' (would be dropped on reload)",
+						    rev.revoked_pubkey);
+					}
 					const bool verifies_new = quack_mesh::VerifyRevocationSignature(rev, target_admin_pub);
 					if (verifies_new) {
-						if (!rev.revoked_node_id.empty()) {
-							covered_nodes.insert(rev.revoked_node_id);
-						}
+						covered_nodes.insert(rev.revoked_node_id);
 						if (!rev.revoked_pubkey.empty()) {
 							covered_pubkeys.insert(rev.revoked_pubkey);
 						}
@@ -1465,9 +1485,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 							    "mesh_up: failed to re-sign local revocation during admin_pubkey upgrade: %s",
 							    sign_err);
 						}
-						if (!updated.revoked_node_id.empty()) {
-							covered_nodes.insert(updated.revoked_node_id);
-						}
+						covered_nodes.insert(updated.revoked_node_id);
 						if (!updated.revoked_pubkey.empty()) {
 							covered_pubkeys.insert(updated.revoked_pubkey);
 						}
@@ -1476,7 +1494,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 						throw InvalidInputException(
 						    "mesh_up: cannot upgrade to admin_pubkey while incompatible revocation exists for "
 						    "'%s' (would be dropped on reload)",
-						    rev.revoked_node_id.empty() ? rev.revoked_pubkey : rev.revoked_node_id);
+						    rev.revoked_node_id);
 					}
 				}
 				for (const auto &kv : state.revocations) {
@@ -1493,7 +1511,9 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 						    "exists");
 					}
 				}
-				// Apply re-signed local revocations and commit admin_pubkey atomically.
+				// Snapshot before committing in-memory mutation so SQL failure can roll back cleanly.
+				prev_admin_pubkey_snapshot = state.admin_pubkey_b64;
+				prev_rev_records_snapshot = state.revocation_records;
 				for (const auto &up : resigned_revs) {
 					for (auto &rec : state.revocation_records) {
 						if (rec.revoked_node_id == up.revoked_node_id && rec.issuer_id == state.node_id) {
@@ -1502,10 +1522,16 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 					}
 				}
 				state.admin_pubkey_b64 = target_admin_pub;
+				admin_upgrade_applied = true;
 			}
-			for (const auto &up : resigned_revs) {
-				PersistRevocationRow(*context.db, state, up.revoked_node_id, up.revoked_pubkey, up.revoked_at_ms,
-				                     up.reason, up.issuer_id, up.issuer_sig);
+			try {
+				for (const auto &up : resigned_revs) {
+					PersistRevocationRow(*context.db, state, up.revoked_node_id, up.revoked_pubkey, up.revoked_at_ms,
+					                     up.reason, up.issuer_id, up.issuer_sig);
+				}
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
 			}
 			return true;
 		};
@@ -1513,48 +1539,58 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		if (req_node_id.empty()) {
 			// Zero-arg restart recovery: CALL mesh_up()
 			const bool upgraded_admin = apply_admin_upgrade();
-			if (!req_listen.empty()) {
-				if (!state.host_managed_listener && state.serving &&
-				    (req_listen != state.listen || !ssl_cert.empty())) {
-					StopQuackListener(*context.db, state);
+			try {
+				if (!req_listen.empty()) {
+					if (!state.host_managed_listener && state.serving &&
+					    (req_listen != state.listen || !ssl_cert.empty())) {
+						StopQuackListener(*context.db, state);
+					}
+					state.listen = req_listen;
 				}
-				state.listen = req_listen;
-			}
-			if (!req_advertise.empty()) {
-				state.advertise = req_advertise;
-			}
-			if (!state.listen.empty() && !state.host_managed_listener) {
-				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
-			}
-			if (upgraded_admin || has_dns_domain_param || has_dns_port_param || has_dns_trust_param ||
-			    has_dns_srv_param || has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param ||
-			    has_tunnel_tag_param || has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param ||
-			    !req_listen.empty() || !req_advertise.empty()) {
-				PersistConfigRow(*context.db, state, NowEpochMs());
-			}
-			if (has_cluster_token_param || has_dns_trust_param) {
-				PersistClusterTokenSecret(context, state);
+				if (!req_advertise.empty()) {
+					state.advertise = req_advertise;
+				}
+				if (!state.listen.empty() && !state.host_managed_listener) {
+					StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+				}
+				if (upgraded_admin || has_dns_domain_param || has_dns_port_param || has_dns_trust_param ||
+				    has_dns_srv_param || has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param ||
+				    has_tunnel_tag_param || has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param ||
+				    !req_listen.empty() || !req_advertise.empty()) {
+					PersistConfigRow(*context.db, state, NowEpochMs());
+				}
+				if (has_cluster_token_param || has_dns_trust_param) {
+					PersistClusterTokenSecret(context, state);
+				}
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
 			}
 		} else if (loaded && state.node_id == req_node_id) {
-			if (!req_listen.empty()) {
-				if (!state.host_managed_listener && state.serving &&
-				    (req_listen != state.listen || !ssl_cert.empty())) {
-					StopQuackListener(*context.db, state);
-				}
-				state.listen = req_listen;
-			}
-			if (!req_advertise.empty()) {
-				state.advertise = req_advertise;
-			}
-			if (has_auth_mode_param) {
-				state.auth_mode = canonical_auth_mode;
-			}
 			apply_admin_upgrade();
-			if (!state.listen.empty() && !state.host_managed_listener) {
-				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+			try {
+				if (!req_listen.empty()) {
+					if (!state.host_managed_listener && state.serving &&
+					    (req_listen != state.listen || !ssl_cert.empty())) {
+						StopQuackListener(*context.db, state);
+					}
+					state.listen = req_listen;
+				}
+				if (!req_advertise.empty()) {
+					state.advertise = req_advertise;
+				}
+				if (has_auth_mode_param) {
+					state.auth_mode = canonical_auth_mode;
+				}
+				if (!state.listen.empty() && !state.host_managed_listener) {
+					StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+				}
+				PersistClusterTokenSecret(context, state);
+				PersistConfigRow(*context.db, state, NowEpochMs());
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
 			}
-			PersistClusterTokenSecret(context, state);
-			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
 			// BUG-7 (F2): On initial bootstrap, bind Quack listener BEFORE persisting _quack_mesh.config
 			// or setting state.initialized = true so port-in-use errors never brick the database!

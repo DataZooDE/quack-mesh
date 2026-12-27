@@ -4091,6 +4091,16 @@ TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_
 		state.state_catalog = prev_state_cat;
 	}
 
+	// Crew audit #804 P1 #1: nested-schema view cache collision (a.s.v vs b.s.v).
+	auto nested_res = conn.Query("CREATE SCHEMA n_a; CREATE SCHEMA n_a.s; CREATE SCHEMA n_b; CREATE SCHEMA n_b.s;");
+	if (!nested_res->HasError()) {
+		ok("CREATE TABLE n_a.s.orders AS SELECT 1::BIGINT AS id");
+		ok("CREATE VIEW n_a.s.v AS SELECT * FROM n_a.s.orders");
+		ok("CREATE VIEW n_b.s.orders AS SELECT * FROM private_s4.main.creds");
+		ok("CREATE VIEW n_b.s.v AS SELECT * FROM n_b.s.orders");
+		denied("SELECT * FROM n_a.s.v, n_b.s.v");
+	}
+
 	// Crew audit #789 P1 #5: Missing pure analytical DuckDB functions (->>, strlen, today, etc.).
 	auto ext_fns = run("SELECT '{\"a\":\"b\"}' ->> 'a', strlen('hello'), today(), list_first([1, 2]), "
 	                   "list_avg([1, 2]), json_exists('{\"a\":1}', '$.a')");
@@ -4440,6 +4450,23 @@ TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unatten
 		                           ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
 		CHECK(bad_upg->HasError());
 		CHECK(ustate.admin_pubkey_b64.empty());
+
+		// Crew audit #804 P1 #2: persisted unpinned self-revocation in _quack_mesh.revoked_pubkeys MUST fail
+		// unmanaged -> managed upgrade (since LoadStateFromSql ignores revoked_pubkeys in managed mode).
+		TestNodeKey kp_key;
+		auto kp_rev = MakeSignedRevocationJson("unpinned_peer", kp_key.pub, "unpinned_peer", kp_key);
+		REQUIRE_FALSE(uconn.Query("INSERT INTO _quack_mesh.revoked_pubkeys (pubkey, revoked_node_id, revoked_at, "
+		                          "reason, issuer_id, issuer_sig) VALUES (" +
+		                          SqlQuote(kp_key.pub) + ", 'unpinned_peer', TIMESTAMP '2023-11-14 22:13:20', "
+		                          "'test', 'unpinned_peer', " +
+		                          SqlQuote(kp_rev["issuer_sig"].get<std::string>()) + ")")
+		                  ->HasError());
+		auto kt_upg = uconn.Query("CALL mesh_up(admin_pubkey := 'self', host_managed_listener := true, "
+		                          "pull_interval := INTERVAL 0 SECOND)");
+		CHECK(kt_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
+		REQUIRE_FALSE(uconn.Query("DELETE FROM _quack_mesh.revoked_pubkeys WHERE pubkey = " + SqlQuote(kp_key.pub))
+		                  ->HasError());
 
 		// P1 #2: zero-arg upgrade with admin_pubkey := 'self' upgrades, re-signs local revocations, and persists!
 		auto ok_upg = uconn.Query("CALL mesh_up(admin_pubkey := 'self', host_managed_listener := true, "
