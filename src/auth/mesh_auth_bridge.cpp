@@ -43,8 +43,11 @@ void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const
                                const MeshAuthResult &auth) {
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY || env.kind == quack_mesh::EnvelopeKind::WRITE ||
 	    env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
-		// Without this an unknown name makes DuckDB look for similar ones in every attached catalog: that asks other
-		// mesh nodes, and the error message shows names of databases that are not served to the mesh.
+		// Lock down the remote execution context: disable external access, disable replacement scans
+		// (file/URL/Python), and hide attached non-served catalog names from error suggestions.
+		conn.context->config.use_replacement_scans = false;
+		conn.context->config.user_settings.SetUserSetting(EnableExternalAccessSetting::SettingIndex,
+		                                                  Value::BOOLEAN(false));
 		conn.context->config.user_settings.SetUserSetting(CatalogErrorMaxSchemasSetting::SettingIndex,
 		                                                  Value::UBIGINT(0));
 		CheckRemoteSql(state, conn, env.kind, env.qid, env.sql);

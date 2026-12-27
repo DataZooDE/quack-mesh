@@ -18,8 +18,13 @@ struct AuthzDecision {
 	std::string reason;
 };
 
-/// Scalar functions that remote SQL must not call: they read the environment or settings, run SQL, or change state.
-/// Table functions are checked against an allowlist instead (`CheckRemoteSql`).
+/// Strict allowlist of pure/analytical scalar, aggregate, window, and operator functions permitted in remote SQL.
+bool IsAllowedRemoteMeshFunction(const std::string &lower_name);
+
+/// Strict allowlist of pure table functions permitted in remote SQL FROM clauses.
+bool IsAllowedRemoteMeshTableFunction(const std::string &lower_name);
+
+/// Convenience inverse of `IsAllowedRemoteMeshFunction`.
 bool IsForbiddenRemoteMeshFunction(const std::string &lower_name);
 
 /// Builds `SELECT r.allowed, r.reason, r.subject, r."action" FROM (SELECT

@@ -90,6 +90,7 @@ TEST_CASE("LSDB signed revocation recording, tampering rejection, and IsRevoked 
 	const std::string attacker_pk = Base64UrlEncode(attacker_keys.public_key.data(), attacker_keys.public_key.size());
 
 	Lsdb lsdb;
+	lsdb.SetAdminPubkey(hub_pk);
 	REQUIRE(lsdb.MergeLsa(MakeSampleLsa("hub", 1, 1, hub_pk), 1000) == LsaMergeStatus::ACCEPTED);
 	REQUIRE(lsdb.MergeLsa(MakeSampleLsa("plant_17", 1, 1, plant_pk), 1000) == LsaMergeStatus::ACCEPTED);
 
@@ -238,4 +239,100 @@ TEST_CASE("Chained back-to-back and simultaneous key rotation proofs verify clea
 
 	// Cross-node replay of node_b's rotation proof for node_a fails
 	REQUIRE_FALSE(VerifyLsaRotation("node_a", b1_pk, rot_b01, b0_pk));
+}
+
+TEST_CASE("S5: Lsdb::RecordRevocation rejects arbitrary peer-revokes-peer without admin authority",
+          "[lsdb][s5][security]") {
+	Ed25519KeyPair peer_a, peer_b;
+	std::string err;
+	REQUIRE(GenerateEd25519KeyPair(peer_a, err));
+	REQUIRE(GenerateEd25519KeyPair(peer_b, err));
+	const std::string peer_a_pk = Base64UrlEncode(peer_a.public_key.data(), peer_a.public_key.size());
+	const std::string peer_b_pk = Base64UrlEncode(peer_b.public_key.data(), peer_b.public_key.size());
+
+	Lsdb lsdb;
+	REQUIRE(lsdb.MergeLsa(MakeSampleLsa("peer_a", 1, 1, peer_a_pk), 1000) == LsaMergeStatus::ACCEPTED);
+	REQUIRE(lsdb.MergeLsa(MakeSampleLsa("peer_b", 1, 1, peer_b_pk), 1000) == LsaMergeStatus::ACCEPTED);
+
+	// Arbitrary peer_a tries to revoke peer_b using peer_a's own valid signature.
+	RevocationRecord forged;
+	forged.revoked_node_id = "peer_b";
+	forged.revoked_pubkey = peer_b_pk;
+	forged.revoked_at_ms = 2000;
+	forged.reason = "malicious";
+	forged.issuer_id = "peer_a";
+	REQUIRE(SignRevocation(forged, peer_a.private_key, err));
+	REQUIRE(VerifyRevocationSignature(forged, peer_a_pk));
+	REQUIRE_FALSE(lsdb.RecordRevocation(forged, peer_a_pk, err));
+	REQUIRE_FALSE(lsdb.IsRevoked("peer_b"));
+	REQUIRE_FALSE(lsdb.IsPubkeyRevoked(peer_b_pk));
+	REQUIRE(FindLsa(lsdb, "peer_b").has_value());
+
+	// Self-revocation with empty pubkey must also be rejected.
+	RevocationRecord empty_self;
+	empty_self.revoked_node_id = "peer_a";
+	empty_self.revoked_pubkey = "";
+	empty_self.revoked_at_ms = 2100;
+	empty_self.reason = "bad_self";
+	empty_self.issuer_id = "peer_a";
+	REQUIRE(SignRevocation(empty_self, peer_a.private_key, err));
+	REQUIRE_FALSE(lsdb.RecordRevocation(empty_self, peer_a_pk, err));
+	REQUIRE_FALSE(lsdb.IsRevoked("peer_a"));
+
+	// Valid self-revocation (no admin key configured) IS allowed.
+	RevocationRecord valid_self;
+	valid_self.revoked_node_id = "peer_a";
+	valid_self.revoked_pubkey = peer_a_pk;
+	valid_self.revoked_at_ms = 2200;
+	valid_self.reason = "key_compromised";
+	valid_self.issuer_id = "peer_a";
+	REQUIRE(SignRevocation(valid_self, peer_a.private_key, err));
+	REQUIRE(lsdb.RecordRevocation(valid_self, peer_a_pk, err));
+	REQUIRE(lsdb.IsRevoked("peer_a"));
+	REQUIRE(lsdb.IsPubkeyRevoked(peer_a_pk));
+
+	// Managed mesh (admin_pubkey set): non-admin self-revocation AND peer-revokes-peer are rejected;
+	// only the single concrete admin key is authorized for revocation and admin rotation proofs.
+	Ed25519KeyPair admin_k, node_k, next_k, stolen_next_k;
+	REQUIRE(GenerateEd25519KeyPair(admin_k, err));
+	REQUIRE(GenerateEd25519KeyPair(node_k, err));
+	REQUIRE(GenerateEd25519KeyPair(next_k, err));
+	REQUIRE(GenerateEd25519KeyPair(stolen_next_k, err));
+	const std::string admin_pk = Base64UrlEncode(admin_k.public_key.data(), admin_k.public_key.size());
+	const std::string node_pk = Base64UrlEncode(node_k.public_key.data(), node_k.public_key.size());
+	const std::string next_pk = Base64UrlEncode(next_k.public_key.data(), next_k.public_key.size());
+	const std::string stolen_next_pk =
+	    Base64UrlEncode(stolen_next_k.public_key.data(), stolen_next_k.public_key.size());
+
+	Lsdb managed;
+	managed.SetAdminPubkey(admin_pk);
+	REQUIRE(managed.MergeLsa(MakeSampleLsa("node_m", 1, 1, node_pk), 1000) == LsaMergeStatus::ACCEPTED);
+
+	RevocationRecord self_m;
+	self_m.revoked_node_id = "node_m";
+	self_m.revoked_pubkey = node_pk;
+	self_m.revoked_at_ms = 2300;
+	self_m.reason = "self";
+	self_m.issuer_id = "node_m";
+	REQUIRE(SignRevocation(self_m, node_k.private_key, err));
+	REQUIRE_FALSE(managed.RecordRevocation(self_m, node_pk, err));
+	REQUIRE_FALSE(managed.IsRevoked("node_m"));
+
+	RevocationRecord admin_rev;
+	admin_rev.revoked_node_id = "node_m";
+	admin_rev.revoked_pubkey = node_pk;
+	admin_rev.revoked_at_ms = 2400;
+	admin_rev.reason = "admin_revoked";
+	admin_rev.issuer_id = "mesh_admin";
+	REQUIRE(SignRevocation(admin_rev, admin_k.private_key, err));
+	REQUIRE(managed.RecordRevocation(admin_rev, admin_pk, err));
+	REQUIRE(managed.IsRevoked("node_m"));
+	REQUIRE(managed.IsPubkeyRevoked(node_pk));
+
+	std::string admin_rot_sig, stolen_rot_sig;
+	REQUIRE(SignLsaAdminRotation("node_m", node_pk, next_pk, admin_k.private_key, admin_rot_sig, err));
+	REQUIRE(VerifyLsaAdminRotation("node_m", node_pk, next_pk, admin_rot_sig, admin_pk));
+	REQUIRE_FALSE(VerifyLsaAdminRotation("node_m", node_pk, stolen_next_pk, admin_rot_sig, admin_pk));
+	REQUIRE(SignLsaAdminRotation("node_m", node_pk, stolen_next_pk, node_k.private_key, stolen_rot_sig, err));
+	REQUIRE_FALSE(VerifyLsaAdminRotation("node_m", node_pk, stolen_next_pk, stolen_rot_sig, admin_pk));
 }

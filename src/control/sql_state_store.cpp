@@ -225,11 +225,77 @@ inline constexpr size_t kMaxLsdbSyncBatchItems = kMaxLsdbEntries * 4;
 inline constexpr size_t kMaxLsdbSyncJsonBytes = 8 * 1024 * 1024;
 inline constexpr int64_t kMaxRevokedTimestampMs = 4102444800000LL; // 2100-01-01T00:00:00Z
 
+bool VerifyRotationHistoryPubkey(const string &node_id, const string &candidate_pub, const string &current_pub,
+                                 const vector<MeshKeyRotationProof> &chain) {
+	if (candidate_pub.empty() || current_pub.empty()) {
+		return false;
+	}
+	if (candidate_pub == current_pub) {
+		return true;
+	}
+	// Walk backwards from current_pub through verified rotation chain edges to confirm candidate_pub is an ancestor.
+	std::unordered_set<string> visited;
+	std::queue<string> q;
+	q.push(current_pub);
+	visited.insert(current_pub);
+	while (!q.empty()) {
+		const string cur = q.front();
+		q.pop();
+		for (const auto &e : chain) {
+			if (e.new_pubkey != cur || e.prev_pubkey.empty() || e.rotation_sig.empty()) {
+				continue;
+			}
+			if (visited.count(e.prev_pubkey) > 0) {
+				continue;
+			}
+			if (!quack_mesh::VerifyLsaRotation(node_id, e.new_pubkey, e.rotation_sig, e.prev_pubkey)) {
+				continue;
+			}
+			if (e.prev_pubkey == candidate_pub) {
+				return true;
+			}
+			visited.insert(e.prev_pubkey);
+			q.push(e.prev_pubkey);
+		}
+	}
+	return false;
+}
+
+bool VerifyRevocationByLocalHistory(const string &node_id, const quack_mesh::RevocationRecord &rev,
+                                    const string &current_pub, const vector<MeshKeyRotationProof> &chain) {
+	if (!current_pub.empty() && quack_mesh::VerifyRevocationSignature(rev, current_pub)) {
+		return true;
+	}
+	for (const auto &e : chain) {
+		if (!e.prev_pubkey.empty() && VerifyRotationHistoryPubkey(node_id, e.prev_pubkey, current_pub, chain) &&
+		    quack_mesh::VerifyRevocationSignature(rev, e.prev_pubkey)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 string ResolveRevocationIssuerPubkeyLocked(const MeshInstanceState &state, const quack_mesh::RevocationRecord &rev) {
 	if (rev.issuer_id.empty()) {
 		return {};
 	}
+	if (!state.admin_pubkey_b64.empty()) {
+		// Managed mesh: single concrete admin key is the sole revocation authority.
+		return state.admin_pubkey_b64;
+	}
 	if (rev.issuer_id == state.node_id) {
+		if (!state.identity_pubkey_b64.empty() &&
+		    quack_mesh::VerifyRevocationSignature(rev, state.identity_pubkey_b64)) {
+			return state.identity_pubkey_b64;
+		}
+		for (const auto &e : state.key_rotation_chain) {
+			if (!e.prev_pubkey.empty() &&
+			    VerifyRotationHistoryPubkey(state.node_id, e.prev_pubkey, state.identity_pubkey_b64,
+			                                state.key_rotation_chain) &&
+			    quack_mesh::VerifyRevocationSignature(rev, e.prev_pubkey)) {
+				return e.prev_pubkey;
+			}
+		}
 		return state.identity_pubkey_b64;
 	}
 	if (auto lit = state.links.find(rev.issuer_id); lit != state.links.end() && !lit->second.pubkey.empty()) {
@@ -242,9 +308,10 @@ string ResolveRevocationIssuerPubkeyLocked(const MeshInstanceState &state, const
 }
 
 /// Authorizes a revocation strictly for:
-///   1) local administrative revocations signed by state.node_id, or
-///   2) self-revocations where issuer_id == revoked_node_id and non-empty revoked_pubkey == issuer_pub.
-/// No parent/admin role exists in the current schema, so arbitrary cross-node revocations are rejected fail-closed.
+///   - When `state.admin_pubkey_b64` is set (managed mesh): ONLY signatures from that single mesh admin key.
+///   - When unset (unmanaged mesh): local administrative revocations signed by `state.node_id` (current or
+///     verified rotated ancestor key), or self-revocations with matching non-empty `revoked_pubkey == issuer_pub`.
+/// Arbitrary cross-node peer-revokes-peer is ALWAYS rejected fail-closed.
 bool IsRevocationAuthorizedLocked(const MeshInstanceState &state, const quack_mesh::RevocationRecord &rev,
                                   const string &issuer_pub) {
 	if (rev.revoked_node_id.empty() || rev.issuer_id.empty() || rev.issuer_sig.empty() || issuer_pub.empty()) {
@@ -252,6 +319,9 @@ bool IsRevocationAuthorizedLocked(const MeshInstanceState &state, const quack_me
 	}
 	if (rev.revoked_node_id == state.node_id) {
 		return false;
+	}
+	if (!state.admin_pubkey_b64.empty()) {
+		return issuer_pub == state.admin_pubkey_b64;
 	}
 	if (rev.issuer_id == state.node_id) {
 		return true;
@@ -359,7 +429,8 @@ void ReplaceVoucherRefs(const string &voucher_id, std::unordered_map<string, str
 bool IsLsaVouchedByTrustedPeers(const MeshLsaRecord &rec, const VoucherRefMap &voucher_refs,
                                 const VouchersByTarget &vouchers_by_target,
                                 const std::unordered_map<string, size_t> &hop_depth,
-                                const std::unordered_set<string> &revoked_pubkeys, size_t &admitted_depth_out) {
+                                const std::unordered_set<string> &revoked_pubkeys, const string &admin_pubkey_b64,
+                                size_t &admitted_depth_out) {
 	auto vit = vouchers_by_target.find(rec.node_id);
 	if (vit == vouchers_by_target.end() || vit->second.empty()) {
 		return false;
@@ -395,6 +466,11 @@ bool IsLsaVouchedByTrustedPeers(const MeshLsaRecord &rec, const VoucherRefMap &v
 		for (const auto &ref_pub : distinct_pubs) {
 			if (ref_pub == rec.pubkey) {
 				continue;
+			}
+			if (!admin_pubkey_b64.empty() &&
+			    !quack_mesh::VerifyLsaAdminRotation(rec.node_id, ref_pub, rec.pubkey, rec.admin_rotation_sig,
+			                                        admin_pubkey_b64)) {
+				return false;
 			}
 			if (!VerifyKeyRotationChain(rec.node_id, ref_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
 			                            rec.rotation_chain, revoked_pubkeys)) {
@@ -457,9 +533,10 @@ void ApplySyncRevocationsLocked(MeshInstanceState &state, const Json &revs_arr,
 		if (rev.revoked_at_ms < 0 || rev.revoked_at_ms > kMaxRevokedTimestampMs) {
 			continue;
 		}
-		const bool is_local_admin = (rev.issuer_id == state.node_id);
+		const bool is_managed_admin = !state.admin_pubkey_b64.empty();
+		const bool is_local_admin = (!is_managed_admin && rev.issuer_id == state.node_id);
 		// Skip cheap O(1) duplicates BEFORE consuming Ed25519 verification budget.
-		if (is_local_admin) {
+		if (is_local_admin || is_managed_admin) {
 			auto existing_rev = state.revocations.find(rev.revoked_node_id);
 			if (existing_rev != state.revocations.end() &&
 			    (!existing_rev->second.empty() || rev.revoked_pubkey.empty())) {
@@ -486,9 +563,9 @@ void ApplySyncRevocationsLocked(MeshInstanceState &state, const Json &revs_arr,
 		}
 		auto lit = state.links.find(rev.revoked_node_id);
 		const bool is_pinned_self =
-		    (!is_local_admin && lit != state.links.end() && lit->second.pubkey == issuer_pub);
+		    (!is_managed_admin && !is_local_admin && lit != state.links.end() && lit->second.pubkey == issuer_pub);
 
-		if (is_local_admin || is_pinned_self) {
+		if (is_managed_admin || is_local_admin || is_pinned_self) {
 			auto existing_rev = state.revocations.find(rev.revoked_node_id);
 			if (existing_rev != state.revocations.end() &&
 			    (!existing_rev->second.empty() || rev.revoked_pubkey.empty())) {
@@ -590,6 +667,7 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 			rec.prev_pubkey = item.value("prev_pubkey", string());
 			rec.sig = item.value("sig", string());
 			rec.rotation_sig = item.value("rotation_sig", string());
+			rec.admin_rotation_sig = item.value("admin_rotation_sig", string());
 			if (item.contains("rotation_chain")) {
 				rec.rotation_chain = DecodeRotationChain(item["rotation_chain"]);
 			}
@@ -667,8 +745,17 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 			known_pub = cur_it->second.pubkey;
 		}
 		if (!known_pub.empty() && rec.pubkey != known_pub) {
-			if (!VerifyKeyRotationChain(rec.node_id, known_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
+			if (!state.admin_pubkey_b64.empty() &&
+			    !quack_mesh::VerifyLsaAdminRotation(rec.node_id, known_pub, rec.pubkey, rec.admin_rotation_sig,
+			                                        state.admin_pubkey_b64)) {
+				return false;
+			}
+			if (state.admin_pubkey_b64.empty() &&
+			    !VerifyKeyRotationChain(rec.node_id, known_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
 			                            rec.rotation_chain, state.revoked_pubkeys)) {
+				return false;
+			}
+			if (state.revoked_pubkeys.count(known_pub) > 0 || state.revoked_pubkeys.count(rec.pubkey) > 0) {
 				return false;
 			}
 			if (has_pinned_link) {
@@ -776,10 +863,19 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 				    (cand.rec.epoch == cur_it->second.epoch && cand.rec.seq <= cur_it->second.seq)) {
 					continue;
 				}
-				if (cand.rec.pubkey != cur_it->second.pubkey &&
-				    !VerifyKeyRotationChain(nid, cur_it->second.pubkey, cand.rec.pubkey, cand.rec.prev_pubkey,
-				                            cand.rec.rotation_sig, cand.rec.rotation_chain, state.revoked_pubkeys)) {
-					continue;
+				if (cand.rec.pubkey != cur_it->second.pubkey) {
+					if (!state.admin_pubkey_b64.empty()) {
+						if (!quack_mesh::VerifyLsaAdminRotation(nid, cur_it->second.pubkey, cand.rec.pubkey,
+						                                        cand.rec.admin_rotation_sig, state.admin_pubkey_b64) ||
+						    state.revoked_pubkeys.count(cur_it->second.pubkey) > 0 ||
+						    state.revoked_pubkeys.count(cand.rec.pubkey) > 0) {
+							continue;
+						}
+					} else if (!VerifyKeyRotationChain(nid, cur_it->second.pubkey, cand.rec.pubkey, cand.rec.prev_pubkey,
+					                                   cand.rec.rotation_sig, cand.rec.rotation_chain,
+					                                   state.revoked_pubkeys)) {
+						continue;
+					}
 				}
 				cand.rec.received_at_ms = now_ms;
 				state.lsdb[nid] = cand.rec;
@@ -792,7 +888,7 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 			}
 			size_t admitted_depth = 0;
 			if (!IsLsaVouchedByTrustedPeers(cand.rec, voucher_refs, vouchers_by_target, hop_depth,
-			                                state.revoked_pubkeys, admitted_depth)) {
+			                                state.revoked_pubkeys, state.admin_pubkey_b64, admitted_depth)) {
 				continue;
 			}
 			handled[idx] = true;
@@ -820,7 +916,7 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 			size_t check_depth = 0;
 			if (hop_depth.find(nid) == hop_depth.end() ||
 			    !IsLsaVouchedByTrustedPeers(state.lsdb.at(nid), voucher_refs, vouchers_by_target, hop_depth,
-			                                state.revoked_pubkeys, check_depth)) {
+			                                state.revoked_pubkeys, state.admin_pubkey_b64, check_depth)) {
 				RemoveVoucherRefs(nid, voucher_refs, vouchers_by_target);
 				state.lsdb.erase(nid);
 				it = tentative_nodes.erase(it);
@@ -1095,6 +1191,8 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS mdns_enabled BOOLEAN DEFAULT false");
 	ExecWriteSql(db, state,
 	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS rotation_chain_json VARCHAR DEFAULT '[]'");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + cfg_tbl + " ADD COLUMN IF NOT EXISTS admin_pubkey VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links") +
@@ -1154,6 +1252,9 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state,
 	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
 	                 " ADD COLUMN IF NOT EXISTS rotation_chain_json VARCHAR DEFAULT '[]'");
+	ExecWriteSql(db, state,
+	             "ALTER TABLE " + QualifiedMeshTable(state, "lsa") +
+	                 " ADD COLUMN IF NOT EXISTS admin_rotation_sig VARCHAR DEFAULT ''");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "write_log") +
@@ -1300,9 +1401,9 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    "INSERT INTO %s (node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, created_at, "
 	    "disable_ssl, ssl_cert_file, ssl_key_file, ssl_ca_file, pull_interval_ms, key_rotated_at_ms, key_rotation_sig, "
 	    "dns_domain, dns_port, dns_trust, dns_srv, dns_srv_name, "
-	    "tunnel_secret, tunnel_tag, tunnel_port, tunnel_remote_port, mdns_enabled, rotation_chain_json) "
+	    "tunnel_secret, tunnel_tag, tunnel_port, tunnel_remote_port, mdns_enabled, rotation_chain_json, admin_pubkey) "
 	    "VALUES (%s, %s, %s, %lld, %s, %s, %s, TIMESTAMP %s, %s, %s, %s, %s, %lld, %lld, %s, %s, %d, %s, %s, %s, "
-	    "%s, %s, %d, %d, %s, %s); "
+	    "%s, %s, %d, %d, %s, %s, %s); "
 	    "COMMIT;",
 	    tbl, tbl, SqlQuote(state.node_id), SqlQuote(state.listen), SqlQuote(state.advertise),
 	    static_cast<long long>(state.epoch), SqlQuote(state.identity_pubkey_b64), prev_sql,
@@ -1312,7 +1413,8 @@ void PersistConfigRow(DatabaseInstance &db, MeshInstanceState &state, int64_t cr
 	    SqlQuote(state.key_rotation_sig), SqlQuote(state.dns_domain), static_cast<int>(state.dns_port),
 	    SqlQuote(state.dns_trust), state.dns_srv ? "true" : "false", SqlQuote(state.dns_srv_name),
 	    SqlQuote(state.tunnel_secret), SqlQuote(state.tunnel_tag), static_cast<int>(state.tunnel_port),
-	    static_cast<int>(state.tunnel_remote_port), state.mdns_enabled ? "true" : "false", rot_chain_sql);
+	    static_cast<int>(state.tunnel_remote_port), state.mdns_enabled ? "true" : "false", rot_chain_sql,
+	    SqlQuote(state.admin_pubkey_b64));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -1485,19 +1587,21 @@ void PersistLsaRow(DatabaseInstance &db, MeshInstanceState &state, const MeshLsa
 	const string sql = StringUtil::Format(
 	    "INSERT INTO %s "
 	    "(node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, prev_pubkey, sig, rotation_sig, "
-	    "rotation_chain_json, received_at, rx_seq) "
-	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
+	    "admin_rotation_sig, rotation_chain_json, received_at, rx_seq) "
+	    "VALUES (%s, %lld, %lld, %s, %s, %s, %s, %s, %s, %s, %s, %s, TIMESTAMP %s, %lld) "
 	    "ON CONFLICT (node_id) DO UPDATE SET "
 	    "epoch = excluded.epoch, seq = excluded.seq, links_json = excluded.links_json, "
 	    "catalog_digest = excluded.catalog_digest, stats_digest = excluded.stats_digest, "
 	    "pubkey = excluded.pubkey, prev_pubkey = excluded.prev_pubkey, sig = excluded.sig, "
-	    "rotation_sig = excluded.rotation_sig, rotation_chain_json = excluded.rotation_chain_json, "
+	    "rotation_sig = excluded.rotation_sig, admin_rotation_sig = excluded.admin_rotation_sig, "
+	    "rotation_chain_json = excluded.rotation_chain_json, "
 	    "received_at = excluded.received_at, rx_seq = excluded.rx_seq "
 	    "WHERE excluded.epoch > %s.epoch OR (excluded.epoch = %s.epoch AND excluded.seq > %s.seq)",
 	    tbl, SqlQuote(lsa.node_id), static_cast<long long>(lsa.epoch), static_cast<long long>(lsa.seq),
 	    SqlQuote(lsa.links_json), SqlQuote(lsa.catalog_digest), SqlQuote(lsa.stats_digest), SqlQuote(lsa.pubkey),
-	    SqlQuote(lsa.prev_pubkey), SqlQuote(lsa.sig), SqlQuote(lsa.rotation_sig), rot_chain_sql,
-	    SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl, tbl);
+	    SqlQuote(lsa.prev_pubkey), SqlQuote(lsa.sig), SqlQuote(lsa.rotation_sig), SqlQuote(lsa.admin_rotation_sig),
+	    rot_chain_sql, SqlQuote(FormatEpochMsUtc(lsa.received_at_ms)), static_cast<long long>(lsa.rx_seq), tbl, tbl,
+	    tbl);
 	ExecWriteSql(db, state, sql);
 }
 
@@ -1568,6 +1672,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	}
 
 	const bool cfg_has_rot_chain = TableHasColumn(db, state.state_catalog, "config", "rotation_chain_json");
+	const bool cfg_has_admin_pub = TableHasColumn(db, state.state_catalog, "config", "admin_pubkey");
 	auto cfg_res = ExecReadSql(
 	    db, string("SELECT node_id, listen, advertise, epoch, pubkey, prev_pubkey, auth_mode, "
 	               "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
@@ -1576,7 +1681,8 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	               "COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
 	               "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:quack-tunnel'), "
 	               "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false), ") +
-	            (cfg_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + " FROM " +
+	            (cfg_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + ", " +
+	            (cfg_has_admin_pub ? "COALESCE(admin_pubkey, '')" : "''") + " FROM " +
 	            QualifiedMeshTable(state, "config"));
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
@@ -1614,6 +1720,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	bool l_mdns_enabled = cfg_chunk->GetValue(23, 0).GetValue<bool>();
 	vector<MeshKeyRotationProof> l_key_rotation_chain =
 	    DecodeRotationChain(Json::parse(cfg_chunk->GetValue(24, 0).ToString(), nullptr, false));
+	string l_admin_pubkey = cfg_chunk->GetValue(25, 0).IsNull() ? "" : cfg_chunk->GetValue(25, 0).ToString();
 	string l_cluster_token;
 
 	auto loaded_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
@@ -1708,7 +1815,25 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			    rev.issuer_sig.empty()) {
 				continue;
 			}
-			if (rev.issuer_id == l_node_id) {
+			if (!l_admin_pubkey.empty()) {
+				// Managed mesh: strictly verify against the single configured mesh admin key.
+				if (quack_mesh::VerifyRevocationSignature(rev, l_admin_pubkey)) {
+					auto existing_rev = l_revocations.find(rev.revoked_node_id);
+					if (existing_rev == l_revocations.end() ||
+					    (existing_rev->second.empty() && !rev.revoked_pubkey.empty())) {
+						l_revocations[rev.revoked_node_id] = rev.revoked_pubkey;
+					}
+					if (!rev.revoked_pubkey.empty()) {
+						l_revoked_pubkeys.insert(rev.revoked_pubkey);
+					}
+					l_revocation_records.push_back(std::move(rev));
+				}
+			} else if (rev.issuer_id == l_node_id) {
+				// Unmanaged mesh: cryptographically verify local-admin signature (current key or verified rotation
+				// history) instead of blindly trusting issuer_id == l_node_id on disk.
+				if (!VerifyRevocationByLocalHistory(l_node_id, rev, l_pubkey, l_key_rotation_chain)) {
+					continue;
+				}
 				auto existing_rev = l_revocations.find(rev.revoked_node_id);
 				if (existing_rev == l_revocations.end() ||
 				    (existing_rev->second.empty() && !rev.revoked_pubkey.empty())) {
@@ -1755,7 +1880,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 				    rev.issuer_id != rev.revoked_node_id || rev.issuer_sig.empty()) {
 					continue;
 				}
-				if (quack_mesh::VerifyRevocationSignature(rev, rev.revoked_pubkey)) {
+				if (l_admin_pubkey.empty() && quack_mesh::VerifyRevocationSignature(rev, rev.revoked_pubkey)) {
 					l_revoked_pubkeys.insert(rev.revoked_pubkey);
 					l_revocation_records.push_back(std::move(rev));
 				}
@@ -1768,11 +1893,13 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	int64_t max_rx = 0;
 	const bool lsa_has_rot_chain = TableHasColumn(db, state.state_catalog, "lsa", "rotation_chain_json");
 	const bool lsa_has_prev_pubkey = TableHasColumn(db, state.state_catalog, "lsa", "prev_pubkey");
+	const bool lsa_has_admin_rot_sig = TableHasColumn(db, state.state_catalog, "lsa", "admin_rotation_sig");
 	auto lsa_res = ExecReadSql(
 	    db, string("SELECT node_id, epoch, seq, links_json, catalog_digest, stats_digest, pubkey, COALESCE(sig, ''), "
 	               "COALESCE(rotation_sig, ''), epoch_ms(received_at), rx_seq, ") +
 	            (lsa_has_rot_chain ? "COALESCE(rotation_chain_json, '[]')" : "'[]'") + ", " +
-	            (lsa_has_prev_pubkey ? "COALESCE(prev_pubkey, '')" : "''") + " FROM " +
+	            (lsa_has_prev_pubkey ? "COALESCE(prev_pubkey, '')" : "''") + ", " +
+	            (lsa_has_admin_rot_sig ? "COALESCE(admin_rotation_sig, '')" : "''") + " FROM " +
 	            QualifiedMeshTable(state, "lsa") + " ORDER BY node_id = " + SqlQuote(l_node_id) +
 	            " DESC, received_at DESC LIMIT " + std::to_string(kMaxLsdbEntries));
 	while (auto chunk = lsa_res->Fetch()) {
@@ -1792,6 +1919,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			rec.rotation_chain =
 			    DecodeRotationChain(Json::parse(chunk->GetValue(11, r).ToString(), nullptr, false));
 			rec.prev_pubkey = chunk->GetValue(12, r).ToString();
+			rec.admin_rotation_sig = chunk->GetValue(13, r).ToString();
 			max_rx = std::max(max_rx, rec.rx_seq);
 			if (rec.node_id == l_node_id) {
 				l_lsa_seq = std::max(l_lsa_seq, rec.seq);
@@ -1854,6 +1982,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	state.epoch = l_epoch;
 	state.identity_pubkey_b64 = std::move(l_pubkey);
 	state.prev_identity_pubkey_b64 = std::move(l_prev_pubkey);
+	state.admin_pubkey_b64 = std::move(l_admin_pubkey);
 	state.auth_mode = std::move(l_auth_mode);
 	state.disable_ssl = l_disable_ssl;
 	state.ssl_cert_file = std::move(l_ssl_cert_file);
@@ -1894,6 +2023,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 	const int64_t now_ms = NowEpochMs();
 	quack_mesh::Lsdb rebuilt;
+	rebuilt.SetAdminPubkey(state.admin_pubkey_b64);
 	// Apply authoritative verified revocation maps directly:
 	//   - state.revocations holds node_id bans (local admin + pinned self-revocations)
 	//   - state.revoked_pubkeys holds pubkey-only tombstones (surviving key rotation & LSDB-only self-revocations)
@@ -2020,6 +2150,9 @@ string BuildLsdbSyncJson(MeshInstanceState &state, uint64_t since_rx_seq) {
 		item["prev_pubkey"] = r.prev_pubkey;
 		item["sig"] = r.sig;
 		item["rotation_sig"] = r.rotation_sig;
+		if (!r.admin_rotation_sig.empty()) {
+			item["admin_rotation_sig"] = r.admin_rotation_sig;
+		}
 		if (!r.rotation_chain.empty()) {
 			item["rotation_chain"] = EncodeRotationChain(r.rotation_chain);
 		}

@@ -98,6 +98,9 @@ struct RemoteSqlGuard {
 	/// The mesh_tmp table of this write: the only target of WRITE_STAGE, readable by WRITE_COMMIT.
 	const string stage_table;
 	int depth = 0;
+	std::unordered_set<string> verified_safe_functions;
+	std::unordered_set<string> verified_safe_tables;
+	std::unordered_set<string> active_views;
 
 	[[noreturn]] static void Deny(const string &what) {
 		throw InvalidInputException("MESH_AUTHZ_DENIED: %s is forbidden via remote mesh_exec", what);
@@ -122,14 +125,59 @@ struct RemoteSqlGuard {
 		return catalog == Identifier(state_catalog) || catalog == DatabaseManager::GetDefaultDatabase(*conn.context);
 	}
 
+	void CheckFunctionMacroShadow(const string &schema, const string &name, CatalogType macro_type) {
+		bool is_user_macro = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			const string target_schema = schema.empty() ? "main" : schema;
+			const auto cat_name = state_catalog.empty() ? DatabaseManager::GetDefaultDatabase(*conn.context)
+			                                            : Identifier(state_catalog);
+			EntryLookupInfo lookup(macro_type,
+			                       QualifiedName(cat_name, Identifier(target_schema), Identifier(name)));
+			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			if (entry && !entry->internal) {
+				is_user_macro = true;
+			}
+		});
+		if (is_user_macro) {
+			Deny("unapproved macro '" + name + "'");
+		}
+	}
+
 	void CheckExpression(const ParsedExpression &expr, const identifier_set_t &ctes) {
+		const auto expr_class = expr.GetExpressionClass();
+		if (expr_class == ExpressionClass::CONSTANT || expr_class == ExpressionClass::COLUMN_REF ||
+		    expr_class == ExpressionClass::PARAMETER) {
+			return;
+		}
 		Nesting nesting(depth);
-		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			const auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-			if (quack_mesh::IsForbiddenRemoteMeshFunction(StringUtil::Lower(name))) {
+		if (expr_class == ExpressionClass::FUNCTION) {
+			const auto &func = expr.Cast<FunctionExpression>();
+			const auto &qn = func.GetQualifiedName();
+			const string &name = qn.Name().GetIdentifierName();
+			const string &cat = qn.Catalog().GetIdentifierName();
+			const string &schema = qn.Schema().GetIdentifierName();
+			const string lower_cat = StringUtil::Lower(cat);
+			const string lower_schema = StringUtil::Lower(schema);
+			if (!lower_cat.empty() && lower_cat != "system") {
+				Deny("function '" + func.ToString() + "'");
+			}
+			if (!lower_schema.empty() && lower_schema != "main") {
+				Deny("function '" + func.ToString() + "'");
+			}
+			const string lower_name = StringUtil::Lower(name);
+			if (!quack_mesh::IsAllowedRemoteMeshFunction(lower_name)) {
 				Deny("function '" + name + "'");
 			}
-		} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			// Reject user-defined scalar macros even if they shadow an allowlisted built-in name (unless system-qualified).
+			if (lower_cat != "system") {
+				const string fn_key = lower_schema + "." + lower_name;
+				if (verified_safe_functions.find(fn_key) == verified_safe_functions.end()) {
+					CheckFunctionMacroShadow(schema, name, CatalogType::MACRO_ENTRY);
+					verified_safe_functions.insert(fn_key);
+				}
+			}
+		} else if (expr_class == ExpressionClass::SUBQUERY) {
 			CheckQuery(*expr.Cast<SubqueryExpression>().Subquery()->node, ctes);
 		}
 		ParsedExpressionIterator::EnumerateChildren(
@@ -152,7 +200,13 @@ struct RemoteSqlGuard {
 		if (name.Schema().empty() && name.Catalog().empty() && ctes.count(name.Name()) > 0) {
 			return;
 		}
+		const string qkey = StringUtil::Lower(name.ToString());
+		if (verified_safe_tables.count(qkey) > 0) {
+			return;
+		}
 		bool allowed = false;
+		unique_ptr<QueryNode> view_query_copy;
+		string view_key;
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
 			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
@@ -165,14 +219,40 @@ struct RemoteSqlGuard {
 			if (schema == "mesh_tmp") {
 				allowed = kind == quack_mesh::EnvelopeKind::WRITE_COMMIT &&
 				          (table == stage_table || StringUtil::StartsWith(table, stage_table + "_"));
-			} else {
-				allowed = schema != "_quack_mesh";
+				return;
+			}
+			if (schema == "_quack_mesh") {
+				return;
+			}
+			if (entry->type == CatalogType::TABLE_ENTRY) {
+				allowed = true;
+			} else if (entry->type == CatalogType::VIEW_ENTRY) {
+				auto &view = entry->Cast<ViewCatalogEntry>();
+				if (view.query && view.query->node) {
+					view_key = StringUtil::Lower(entry->ParentCatalog().GetName().GetIdentifierName()) + "." + schema +
+					           "." + table;
+					view_query_copy = view.query->node->Copy();
+					allowed = true;
+				}
 			}
 		});
 		if (!allowed) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: table '%s' does not exist or is not served to the mesh",
 			                            name.ToString());
 		}
+		if (view_query_copy) {
+			if (!active_views.insert(view_key).second) {
+				Deny("recursive view '" + name.ToString() + "'");
+			}
+			try {
+				CheckQuery(*view_query_copy, {});
+			} catch (...) {
+				active_views.erase(view_key);
+				throw;
+			}
+			active_views.erase(view_key);
+		}
+		verified_safe_tables.insert(qkey);
 	}
 
 	/// Checks the target of INSERT and CREATE TABLE, which need not exist yet.
@@ -219,12 +299,20 @@ struct RemoteSqlGuard {
 			break;
 		}
 		case TableReferenceType::TABLE_FUNCTION: {
-			static const case_insensitive_set_t kAllowed = {"range", "generate_series", "unnest", "json_each",
-			                                                "json_tree"};
 			const auto &function = *ref.Cast<TableFunctionRef>().function;
-			const auto &name = function.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-			if (kAllowed.count(name) == 0) {
+			const auto &fn_expr = function.Cast<FunctionExpression>();
+			const auto &qn = fn_expr.GetQualifiedName();
+			const string &name = qn.Name().GetIdentifierName();
+			const string &cat = qn.Catalog().GetIdentifierName();
+			const string &schema = qn.Schema().GetIdentifierName();
+			const string lower_cat = StringUtil::Lower(cat);
+			const string lower_schema = StringUtil::Lower(schema);
+			if ((!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main") ||
+			    !quack_mesh::IsAllowedRemoteMeshTableFunction(StringUtil::Lower(name))) {
 				Deny("table function '" + name + "'");
+			}
+			if (lower_cat != "system") {
+				CheckFunctionMacroShadow(schema, name, CatalogType::TABLE_MACRO_ENTRY);
 			}
 			CheckExpression(function, ctes);
 			break;
@@ -4169,6 +4257,8 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 
 void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
                     const string &sql) {
+	conn.context->config.use_replacement_scans = false;
+	conn.context->config.user_settings.SetUserSetting(EnableExternalAccessSetting::SettingIndex, Value::BOOLEAN(false));
 	string state_catalog;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);

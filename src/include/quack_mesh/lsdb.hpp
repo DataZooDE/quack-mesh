@@ -80,6 +80,15 @@ bool SignLsaRotation(const std::string &node_id, const std::string &new_pubkey,
 bool VerifyLsaRotation(const std::string &node_id, const std::string &new_pubkey,
                        const std::string &rotation_sig_b64url, const std::string &old_pubkey_b64url);
 
+/// Canonical payload `"admin_rotate|<node_id>|<old_pubkey>|<new_pubkey>"` signed by the single mesh admin key.
+std::string LsaAdminRotationCanonicalBytes(const std::string &node_id, const std::string &old_pubkey,
+                                           const std::string &new_pubkey);
+bool SignLsaAdminRotation(const std::string &node_id, const std::string &old_pubkey, const std::string &new_pubkey,
+                          const std::array<uint8_t, kEd25519PrivateKeyBytes> &admin_private_key, std::string &sig_out,
+                          std::string &err);
+bool VerifyLsaAdminRotation(const std::string &node_id, const std::string &old_pubkey, const std::string &new_pubkey,
+                            const std::string &admin_sig_b64url, const std::string &admin_pubkey_b64url);
+
 struct Lsa {
 	std::string node_id;
 	uint64_t epoch = 0;
@@ -103,7 +112,16 @@ public:
 	/// Rejects LSAs from revoked nodes/pubkeys. On ACCEPTED, sets `received_at_ms = now_ms`.
 	LsaMergeStatus MergeLsa(const Lsa &lsa, int64_t now_ms);
 
-	/// Verifies a signed revocation against `issuer_pubkey_b64url` and records it.
+	/// Configures the single concrete mesh admin public key authorized for membership revocations.
+	/// When empty (unmanaged mode), only self-revocations with matching non-empty `revoked_pubkey` are accepted;
+	/// arbitrary peer-revokes-peer is always rejected.
+	void SetAdminPubkey(const std::string &admin_pubkey_b64url);
+	const std::string &GetAdminPubkey() const;
+
+	/// Checks whether `rev` is authorized under the configured admin authority (or self-revocation when unmanaged).
+	bool IsRevocationAuthorized(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url) const;
+
+	/// Verifies authority and signature of a revocation against `issuer_pubkey_b64url` and records it.
 	/// Also purges any active LSA belonging to the revoked node_id or pubkey.
 	bool RecordRevocation(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url, std::string &err);
 
@@ -119,6 +137,7 @@ public:
 private:
 	bool ApplyVerifiedRevocation(const RevocationRecord &rev);
 
+	std::string admin_pubkey_;
 	std::map<std::string, Lsa> lsas_;
 	std::map<std::string, RevocationRecord> revocations_by_node_;
 	std::map<std::string, RevocationRecord> revocations_by_pubkey_;

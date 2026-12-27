@@ -1129,6 +1129,8 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool has_tunnel_port_param = HasNamedParam(input, "tunnel_port");
 	const bool has_tunnel_remote_port_param = HasNamedParam(input, "tunnel_remote_port");
 	const bool has_mdns_param = HasNamedParam(input, "mdns");
+	const bool has_admin_pubkey_param = HasNamedParam(input, "admin_pubkey");
+	const string req_admin_pubkey = has_admin_pubkey_param ? GetStringParam(input, "admin_pubkey") : "";
 	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
 	const bool has_pull_interval_param = HasNamedParam(input, "pull_interval");
 
@@ -1476,6 +1478,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				state.key_rotated_at_ms = 0;
 				state.key_rotation_sig.clear();
 				state.key_rotation_chain.clear();
+				state.admin_pubkey_b64 = req_admin_pubkey;
 				state.node_id = req_node_id;
 				state.listen = eff_listen;
 				state.advertise = eff_advertise;
@@ -2151,6 +2154,10 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	}
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty() && state.identity_pubkey_b64 != state.admin_pubkey_b64) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_revoke requires the configured mesh admin key on this node");
+		}
 		auto existing_rev = state.revocations.find(target_id);
 		if (existing_rev != state.revocations.end() && !existing_rev->second.empty() && revoked_pubkey.empty()) {
 			revoked_pubkey = existing_rev->second; // monotonic: sign & persist existing known key
@@ -3693,6 +3700,7 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("tunnel_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("tunnel_remote_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("mdns"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+		sig.AddKeywordOnly(Identifier("admin_pubkey"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("host_managed_listener"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		sig.AddKeywordOnly(Identifier("host_managed_export"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);

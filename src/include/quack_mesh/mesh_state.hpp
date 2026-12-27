@@ -227,6 +227,7 @@ struct MeshLsaRecord {
 	string prev_pubkey;
 	string sig;
 	string rotation_sig;
+	string admin_rotation_sig;
 	vector<MeshKeyRotationProof> rotation_chain;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
@@ -316,6 +317,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	vector<std::shared_ptr<const quack_mesh::Ed25519KeyPair>> prev_identity_keys_history;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
+	string admin_pubkey_b64;
 	int64_t key_rotated_at_ms = 0;
 	string key_rotation_sig;
 	vector<MeshKeyRotationProof> key_rotation_chain;
