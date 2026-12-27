@@ -4067,6 +4067,30 @@ TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_
 	INFO("analytics.v error: " << (non_main_view->HasError() ? non_main_view->GetError() : "ok"));
 	REQUIRE_FALSE(non_main_view->HasError());
 
+	// Crew audit #797 P1 #5: View search path with state_catalog != default_database ('cfg_db' vs 'memory').
+	ok("ATTACH ':memory:' AS cfg_db");
+	ok("CREATE TABLE cfg_db.main.orders AS SELECT 99::BIGINT AS id");
+	ok("CREATE VIEW memory.main.priv_v AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW cfg_db.main.priv_v AS SELECT * FROM cfg_db.main.orders");
+	ok("CREATE VIEW cfg_db.main.v_ok AS SELECT * FROM main.orders");
+	// Reverse case: decoy in cfg_db.main vs safe in memory.main, while view lives in cfg_db.main.
+	ok("CREATE VIEW cfg_db.main.decoy_v AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW memory.main.decoy_v AS SELECT * FROM main.orders");
+	ok("CREATE VIEW cfg_db.main.v_decoy AS SELECT * FROM main.decoy_v");
+	const std::string prev_state_cat = state.state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.state_catalog = "cfg_db";
+	}
+	denied("SELECT * FROM cfg_db.main.v_decoy");
+	auto cfg_ok = run("SELECT * FROM cfg_db.main.v_ok");
+	INFO("cfg_db.main.v_ok error: " << (cfg_ok->HasError() ? cfg_ok->GetError() : "ok"));
+	REQUIRE_FALSE(cfg_ok->HasError());
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.state_catalog = prev_state_cat;
+	}
+
 	// Crew audit #789 P1 #5: Missing pure analytical DuckDB functions (->>, strlen, today, etc.).
 	auto ext_fns = run("SELECT '{\"a\":\"b\"}' ->> 'a', strlen('hello'), today(), list_first([1, 2]), "
 	                   "list_avg([1, 2]), json_exists('{\"a\":1}', '$.a')");
@@ -4356,6 +4380,87 @@ TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unatten
 		CHECK((bad_rot->HasError() && bad_rot->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
 		CHECK(self_state.identity_pubkey_b64 == pub_before_rot);
 		REQUIRE_FALSE(self_conn.Query("CALL mesh_down()")->HasError());
+	}
+
+	// 10) Crew audit #797 P1 #1-#4: cold restart with admin_pubkey := 'self', zero-arg unmanaged->managed upgrade,
+	//     pre-slice config without admin_pubkey column, and fail-closed upgrade with incompatible revocations.
+	{
+		const TempDbPath tmp_p1("s5_cold_admin");
+		std::string saved_pub;
+		{
+			DBConfig fc;
+			fc.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			DuckDB fdb(tmp_p1.path.string(), &fc);
+			fdb.LoadStaticExtension<CoreFunctionsExtension>();
+			fdb.LoadStaticExtension<QuackMeshExtension>();
+			Connection fconn(fdb);
+			REQUIRE_FALSE(fconn.Query("CALL mesh_up(node_id := 'cold_self', listen := '', advertise := 'quack:cs:9500', "
+			                          "admin_pubkey := 'self', host_managed_listener := true, "
+			                          "pull_interval := INTERVAL 0 SECOND)")
+			                  ->HasError());
+			auto &fstate = GetMeshState(*fdb.instance);
+			saved_pub = fstate.identity_pubkey_b64;
+			// Persist identity secret inside this file DB? Since allow_persistent_secrets=false, test
+			// cold-restart validation on a fresh DuckDB instance by calling mesh_up with the SAME file DB
+			// and verifying the error is NOT "conflicting admin_pubkey".
+		}
+		{
+			DBConfig fc;
+			fc.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			DuckDB fdb(tmp_p1.path.string(), &fc);
+			fdb.LoadStaticExtension<CoreFunctionsExtension>();
+			fdb.LoadStaticExtension<QuackMeshExtension>();
+			Connection fconn(fdb);
+			auto restart = fconn.Query("CALL mesh_up(node_id := 'cold_self', listen := '', advertise := 'quack:cs:9500', "
+			                           "admin_pubkey := 'self', host_managed_listener := true, "
+			                           "pull_interval := INTERVAL 0 SECOND)");
+			REQUIRE(restart->HasError()); // missing temporary identity secret is expected
+			INFO("cold restart error: " << restart->GetError());
+			CHECK(restart->GetError().find("conflicting admin_pubkey") == std::string::npos);
+		}
+	}
+	{
+		DBConfig ucfg;
+		ucfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB udb(nullptr, &ucfg);
+		udb.LoadStaticExtension<CoreFunctionsExtension>();
+		udb.LoadStaticExtension<QuackMeshExtension>();
+		Connection uconn(udb);
+		auto &ustate = GetMeshState(*udb.instance);
+		REQUIRE_FALSE(uconn.Query("CALL mesh_up(node_id := 'upg_node', listen := '', advertise := 'quack:u:9500', "
+		                          "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+		                  ->HasError());
+		TestNodeKey peer_u, ext_admin;
+		REQUIRE_FALSE(
+		    uconn.Query("CALL mesh_link_add('peer_u', 'quack:peer_u:9500', " + SqlQuote(peer_u.pub) + ")")->HasError());
+		REQUIRE_FALSE(uconn.Query("CALL mesh_revoke('peer_u', reason := 'old_unmanaged')")->HasError());
+
+		// P1 #4: upgrading to an external admin_pubkey with incompatible existing revocation MUST fail closed!
+		auto bad_upg = uconn.Query("CALL mesh_up(admin_pubkey := " + SqlQuote(ext_admin.pub) +
+		                           ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		CHECK(bad_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
+
+		// P1 #2: zero-arg upgrade with admin_pubkey := 'self' upgrades, re-signs local revocations, and persists!
+		auto ok_upg = uconn.Query("CALL mesh_up(admin_pubkey := 'self', host_managed_listener := true, "
+		                          "pull_interval := INTERVAL 0 SECOND)");
+		INFO((ok_upg->HasError() ? ok_upg->GetError() : "ok"));
+		REQUIRE_FALSE(ok_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64 == ustate.identity_pubkey_b64);
+		uconn.BeginTransaction();
+		REQUIRE(LoadStateFromSql(*uconn.context, ustate));
+		uconn.Commit();
+		CHECK(ustate.admin_pubkey_b64 == ustate.identity_pubkey_b64);
+		CHECK(ustate.revocations.count("peer_u") == 1);
+
+		// P1 #3: drop admin_pubkey column from _quack_mesh.config to simulate pre-slice DB and restart cleanly!
+		REQUIRE_FALSE(uconn.Query("ALTER TABLE _quack_mesh.config DROP COLUMN admin_pubkey")->HasError());
+		auto pre_slice_up =
+		    uconn.Query("CALL mesh_up(node_id := 'upg_node', listen := '', advertise := 'quack:u:9500', "
+		                "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		INFO((pre_slice_up->HasError() ? pre_slice_up->GetError() : "ok"));
+		REQUIRE_FALSE(pre_slice_up->HasError());
+		REQUIRE_FALSE(uconn.Query("CALL mesh_down()")->HasError());
 	}
 }
 

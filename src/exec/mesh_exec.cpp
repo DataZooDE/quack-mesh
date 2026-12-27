@@ -174,23 +174,29 @@ struct RemoteSqlGuard {
 			}
 			// When recursing into a view body, follow the view's own search path first so schema-local macros
 			// (e.g. s.abs inside s.v) are caught identically to DuckDB's view binder.
-			if (!active_search_path.empty() && schema.empty()) {
-				for (const auto &sp : active_search_path) {
-					EntryLookupInfo m_lookup(macro_type,
-					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
-					auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
-					if (m_entry && is_forbidden_entry(*m_entry)) {
-						is_user_macro = true;
-						return;
-					}
-					EntryLookupInfo f_lookup(fn_type,
-					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
-					auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
-					if (f_entry) {
-						if (is_forbidden_entry(*f_entry)) {
-							is_user_macro = true;
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+				if (schema.empty()) {
+					for (const auto &sp : active_search_path) {
+						if (sp.GetSchema() == INVALID_SCHEMA) {
+							continue;
 						}
-						return;
+						EntryLookupInfo m_lookup(macro_type,
+						                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+						auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
+						if (m_entry && is_forbidden_entry(*m_entry)) {
+							is_user_macro = true;
+							return;
+						}
+						EntryLookupInfo f_lookup(fn_type,
+						                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+						auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
+						if (f_entry) {
+							if (is_forbidden_entry(*f_entry)) {
+								is_user_macro = true;
+							}
+							return;
+						}
 					}
 				}
 			}
@@ -279,20 +285,11 @@ struct RemoteSqlGuard {
 		vector<CatalogSearchEntry> view_search_path;
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
-			optional_ptr<CatalogEntry> entry;
-			if (!active_search_path.empty() && name.Catalog().empty() && name.Schema().empty()) {
-				for (const auto &sp : active_search_path) {
-					EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
-					                       QualifiedName(sp.GetCatalog(), sp.GetSchema(), name.Name()));
-					entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
-					if (entry) {
-						break;
-					}
-				}
-			} else {
-				EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
-				entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
 			}
+			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
+			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
 			if (!entry || entry->internal || !IsServedCatalog(entry->ParentCatalog().GetName())) {
 				return;
 			}
@@ -313,7 +310,8 @@ struct RemoteSqlGuard {
 				if (view.query && view.query->node) {
 					view_key = StringUtil::Lower(entry->ParentCatalog().GetName().GetIdentifierName()) + "." + schema +
 					           "." + table;
-					// Mirror Binder::GetSearchPath(view.ParentCatalog(), view.ParentSchema().GetSchemaPath(), true).
+					// Mirror Binder::GetSearchPath(view.ParentCatalog(), view.ParentSchema().GetSchemaPath(), true)
+					// exactly, including the INVALID_SCHEMA sentinel for schema-qualified catalog lookups.
 					const auto &vcat_name = view.ParentCatalog().GetName();
 					const auto vschema_path = view.ParentSchema().GetSchemaPath();
 					if (!vschema_path.empty()) {
@@ -323,10 +321,7 @@ struct RemoteSqlGuard {
 					if (vdef && vschema_path.empty() && !vdef->empty()) {
 						view_search_path.emplace_back(vcat_name, *vdef);
 					}
-					if (vdef && !vdef->empty() &&
-					    (vschema_path.empty() || vschema_path.back() != *vdef)) {
-						view_search_path.emplace_back(vcat_name, *vdef, true);
-					}
+					view_search_path.emplace_back(vcat_name, INVALID_SCHEMA, true);
 					view_query_copy = view.query->node->Copy();
 					allowed = true;
 				}

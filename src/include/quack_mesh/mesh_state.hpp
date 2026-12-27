@@ -458,6 +458,7 @@ struct MeshPersistedConfigPreview {
 	string node_id;
 	string listen;
 	string advertise;
+	string pubkey_b64;
 	string auth_mode = "mesh_key";
 	bool disable_ssl = true;
 	string ssl_cert_file;

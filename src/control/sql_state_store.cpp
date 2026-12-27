@@ -1457,7 +1457,7 @@ bool PeekPersistedConfig(ClientContext &context, const string &catalog_name, Mes
 	               "COALESCE(dns_trust, 'auto'), COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
 	               "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:quack-tunnel'), "
 	               "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false), ") +
-	            (cfg_has_admin_pub ? "COALESCE(admin_pubkey, '')" : "''") + " FROM " + cfg_tbl);
+	            (cfg_has_admin_pub ? "COALESCE(admin_pubkey, '')" : "''") + ", pubkey FROM " + cfg_tbl);
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
 		return false;
@@ -1485,6 +1485,7 @@ bool PeekPersistedConfig(ClientContext &context, const string &catalog_name, Mes
 	out.tunnel_remote_port = cfg_chunk->GetValue(17, 0).GetValue<int32_t>();
 	out.mdns_enabled = cfg_chunk->GetValue(18, 0).GetValue<bool>();
 	out.admin_pubkey_b64 = cfg_chunk->GetValue(19, 0).IsNull() ? "" : cfg_chunk->GetValue(19, 0).ToString();
+	out.pubkey_b64 = cfg_chunk->GetValue(20, 0).IsNull() ? "" : cfg_chunk->GetValue(20, 0).ToString();
 
 	auto &sm = SecretManager::Get(context);
 	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
