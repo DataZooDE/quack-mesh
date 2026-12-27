@@ -107,6 +107,9 @@ public:
 	/// Also purges any active LSA belonging to the revoked node_id or pubkey.
 	bool RecordRevocation(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url, std::string &err);
 
+	/// Records an already-authorized/verified revocation directly without re-verifying signatures.
+	bool RecordTrustedRevocation(const std::string &revoked_node_id, const std::string &revoked_pubkey);
+
 	bool IsRevoked(const std::string &node_id) const;
 	bool IsPubkeyRevoked(const std::string &pubkey_b64url) const;
 	bool IsRevoked(const std::string &node_id, const std::string &pubkey_b64url) const;

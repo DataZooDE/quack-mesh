@@ -652,6 +652,7 @@ TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)"
 	}
 
 	// M3: Dropped or rotated link credentials MUST decline pooling before creating any pool entry or slot.
+	quack_mesh::Ed25519KeyPair peer_x_keys;
 	{
 		duckdb::PooledTransportResult out;
 		std::string err;
@@ -676,10 +677,13 @@ TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)"
 		REQUIRE_FALSE(duckdb::HasActiveTransportPool(state));
 		REQUIRE(duckdb::GetTransportPoolAttachedSlotCount(state, "peer_x") == 0);
 
-		// Re-add peer_x for subsequent tests
-		REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_x', 'quack:127.0.0.1:19602', "
-		                         "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', "
-		                         "inbound_token := 'in_x', outbound_token := 'out_x_v2')")
+		// Re-add peer_x with a real Ed25519 keypair so M6 can test real gossiped self-revocation.
+		std::string peer_x_kerr;
+		REQUIRE(quack_mesh::GenerateEd25519KeyPair(peer_x_keys, peer_x_kerr));
+		const std::string peer_x_pub_b64 =
+		    quack_mesh::Base64UrlEncode(peer_x_keys.public_key.data(), peer_x_keys.public_key.size());
+		REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer_x', 'quack:127.0.0.1:19602', '" + peer_x_pub_b64 +
+		                         "', inbound_token := 'in_x', outbound_token := 'out_x_v2')")
 		                  ->HasError());
 	}
 
@@ -706,7 +710,7 @@ TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)"
 		REQUIRE(FetchSingleBool(conn.Query(q_intro)));
 	}
 
-	// M6: Gossiped revocation via MergeLsdbSyncJson revokes peer_x and evicts it from pool cleanly.
+	// M6: Gossiped revocation authority rejects cross-node revocation and accepts real self-revocation.
 	{
 		quack_mesh::Ed25519KeyPair peer_keys;
 		std::string kerr;
@@ -717,25 +721,43 @@ TEST_CASE("TransportPool policy & lifecycle invariants (M1, H2, M2, M3, H1, M6)"
 		                         "', inbound_token := 'in_i', outbound_token := 'out_i')")
 		                  ->HasError());
 
+		auto to_sync_json = [](const quack_mesh::RevocationRecord &r) {
+			nlohmann::json sync = nlohmann::json::object();
+			sync["lsas"] = nlohmann::json::array();
+			sync["revocations"] = nlohmann::json::array({nlohmann::json{
+			    {"revoked_node_id", r.revoked_node_id},
+			    {"revoked_pubkey", r.revoked_pubkey},
+			    {"revoked_at_ms", r.revoked_at_ms},
+			    {"reason", r.reason},
+			    {"issuer_id", r.issuer_id},
+			    {"issuer_sig", r.issuer_sig},
+			}});
+			return sync.dump();
+		};
+
+		// Cross-node revocation by unrelated peer_issuer must be rejected.
+		quack_mesh::RevocationRecord forged;
+		forged.revoked_node_id = "peer_x";
+		forged.revoked_pubkey = state.links.at("peer_x").pubkey;
+		forged.revoked_at_ms = 1700000000000LL;
+		forged.reason = "unauthorized cross-node revocation";
+		forged.issuer_id = "peer_issuer";
+		REQUIRE(quack_mesh::SignRevocation(forged, peer_keys.private_key, kerr));
+		duckdb::MergeLsdbSyncJson(*db.instance, state, to_sync_json(forged));
+		REQUIRE(state.revocations.count("peer_x") == 0);
+		REQUIRE(state.links.count("peer_x") == 1);
+
+		// Real gossiped self-revocation signed by peer_x itself IS accepted and evicts peer_x from pool.
 		quack_mesh::RevocationRecord rev;
 		rev.revoked_node_id = "peer_x";
-		rev.revoked_pubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-		rev.revoked_at_ms = 1700000000000LL;
-		rev.reason = "gossiped test revocation";
-		rev.issuer_id = "peer_issuer";
-		REQUIRE(quack_mesh::SignRevocation(rev, peer_keys.private_key, kerr));
-
-		nlohmann::json sync = nlohmann::json::object();
-		sync["lsas"] = nlohmann::json::array();
-		sync["revocations"] = nlohmann::json::array({nlohmann::json{
-		    {"revoked_node_id", rev.revoked_node_id},
-		    {"revoked_pubkey", rev.revoked_pubkey},
-		    {"revoked_at_ms", rev.revoked_at_ms},
-		    {"reason", rev.reason},
-		    {"issuer_id", rev.issuer_id},
-		    {"issuer_sig", rev.issuer_sig},
-		}});
-		duckdb::MergeLsdbSyncJson(*db.instance, state, sync.dump());
+		rev.revoked_pubkey = state.links.at("peer_x").pubkey;
+		rev.revoked_at_ms = 1700000000001LL;
+		rev.reason = "gossiped test self-revocation";
+		rev.issuer_id = "peer_x";
+		REQUIRE(quack_mesh::SignRevocation(rev, peer_x_keys.private_key, kerr));
+		duckdb::MergeLsdbSyncJson(*db.instance, state, to_sync_json(rev));
+		REQUIRE(state.revocations.count("peer_x") == 1);
+		REQUIRE(state.links.count("peer_x") == 0);
 
 		// After gossiped revocation, peer_x is rejected before touching pool registry.
 		duckdb::PooledTransportResult out;

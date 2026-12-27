@@ -142,9 +142,11 @@ That proof (`key_rotation_sig`) is stored in `_quack_mesh.config`, persisted alo
 
 ### Fail-closed signed revocations (`mesh_revoke()`)
 
-When a node's disk or key is compromised, grace windows are the opposite of what you want. `CALL mesh_revoke('<node_id>', ...)` records the peer and its public key in `_quack_mesh.revocations` (`state.revocations` and `state.revoked_pubkeys`) and broadcasts the revocation across the LSDB.
+`CALL mesh_revoke('<node_id>', ...)` is enforced **locally** on the node where it runs (recording the peer and its public key in `_quack_mesh.revocations`, `state.revocations`, and `state.revoked_pubkeys`, and purging its link/LSA/sessions). Because no separate revocation-authority role exists in the current schema, operators must run `mesh_revoke` on each node that needs to enforce an administrative revocation.
 
-Every participant can do this: a receiver verifies the issuer's Ed25519 signature against the public key it knows from a direct link or the LSDB, and does not check whether the issuer is entitled to revoke the target. One compromised node can therefore revoke others, so pairing a node means trusting it with that.
+When receiving gossiped `RevocationRecord` entries, a receiver verifies the issuer's Ed25519 signature against the known issuer public key and enforces strict revocation authority: only **local administrative revocations** (`issuer_id == local node_id`) and **self-revocations** (`issuer_id == revoked_node_id`, with non-empty `revoked_pubkey == issuer_pub`) are accepted. Cross-node revocations by unrelated peers are rejected fail-closed. For unpinned (LSDB-only) self-revocations, only the compromised `revoked_pubkey` is blacklisted (not the unpinned `node_id`), preventing fake-vouch permanent `node_id` bans.
+
+Similarly, `MergeLsdbSyncJson` admits LSAs for unknown nodes only when transitively vouched for (within `kDefaultMaxHops` from pinned direct links) by trusted peers' signed link adjacencies. If any trusted voucher specifies a non-empty `pubkey`, empty vouches cannot bypass it and conflicting pubkeys fail closed; key continuity, no rotation from/to revoked keys, and the bounded `kMaxLsdbEntries` cap for unknown/gossiped admissions (pinned direct links are never crowded out) are strictly enforced. Arbitrary unlinked self-signed LSAs and disconnected fake cycles are dropped.
 
 Revocation checks fail closed on **every path**:
 - `CheckTokenScalarFun` refuses inbound tokens belonging to a revoked `peer_id` or `pubkey`.

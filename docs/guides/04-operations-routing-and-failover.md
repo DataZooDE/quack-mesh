@@ -72,7 +72,7 @@ SELECT node_id, pubkey, prev_pubkey, fingerprint FROM mesh_rotate_key();
 
 ## 5. Revoking a Compromised or Retired Node (`mesh_revoke`)
 
-Any node of the mesh can revoke any other node (e.g., from `hub`):
+Revoke a node locally on each node where it must be blocked (e.g., on `hub` and its relays):
 
 ```sql
 -- check:multi-node
@@ -80,9 +80,10 @@ CALL mesh_revoke('plant_17', reason := 'decommissioned');
 ```
 
 - Revoking an unknown node fails with `MESH_UNKNOWN_NODE` unless `force := true` is passed (`CALL mesh_revoke('plant_17', force := true)`).
-- There is no separate revocation authority: receivers check that the record is signed by a node whose public key they know (a direct link or an LSDB entry), not whether that node is entitled to revoke the target. Pair only with nodes you trust with this.
+- Because there is no separate revocation-authority role in the current schema, `mesh_revoke` is signed by the local node and **enforced locally** — remote peers reject cross-node revocations from unrelated peers. Run `mesh_revoke` on each node that needs to enforce the administrative revocation.
+- Gossiped revocations are accepted only for **self-revocations** (`issuer_id == revoked_node_id` with non-empty matching `revoked_pubkey`, verified against an already-known issuer key in `links` or `lsdb`) and replays of the local node's own revocations. Pinned self-revocations ban both `node_id` and `pubkey` durably in `_quack_mesh.revocations`; unpinned (LSDB-only) self-revocations blacklist only the compromised key durably in `_quack_mesh.revoked_pubkeys`.
 - A revocation is permanent; there is no function to undo it.
-- Every node receiving the signed `RevocationRecord` verifies its Ed25519 `issuer_sig`, purges the revoked node's links/LSA/active `auth_sessions`, and rejects future envelopes or LSAs originated or relayed by that `node_id` or `pubkey` with `MESH_REVOKED`.
+- On every node enforcing the revocation, links, LSAs, and active `auth_sessions` are purged and future envelopes or LSAs using that `node_id` or `pubkey` are rejected with `MESH_REVOKED`.
 
 ---
 

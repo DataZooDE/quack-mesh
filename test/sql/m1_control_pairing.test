@@ -14,11 +14,11 @@ SELECT node_id, coalesce(nullif(listen, ''), '<empty>'), advertise, epoch, lengt
 ----
 hub	<empty>	quack:hub:9500	1	true
 
-# All 8 _quack_mesh tables exist
+# All 9 _quack_mesh tables exist
 query I
 SELECT count(*) FROM information_schema.tables WHERE table_schema = '_quack_mesh';
 ----
-8
+9
 
 # Ed25519 private key is in duckdb_secrets() and redacted
 query TT

@@ -232,6 +232,13 @@ bool Lsdb::RecordRevocation(const RevocationRecord &rev, const std::string &issu
 	return ApplyVerifiedRevocation(rev);
 }
 
+bool Lsdb::RecordTrustedRevocation(const std::string &revoked_node_id, const std::string &revoked_pubkey) {
+	RevocationRecord rev;
+	rev.revoked_node_id = revoked_node_id;
+	rev.revoked_pubkey = revoked_pubkey;
+	return ApplyVerifiedRevocation(rev);
+}
+
 bool Lsdb::IsRevoked(const std::string &node_id) const {
 	return !node_id.empty() && revocations_by_node_.find(node_id) != revocations_by_node_.end();
 }

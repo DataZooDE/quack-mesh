@@ -635,6 +635,11 @@ TEST_CASE("LSDB sync drops wrongly typed LSAs before they are stored or gossiped
 
 	TestNodeKey peer, evil, good, victim;
 	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('peer', 'quack:peer:9500', " + SqlQuote(peer.pub) + ")")->HasError());
+	// Pin evil and victim so bad-LSA rejections genuinely test malformed inputs (not missing vouchers)
+	// and victim's self-revocation records a pinned node_id + pubkey revocation.
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('evil', 'quack:evil:9500', " + SqlQuote(evil.pub) + ")")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('victim', 'quack:victim:9500', " + SqlQuote(victim.pub) + ")")->HasError());
 
 	const std::string good_links = R"([{"peer_id":"hub","uri":"quack:hub:9500","state":"UP","rtt_ms":1.0}])";
 	const std::vector<std::string> bad_links = {
@@ -654,7 +659,14 @@ TEST_CASE("LSDB sync drops wrongly typed LSAs before they are stored or gossiped
 		REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state,
 		                                  MakeLsdbSyncJson({MakeSignedLsaJson("evil", 1, links, evil)})));
 		REQUIRE(state.lsdb.count("evil") == 0);
-		REQUIRE(BuildLsdbSyncJson(state).find("evil") == std::string::npos);
+		const auto synced = nlohmann::json::parse(BuildLsdbSyncJson(state));
+		bool found_evil_lsa = false;
+		for (const auto &item : synced["lsas"]) {
+			if (item.value("node_id", std::string()) == "evil") {
+				found_evil_lsa = true;
+			}
+		}
+		REQUIRE_FALSE(found_evil_lsa);
 	}
 
 	// One bad record must neither hide the valid records around it nor leave memory and disk different.
@@ -667,12 +679,20 @@ TEST_CASE("LSDB sync drops wrongly typed LSAs before they are stored or gossiped
 	auto bad_chain = MakeSignedLsaJson("evil", 1, good_links, evil);
 	bad_chain["rotation_chain"] = nlohmann::json::parse(R"([{"prev_pubkey":1}])");
 	lsas.push_back(bad_chain);
+	lsas.push_back(MakeSignedLsaJson(
+	    "peer", 1,
+	    R"([{"peer_id":"hub"},{"peer_id":"good","pubkey":")" + good.pub + R"("},{"peer_id":"victim","pubkey":")" +
+	        victim.pub + R"("}])",
+	    peer));
 	lsas.push_back(MakeSignedLsaJson("good", 1, good_links, good));
-	auto rev = MakeSignedRevocationJson("victim", victim.pub, "peer", peer);
+	lsas.push_back(MakeSignedLsaJson("victim", 1, R"([{"peer_id":"peer"}])", victim));
+	auto rev = MakeSignedRevocationJson("victim", victim.pub, "victim", victim);
 	auto bad_rev = rev;
 	bad_rev["revoked_node_id"] = "victim2";
 	bad_rev["reason"] = 5;
-	REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson(lsas, {rev, bad_rev})));
+	// First admit peer, good, and victim, then test mixed valid self-revocation + bad revocation.
+	REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson(lsas)));
+	REQUIRE_NOTHROW(MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {rev, bad_rev})));
 	REQUIRE(state.lsdb.count("evil") == 0);
 	REQUIRE(state.lsdb.count("good") == 1);
 	REQUIRE(state.revocations.count("victim") == 1);
@@ -709,10 +729,13 @@ TEST_CASE("LSDB sync refuses unknown nodes at the entry limit and keeps updating
 	auto &state = GetMeshState(*db.instance);
 
 	TestNodeKey known, newcomer, paired;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('known', 'quack:known:9500', " + SqlQuote(known.pub) + ")")->HasError());
 	auto merge = [&](const nlohmann::json &lsa) {
 		MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({lsa}));
 	};
-	merge(MakeSignedLsaJson("known", 1, "[]", known));
+	// Have 'known' vouch for 'newcomer' so newcomer is rejected strictly by kMaxLsdbEntries (non-vacuous).
+	merge(MakeSignedLsaJson("known", 1, R"([{"peer_id":"newcomer","pubkey":")" + newcomer.pub + R"("}])", known));
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		for (size_t i = 0; state.lsdb.size() < kMaxLsdbEntries; ++i) {
@@ -864,8 +887,15 @@ TEST_CASE("PAIR_HELLO cannot take over a node known from the LSDB under a differ
 		REQUIRE(res->Fetch()->GetValue(0, 0).ToString() == "APPROVED");
 	};
 
-	TestNodeKey far_key, evil, rebuilt;
-	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({MakeSignedLsaJson("far", 1, "[]", far_key)}));
+	TestNodeKey relay_key, far_key, evil, rebuilt;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay', 'quack:relay:9500', " + SqlQuote(relay_key.pub) + ")")->HasError());
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay", 1,
+	                                        R"([{"peer_id":"hub"},{"peer_id":"far","pubkey":")" + far_key.pub + R"("}])",
+	                                        relay_key),
+	                      MakeSignedLsaJson("far", 1, R"([{"peer_id":"relay"}])", far_key)}));
 	REQUIRE(state.lsdb.at("far").pubkey == far_key.pub);
 
 	auto takeover = pair_hello("far", evil);
@@ -3388,10 +3418,16 @@ TEST_CASE("An expired LSA is deleted from disk too", "[mesh_host][lsdb]") {
 	            "host_managed_listener := true, pull_interval := INTERVAL 100 MILLISECOND)")
 	        ->HasError());
 	auto &state = GetMeshState(*db.instance);
-	TestNodeKey old_key, live_key;
+	TestNodeKey relay_key, old_key, live_key;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay', 'quack:relay:9500', " + SqlQuote(relay_key.pub) + ")")->HasError());
+	const std::string relay_links =
+	    R"([{"peer_id":"hub_lsa"},{"peer_id":"old_node","pubkey":")" + old_key.pub +
+	    R"("},{"peer_id":"live_node","pubkey":")" + live_key.pub + R"("}])";
 	MergeLsdbSyncJson(*db.instance, state,
-	                  MakeLsdbSyncJson({MakeSignedLsaJson("old_node", 1, "[]", old_key),
-	                                    MakeSignedLsaJson("live_node", 1, "[]", live_key)}));
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("relay", 1, relay_links, relay_key),
+	                                    MakeSignedLsaJson("old_node", 1, R"([{"peer_id":"relay"}])", old_key),
+	                                    MakeSignedLsaJson("live_node", 1, R"([{"peer_id":"relay"}])", live_key)}));
 	Connection internal(db);
 	InvokeMeshHostConnectionMarker(state, internal);
 	auto stored = [&](const std::string &node_id) {
@@ -3409,5 +3445,454 @@ TEST_CASE("An expired LSA is deleted from disk too", "[mesh_host][lsdb]") {
 	}
 	CHECK(stored("old_node") == 0);
 	CHECK(stored("live_node") == 1);
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Revocation authority rejects cross-node revocations and allows self/local",
+          "[mesh_host][security][revocation]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey peer_a, peer_b, peer_c;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('peer_a', 'quack:peer_a:9500', " + SqlQuote(peer_a.pub) + ")")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('peer_b', 'quack:peer_b:9500', " + SqlQuote(peer_b.pub) + ")")->HasError());
+
+	// Populate LSDB with peer_a, peer_b, and transitive peer_c (vouched by peer_b).
+	const std::string b_links =
+	    R"([{"peer_id":"hub"},{"peer_id":"peer_c","pubkey":")" + peer_c.pub + R"("}])";
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("peer_a", 1, R"([{"peer_id":"hub"}])", peer_a),
+	                                    MakeSignedLsaJson("peer_b", 1, b_links, peer_b),
+	                                    MakeSignedLsaJson("peer_c", 1, R"([{"peer_id":"peer_b"}])", peer_c)}));
+	REQUIRE(state.lsdb.count("peer_a") == 1);
+	REQUIRE(state.lsdb.count("peer_b") == 1);
+	REQUIRE(state.lsdb.count("peer_c") == 1);
+
+	// 1) Compromised peer_a MUST NOT revoke unrelated direct peer_b.
+	auto forged_ab = MakeSignedRevocationJson("peer_b", peer_b.pub, "peer_a", peer_a);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {forged_ab}));
+	CHECK(state.revocations.count("peer_b") == 0);
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 0);
+	CHECK(state.links.count("peer_b") == 1);
+	CHECK(state.lsdb.count("peer_b") == 1);
+
+	// 2) Compromised peer_a MUST NOT revoke transitive peer_c.
+	auto forged_ac = MakeSignedRevocationJson("peer_c", peer_c.pub, "peer_a", peer_a);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {forged_ac}));
+	CHECK(state.revocations.count("peer_c") == 0);
+	CHECK(state.revoked_pubkeys.count(peer_c.pub) == 0);
+	CHECK(state.lsdb.count("peer_c") == 1);
+
+	// 3) Compromised peer_a MUST NOT revoke local node 'hub'.
+	auto forged_hub = MakeSignedRevocationJson("hub", state.identity_pubkey_b64, "peer_a", peer_a);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {forged_hub}));
+	CHECK(state.revocations.count("hub") == 0);
+
+	// 4) Compromised peer_a MUST NOT poison peer_b's pubkey via a self-revocation record.
+	auto poisoned_self = MakeSignedRevocationJson("peer_a", peer_b.pub, "peer_a", peer_a);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {poisoned_self}));
+	CHECK(state.revocations.count("peer_a") == 0);
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 0);
+	CHECK(state.links.count("peer_b") == 1);
+
+	// Confirm zero unauthorized revocations were persisted to SQL.
+	{
+		auto cnt = conn.Query("SELECT count(*)::BIGINT FROM _quack_mesh.revocations")->Fetch();
+		CHECK(cnt->GetValue(0, 0).GetValue<int64_t>() == 0);
+	}
+
+	// 5) peer_b CAN self-revoke cleanly (issuer == target, matching pubkey).
+	auto self_b = MakeSignedRevocationJson("peer_b", peer_b.pub, "peer_b", peer_b);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {self_b}));
+	CHECK(state.revocations.count("peer_b") == 1);
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 1);
+	CHECK(state.links.count("peer_b") == 0);
+	CHECK(state.lsdb.count("peer_b") == 0);
+
+	// 6) Self-revocation with empty revoked_pubkey MUST be rejected (prevents reload loss).
+	auto self_c_empty = MakeSignedRevocationJson("peer_c", "", "peer_c", peer_c);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {self_c_empty}));
+	CHECK(state.revocations.count("peer_c") == 0);
+	CHECK(state.revoked_pubkeys.count(peer_c.pub) == 0);
+	CHECK(state.lsdb.count("peer_c") == 1);
+
+	// 6b) Unpinned (LSDB-only) self-revocation with matching pubkey blacklists the key and purges LSDB
+	//     (from memory AND disk) without permanently banning the unpinned node_id.
+	auto self_c = MakeSignedRevocationJson("peer_c", peer_c.pub, "peer_c", peer_c);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {self_c}));
+	CHECK(state.revocations.count("peer_c") == 0);
+	CHECK(state.revoked_pubkeys.count(peer_c.pub) == 1);
+	CHECK(state.lsdb.count("peer_c") == 0);
+	{
+		auto lsa_cnt = conn.Query("SELECT count(*)::BIGINT FROM _quack_mesh.lsa WHERE node_id = 'peer_c'")->Fetch();
+		CHECK(lsa_cnt->GetValue(0, 0).GetValue<int64_t>() == 0);
+	}
+
+	// 7) Local node 'hub' CAN issue an administrative revocation for peer_a.
+	TestNodeKey hub_key;
+	auto hub_keys = SnapshotIdentityKeys(state);
+	REQUIRE(hub_keys);
+	hub_key.keys = *hub_keys;
+	hub_key.pub = state.identity_pubkey_b64;
+	auto local_a = MakeSignedRevocationJson("peer_a", peer_a.pub, "hub", hub_key);
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, {local_a}));
+	CHECK(state.revocations.count("peer_a") == 1);
+	CHECK(state.revoked_pubkeys.count(peer_a.pub) == 1);
+	CHECK(state.links.count("peer_a") == 0);
+	CHECK(state.lsdb.count("peer_a") == 0);
+
+	// 8) Reload (LoadStateFromSql) preserves revoked pubkeys, pinned self-revocation node_id ban,
+	//    drops legacy cross-node revocation rows, and filters revoked LSAs from disk.
+	TestNodeKey legacy_issuer, legacy_target;
+	auto legacy_rev = MakeSignedRevocationJson("legacy_target", legacy_target.pub, "legacy_issuer", legacy_issuer);
+	REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.revocations (revoked_node_id, revoked_pubkey, revoked_at, "
+	                         "reason, issuer_id, issuer_sig) VALUES ('legacy_target', " +
+	                         SqlQuote(legacy_target.pub) + ", TIMESTAMP '2026-12-01 00:00:00', 'legacy', "
+	                         "'legacy_issuer', " + SqlQuote(legacy_rev["issuer_sig"].get<std::string>()) + ")")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.lsa (node_id, epoch, seq, links_json, catalog_digest, "
+	                         "stats_digest, pubkey, sig, rotation_sig, received_at, rx_seq) VALUES ('peer_c', 1, 9, "
+	                         "'[]', '', '', " + SqlQuote(peer_c.pub) + ", 'sig', '', TIMESTAMP '2100-01-01', 99)")
+	                  ->HasError());
+	// P0-1 regression: fabricated self-revocation for locally revoked peer_a and unknown stranger MUST be rejected.
+	TestNodeKey rand_attacker, stranger;
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({}, {MakeSignedRevocationJson("peer_a", rand_attacker.pub, "peer_a",
+	                                                                 rand_attacker),
+	                                        MakeSignedRevocationJson("stranger", stranger.pub, "stranger", stranger)}));
+	CHECK(state.revoked_pubkeys.count(rand_attacker.pub) == 0);
+	CHECK(state.revoked_pubkeys.count(stranger.pub) == 0);
+	CHECK(state.revocations.at("peer_a") == peer_a.pub);
+
+	// P1-3 regression: repeated CALL mesh_revoke('peer_a', force := true) keeps peer_a.pub on disk.
+	REQUIRE_FALSE(conn.Query("CALL mesh_revoke('peer_a', force := true)")->HasError());
+
+	conn.BeginTransaction();
+	REQUIRE(LoadStateFromSql(*conn.context, state));
+	conn.Commit();
+	CHECK(state.revoked_pubkeys.count(peer_c.pub) == 1);
+	CHECK(state.revocations.count("peer_c") == 0); // unpinned self-revocation stays pubkey-only across reload
+	CHECK(state.revocations.count("peer_b") == 1); // pinned self-revocation retains node_id ban across reload
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 1);
+	CHECK(state.revocations.count("peer_a") == 1); // local admin revocation stays banned
+	CHECK(state.revocations.at("peer_a") == peer_a.pub); // monotonic pubkey preserved across force := true
+	CHECK(state.revocations.count("legacy_target") == 0);
+	CHECK(state.revoked_pubkeys.count(legacy_target.pub) == 0);
+	CHECK(state.lsdb.count("peer_c") == 0);
+
+	// P1-4 regression: local revocation remains enforced in routing_table after mesh_rotate_key()
+	// even when a surviving peer still advertises peer_a in its LSA.
+	TestNodeKey surv_peer;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('surv_peer', 'quack:surv_peer:9500', " + SqlQuote(surv_peer.pub) + ")")
+	        ->HasError());
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("surv_peer", 1,
+	                                        R"([{"peer_id":"hub"},{"peer_id":"peer_a","pubkey":")" + peer_a.pub +
+	                                            R"("}])",
+	                                        surv_peer)}));
+	REQUIRE_FALSE(conn.Query("CALL mesh_rotate_key()")->HasError());
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		RecomputeRoutingTableLocked(state);
+		auto rt_a = state.routing_table.GetRoute("peer_a");
+		CHECK((!rt_a || !rt_a->reachable));
+	}
+	CHECK(FindRouteToNode(state, "peer_a").empty());
+
+	// P1-2 (Round 3/4): >kMaxLsdbSyncBatchItems ignored/cross-node records AND already-applied local-admin
+	// replays must NOT consume verification budget or mask a valid self-revocation after them.
+	std::vector<nlohmann::json> many_revs;
+	many_revs.reserve(kMaxLsdbEntries * 4 + 1);
+	for (size_t i = 0; i < kMaxLsdbEntries * 4; ++i) {
+		if (i % 2 == 0) {
+			many_revs.push_back(local_a);
+		} else {
+			many_revs.push_back({{"revoked_node_id", "ignored_" + std::to_string(i)},
+			                     {"revoked_pubkey", "pk_ignored"},
+			                     {"revoked_at_ms", 1700000000000LL},
+			                     {"reason", "noise"},
+			                     {"issuer_id", "unknown_issuer"},
+			                     {"issuer_sig", "sig"}});
+		}
+	}
+	many_revs.push_back(MakeSignedRevocationJson("surv_peer", surv_peer.pub, "surv_peer", surv_peer));
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({}, many_revs));
+	CHECK(state.revocations.count("surv_peer") == 1);
+	CHECK(state.revoked_pubkeys.count(surv_peer.pub) == 1);
+	CHECK(state.links.count("surv_peer") == 0);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Security regressions: fake-vouch ban, conflicting vouchers, revoked rotation, withdrawn vouch, max hops",
+          "[mesh_host][security][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey relay_a, relay_b, fake_k, real_k, target_k, fresh_k, evil_k;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay_a', 'quack:relay_a:9500', " + SqlQuote(relay_a.pub) + ")")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay_b', 'quack:relay_b:9500', " + SqlQuote(relay_b.pub) + ")")->HasError());
+
+	// 1) Fake-vouch + self-revoke MUST NOT permanently ban 'future_real' node_id.
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay_a", 1,
+	                                        R"([{"peer_id":"future_real","pubkey":")" + fake_k.pub + R"("}])", relay_a),
+	                      MakeSignedLsaJson("future_real", 1, R"([{"peer_id":"relay_a"}])", fake_k)}));
+	REQUIRE(state.lsdb.count("future_real") == 1);
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({}, {MakeSignedRevocationJson("future_real", fake_k.pub, "future_real", fake_k)}));
+	CHECK(state.revoked_pubkeys.count(fake_k.pub) == 1);
+	CHECK(state.revocations.count("future_real") == 0);
+	CHECK(state.lsdb.count("future_real") == 0);
+	// Real node with its own key can still pair cleanly as 'future_real' AND remains routable after LSDB recompute.
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('future_real', 'quack:future_real:9500', " + SqlQuote(real_k.pub) + ")")
+	        ->HasError());
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("future_real", 2, R"([{"peer_id":"hub"}])", real_k)}));
+	CHECK(FindRouteToNode(state, "future_real") == std::vector<std::string>({"hub", "future_real"}));
+
+	// 2) Conflicting vouchers (or empty vouch attempting to bypass pinned pubkey) fail closed.
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay_a", 2,
+	                                        R"([{"peer_id":"contested","pubkey":")" + target_k.pub + R"("}])", relay_a),
+	                      MakeSignedLsaJson("relay_b", 1,
+	                                        R"([{"peer_id":"contested","pubkey":")" + evil_k.pub + R"("}])", relay_b),
+	                      MakeSignedLsaJson("contested", 1, R"([{"peer_id":"relay_a"}])", target_k)}));
+	CHECK(state.lsdb.count("contested") == 0);
+	// Empty vouch from relay_b cannot bypass relay_a's pinned pubkey for 'contested'.
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay_b", 2, R"([{"peer_id":"contested"}])", relay_b),
+	                      MakeSignedLsaJson("contested", 1, R"([{"peer_id":"relay_a"}])", evil_k)}));
+	CHECK(state.lsdb.count("contested") == 0);
+
+	// 3) Revoked key cannot rotate into a fresh unrevoked key.
+	std::string rot_sig, err, fresh_sig;
+	REQUIRE(quack_mesh::SignLsaRotation("alias_node", fresh_k.pub, fake_k.keys.private_key, rot_sig, err));
+	REQUIRE(quack_mesh::SignLsaFields("alias_node", 1, 1, R"([{"peer_id":"relay_a"}])", "", "", fresh_k.pub, fake_k.pub,
+	                                  fresh_k.keys.private_key, fresh_sig, err));
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay_a", 3,
+	                                        R"([{"peer_id":"alias_node","pubkey":")" + fake_k.pub + R"("}])", relay_a),
+	                      {{"node_id", "alias_node"},
+	                       {"epoch", 1},
+	                       {"seq", 1},
+	                       {"links_json", R"([{"peer_id":"relay_a"}])"},
+	                       {"pubkey", fresh_k.pub},
+	                       {"prev_pubkey", fake_k.pub},
+	                       {"sig", fresh_sig},
+	                       {"rotation_sig", rot_sig}}}));
+	CHECK(state.lsdb.count("alias_node") == 0);
+
+	// 4) Withdrawn Pass-2 vouch in the same batch MUST NOT admit the withdrawn target.
+	TestNodeKey mid_k, leaf_k;
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("relay_a", 4,
+	                                        R"([{"peer_id":"mid","pubkey":")" + mid_k.pub + R"("}])", relay_a),
+	                      MakeSignedLsaJson("mid", 1,
+	                                        R"([{"peer_id":"relay_a"},{"peer_id":"withdrawn","pubkey":")" + leaf_k.pub +
+	                                            R"("}])",
+	                                        mid_k),
+	                      MakeSignedLsaJson("mid", 2, R"([{"peer_id":"relay_a"}])", mid_k),
+	                      MakeSignedLsaJson("withdrawn", 1, R"([{"peer_id":"mid"}])", leaf_k)}));
+	CHECK(state.lsdb.count("mid") == 1);
+	CHECK(state.lsdb.at("mid").seq == 2);
+	CHECK(state.lsdb.count("withdrawn") == 0);
+
+	// 5) 3-step rotation chain K1 -> K2(revoked) -> K3 -> K4 rejects intermediate revoked key.
+	TestNodeKey k1, k2, k3, k4;
+	std::string sig12, sig23, sig34, k4_lsa_sig;
+	REQUIRE(quack_mesh::SignLsaRotation("chain_node", k2.pub, k1.keys.private_key, sig12, err));
+	REQUIRE(quack_mesh::SignLsaRotation("chain_node", k3.pub, k2.keys.private_key, sig23, err));
+	REQUIRE(quack_mesh::SignLsaRotation("chain_node", k4.pub, k3.keys.private_key, sig34, err));
+	REQUIRE(quack_mesh::SignLsaFields("chain_node", 1, 2, R"([{"peer_id":"relay_a"}])", "", "", k4.pub, k3.pub,
+	                                  k4.keys.private_key, k4_lsa_sig, err));
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("relay_a", 5,
+	                                                      R"([{"peer_id":"chain_node","pubkey":")" + k1.pub + R"("}])",
+	                                                      relay_a),
+	                                    MakeSignedLsaJson("chain_node", 1, R"([{"peer_id":"relay_a"}])", k1)}));
+	REQUIRE(state.lsdb.count("chain_node") == 1);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.revoked_pubkeys.insert(k2.pub); // revoke ONLY intermediate K2 (not K1, K3, or K4)
+	}
+	nlohmann::json chain_lsa = {
+	    {"node_id", "chain_node"},
+	    {"epoch", 1},
+	    {"seq", 2},
+	    {"links_json", R"([{"peer_id":"relay_a"}])"},
+	    {"pubkey", k4.pub},
+	    {"prev_pubkey", k3.pub},
+	    {"sig", k4_lsa_sig},
+	    {"rotation_sig", sig34},
+	    {"rotation_chain",
+	     nlohmann::json::array({{{"prev_pubkey", k1.pub}, {"new_pubkey", k2.pub}, {"rotation_sig", sig12}},
+	                            {{"prev_pubkey", k2.pub}, {"new_pubkey", k3.pub}, {"rotation_sig", sig23}},
+	                            {{"prev_pubkey", k3.pub}, {"new_pubkey", k4.pub}, {"rotation_sig", sig34}}})}};
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({chain_lsa}));
+	CHECK(state.lsdb.at("chain_node").pubkey == k1.pub);
+
+	// 6) Late Pass-2 conflicting voucher rolls back both the conflicting newcomer AND any tentative
+	//    mutually-vouching descendant cycle (cyc_a <-> cyc_b).
+	TestNodeKey a_k, b_k, c_k, d_k, x_evil_k, x_real_k, cyc_a_k, cyc_b_k;
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({
+	        MakeSignedLsaJson("relay_a", 6, R"([{"peer_id":"va","pubkey":")" + a_k.pub + R"("}])", relay_a),
+	        MakeSignedLsaJson("va", 1,
+	                          R"([{"peer_id":"relay_a"},{"peer_id":"late_x","pubkey":")" + x_evil_k.pub + R"("}])",
+	                          a_k),
+	        MakeSignedLsaJson("relay_b", 3, R"([{"peer_id":"vb","pubkey":")" + b_k.pub + R"("}])", relay_b),
+	        MakeSignedLsaJson("vb", 1, R"([{"peer_id":"relay_b"},{"peer_id":"vc","pubkey":")" + c_k.pub + R"("}])",
+	                          b_k),
+	        MakeSignedLsaJson("vc", 1, R"([{"peer_id":"vb"},{"peer_id":"vd","pubkey":")" + d_k.pub + R"("}])", c_k),
+	        MakeSignedLsaJson("vd", 1,
+	                          R"([{"peer_id":"vc"},{"peer_id":"late_x","pubkey":")" + x_real_k.pub + R"("}])",
+	                          d_k),
+	        MakeSignedLsaJson("late_x", 1,
+	                          R"([{"peer_id":"va"},{"peer_id":"cyc_a","pubkey":")" + cyc_a_k.pub + R"("}])",
+	                          x_evil_k),
+	        MakeSignedLsaJson("cyc_a", 1,
+	                          R"([{"peer_id":"late_x"},{"peer_id":"cyc_b","pubkey":")" + cyc_b_k.pub + R"("}])",
+	                          cyc_a_k),
+	        MakeSignedLsaJson("cyc_b", 1,
+	                          R"([{"peer_id":"cyc_a","pubkey":")" + cyc_a_k.pub + R"("}])",
+	                          cyc_b_k),
+	    }));
+	CHECK(state.lsdb.count("late_x") == 0);
+	CHECK(state.lsdb.count("cyc_a") == 0);
+	CHECK(state.lsdb.count("cyc_b") == 0);
+
+	// 7) Transitive chain strictly beyond kDefaultMaxHops is rejected.
+	std::vector<TestNodeKey> chain_keys(quack_mesh::kDefaultMaxHops + 2);
+	std::vector<nlohmann::json> chain_lsas;
+	// relay_a is hop 1; hop_2 .. hop_(kDefaultMaxHops+1)
+	chain_lsas.push_back(MakeSignedLsaJson(
+	    "relay_a", 7, R"([{"peer_id":"hop_2","pubkey":")" + chain_keys[2].pub + R"("}])", relay_a));
+	for (size_t h = 2; h <= quack_mesh::kDefaultMaxHops; ++h) {
+		const std::string next_name = "hop_" + std::to_string(h + 1);
+		chain_lsas.push_back(MakeSignedLsaJson(
+		    "hop_" + std::to_string(h), 1,
+		    R"([{"peer_id":")" + next_name + R"(","pubkey":")" + chain_keys[h + 1].pub + R"("}])", chain_keys[h]));
+	}
+	chain_lsas.push_back(MakeSignedLsaJson("hop_" + std::to_string(quack_mesh::kDefaultMaxHops + 1), 1, "[]",
+	                                       chain_keys[quack_mesh::kDefaultMaxHops + 1]));
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson(chain_lsas));
+	CHECK(state.lsdb.count("hop_" + std::to_string(quack_mesh::kDefaultMaxHops)) == 1);
+	CHECK(state.lsdb.count("hop_" + std::to_string(quack_mesh::kDefaultMaxHops + 1)) == 0);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("LSDB sync rejects unknown unlinked self-signed LSAs while preserving multi-hop gossip",
+          "[mesh_host][security][lsdb]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+
+	TestNodeKey relay, bogus, fake_a, fake_b, owner, leaf, pinned_far, evil, pinned_far_new;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('relay', 'quack:relay:9500', " + SqlQuote(relay.pub) + ")")->HasError());
+
+	// 1) Unknown unlinked self-signed LSA claiming to link to hub MUST be rejected.
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("bogus", 1, R"([{"peer_id":"hub"}])", bogus)}));
+	CHECK(state.lsdb.count("bogus") == 0);
+	CHECK(BuildLsdbSyncJson(state).find("bogus") == std::string::npos);
+
+	// 2) Two bogus nodes vouching for each other (disconnected from hub/links/lsdb) MUST be rejected.
+	MergeLsdbSyncJson(
+	    *db.instance, state,
+	    MakeLsdbSyncJson({MakeSignedLsaJson("fake_a", 1, R"([{"peer_id":"fake_b"},{"peer_id":"hub"}])", fake_a),
+	                      MakeSignedLsaJson("fake_b", 1, R"([{"peer_id":"fake_a"}])", fake_b)}));
+	CHECK(state.lsdb.count("fake_a") == 0);
+	CHECK(state.lsdb.count("fake_b") == 0);
+
+	// 3) Legitimate multi-hop gossip works even when owner appears BEFORE relay in JSON array.
+	const std::string relay_links_v1 =
+	    R"([{"peer_id":"hub"},{"peer_id":"owner","pubkey":")" + owner.pub + R"("}])";
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("owner", 1, R"([{"peer_id":"relay"}])", owner),
+	                                    MakeSignedLsaJson("relay", 1, relay_links_v1, relay)}));
+	CHECK(state.lsdb.count("relay") == 1);
+	CHECK(state.lsdb.count("owner") == 1);
+	CHECK(FindRouteToNode(state, "owner") == std::vector<std::string>({"hub", "relay", "owner"}));
+
+	// 4) Transitive 3rd-hop gossip and incremental delta updates work cleanly.
+	const std::string owner_links_v2 =
+	    R"([{"peer_id":"relay"},{"peer_id":"leaf","pubkey":")" + leaf.pub + R"("}])";
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("leaf", 1, R"([{"peer_id":"owner"}])", leaf),
+	                                    MakeSignedLsaJson("owner", 2, owner_links_v2, owner)}));
+	CHECK(state.lsdb.count("leaf") == 1);
+	CHECK(state.lsdb.at("leaf").seq == 1);
+	// Incremental delta containing ONLY leaf (owner omitted because rx_seq <= cursor).
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("leaf", 2, R"([{"peer_id":"owner"}])", leaf)}));
+	CHECK(state.lsdb.at("leaf").seq == 2);
+
+	// 5) LSA whose pubkey conflicts with the vouching peer's signed link pubkey MUST be rejected.
+	const std::string relay_links_v2 =
+	    R"([{"peer_id":"hub"},{"peer_id":"owner","pubkey":")" + owner.pub +
+	    R"("},{"peer_id":"pinned_far","pubkey":")" + pinned_far.pub + R"("}])";
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("relay", 2, relay_links_v2, relay),
+	                                    MakeSignedLsaJson("pinned_far", 1, R"([{"peer_id":"relay"}])", evil)}));
+	CHECK(state.lsdb.count("pinned_far") == 0);
+
+	// 6) Legitimate key rotation from the vouching peer's link pubkey IS admitted.
+	std::string rot_sig;
+	std::string err;
+	REQUIRE(quack_mesh::SignLsaRotation("pinned_far", pinned_far_new.pub, pinned_far.keys.private_key, rot_sig, err));
+	std::string far_sig;
+	REQUIRE(quack_mesh::SignLsaFields("pinned_far", 1, 2, R"([{"peer_id":"relay"}])", "", "", pinned_far_new.pub,
+	                                  pinned_far.pub, pinned_far_new.keys.private_key, far_sig, err));
+	nlohmann::json rotated_far = {{"node_id", "pinned_far"},
+	                              {"epoch", 1},
+	                              {"seq", 2},
+	                              {"links_json", R"([{"peer_id":"relay"}])"},
+	                              {"pubkey", pinned_far_new.pub},
+	                              {"prev_pubkey", pinned_far.pub},
+	                              {"sig", far_sig},
+	                              {"rotation_sig", rot_sig}};
+	MergeLsdbSyncJson(*db.instance, state, MakeLsdbSyncJson({rotated_far}));
+	CHECK(state.lsdb.count("pinned_far") == 1);
+	CHECK(state.lsdb.at("pinned_far").pubkey == pinned_far_new.pub);
+
+	// Confirm bogus/fake nodes never reached disk.
+	auto disk_cnt = conn.Query(
+	    "SELECT count(*)::BIGINT FROM _quack_mesh.lsa WHERE node_id IN ('bogus', 'fake_a', 'fake_b')")
+	                    ->Fetch();
+	CHECK(disk_cnt->GetValue(0, 0).GetValue<int64_t>() == 0);
+
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
