@@ -191,6 +191,7 @@ struct MeshPeerLink {
 	bool metrics_initialized = false;
 	int32_t failures = 0;
 	int64_t last_ok_ms = 0;
+	int64_t rotated_at_ms = 0;
 	uint64_t peer_rx_cursor = 0;
 	int64_t suspect_until_ms = 0;
 };
@@ -227,6 +228,7 @@ struct MeshLsaRecord {
 	string prev_pubkey;
 	string sig;
 	string rotation_sig;
+	string admin_rotation_sig;
 	vector<MeshKeyRotationProof> rotation_chain;
 	int64_t received_at_ms = 0;
 	int64_t rx_seq = 0;
@@ -316,6 +318,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	vector<std::shared_ptr<const quack_mesh::Ed25519KeyPair>> prev_identity_keys_history;
 	string identity_pubkey_b64;
 	string prev_identity_pubkey_b64;
+	string admin_pubkey_b64;
 	int64_t key_rotated_at_ms = 0;
 	string key_rotation_sig;
 	vector<MeshKeyRotationProof> key_rotation_chain;
@@ -455,6 +458,7 @@ struct MeshPersistedConfigPreview {
 	string node_id;
 	string listen;
 	string advertise;
+	string pubkey_b64;
 	string auth_mode = "mesh_key";
 	bool disable_ssl = true;
 	string ssl_cert_file;
@@ -471,6 +475,7 @@ struct MeshPersistedConfigPreview {
 	uint16_t tunnel_port = 9494;
 	int32_t tunnel_remote_port = -1;
 	bool mdns_enabled = false;
+	string admin_pubkey_b64;
 	string cluster_token;
 };
 

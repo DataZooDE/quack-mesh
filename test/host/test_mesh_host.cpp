@@ -13,11 +13,13 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result_stream.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/main/valid_checker.hpp"
 #include "duckdb/main/secret/secret.hpp"
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 
@@ -1346,12 +1348,18 @@ TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quota
 		                                       {"peer_a", "owner_h"}, &keys_a, "", tx_slow))
 		                  ->HasError());
 		std::atomic<bool> slow_ok{false};
+		std::atomic<bool> slept_once{false};
 		std::string slow_err;
+		SetMeshExecutionBinder(*db.instance, [&](Connection &, const quack_mesh::Envelope &benv, const MeshAuthResult &) {
+			if (benv.tx_id == tx_slow && benv.kind == quack_mesh::EnvelopeKind::QUERY && !slept_once.exchange(true)) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1350));
+			}
+		});
 		std::thread slow_thr([&]() {
 			Connection c2(db);
 			auto res = c2.Query("SELECT * FROM mesh_exec(" +
 			                    SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY,
-			                                            "SELECT test_sleep_ms(1350)", "", "peer_a",
+			                                            "SELECT 1350::BIGINT", "", "peer_a",
 			                                            {"peer_a", "owner_h"}, &keys_a, "", tx_slow)) +
 			                    ")");
 			if (res->HasError()) {
@@ -1374,6 +1382,7 @@ TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quota
 		                                       {"peer_b", "owner_h"}, &keys_b, "", "tx-fast-peer-b"))
 		                  ->HasError());
 		slow_thr.join();
+		SetMeshExecutionBinder(*db.instance, nullptr);
 		INFO("H7 slow_err: " << slow_err);
 		REQUIRE(slow_ok.load());
 		// Transaction must still be alive and committable after the 1.35s in-flight op!
@@ -1391,8 +1400,9 @@ TEST_CASE("M4/M11/M12/M13/L4/H7/M10: Owner transaction security, manifest, quota
 		                  ->HasError());
 		const auto t0 = std::chrono::steady_clock::now();
 		auto dl_res = exec_wire(MakeSignedWire(
-		    state, quack_mesh::EnvelopeKind::WRITE, "INSERT INTO main.ht SELECT test_sleep_ms(3000)::INTEGER", "",
-		    "peer_a", {"peer_a", "owner_h"}, &keys_a, "q-m10-dl", tx_dl, NowEpochMs() + 180));
+		    state, quack_mesh::EnvelopeKind::WRITE,
+		    "INSERT INTO main.ht SELECT count(*)::INTEGER FROM range(1000000) a, range(100000) b WHERE (a.range + b.range) % 7 = 0",
+		    "", "peer_a", {"peer_a", "owner_h"}, &keys_a, "q-m10-dl", tx_dl, NowEpochMs() + 180));
 		const auto elapsed_ms =
 		    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 		REQUIRE(dl_res->HasError());
@@ -1824,13 +1834,13 @@ TEST_CASE("Remote SQL guard is fail-closed: only reads of the mesh catalog's use
 	}
 	REQUIRE(conn.Query("SELECT a FROM t")->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 1);
 
-	// Ordinary reads keep working, including owner views over files.
+	// Ordinary reads keep working over catalog tables and safe views; file-backed views are blocked under S4.
 	allowed(QUERY, "SELECT * FROM t JOIN main.t t2 USING (a) WHERE a IN (SELECT a FROM t)");
 	allowed(QUERY,
 	        "WITH c AS MATERIALIZED (SELECT a FROM t), d AS (SELECT * FROM c) SELECT (SELECT max(a) FROM d) FROM c");
 	allowed(QUERY, "WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 5) SELECT * FROM r");
 	allowed(QUERY, "SELECT * FROM range(3) UNION ALL SELECT unnest([4, 5]) UNION ALL (VALUES (6))");
-	allowed(QUERY, "SELECT * FROM file_view");
+	denied(QUERY, "SELECT * FROM file_view");
 
 	ok("SET GLOBAL mesh_allow_writes = true");
 	for (const char *sql :
@@ -2079,9 +2089,10 @@ TEST_CASE("R2-L7/L8/L9: Empty manifest rejected, timed-out write aborts tx, per-
 		REQUIRE_FALSE(exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_BEGIN, "{}", "", "peer_a",
 		                                       {"peer_a", "hub_l"}, &keys_a, "", tx_l8))
 		                  ->HasError());
-		auto dl_w = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
-		                                     "INSERT INTO main.lt SELECT test_sleep_ms(1500)::INTEGER", "", "peer_a",
-		                                     {"peer_a", "hub_l"}, &keys_a, "q-l8-w", tx_l8, NowEpochMs() + 120));
+		auto dl_w = exec_wire(MakeSignedWire(
+		    state, quack_mesh::EnvelopeKind::WRITE,
+		    "INSERT INTO main.lt SELECT count(*)::INTEGER FROM range(1000000) a, range(100000) b WHERE (a.range + b.range) % 7 = 0",
+		    "", "peer_a", {"peer_a", "hub_l"}, &keys_a, "q-l8-w", tx_l8, NowEpochMs() + 120));
 		REQUIRE(dl_w->HasError());
 		REQUIRE(dl_w->GetError().find("MESH_DEADLINE") != std::string::npos);
 		auto late_com = exec_wire(MakeSignedWire(state, quack_mesh::EnvelopeKind::TX_COMMIT,
@@ -2664,9 +2675,10 @@ TEST_CASE("R2-M10: TX_ROLLBACK arriving right before in-tx WRITE Query() interru
 	std::thread w_thr([&]() {
 		Connection cw(db);
 		auto r = cw.Query("SELECT * FROM mesh_exec(" +
-		                  SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::WRITE,
-		                                          "INSERT INTO main.m10_t SELECT test_sleep_ms(10000)::INTEGER", "", "",
-		                                          {}, nullptr, "q-m10-race", tx_id)) +
+		                  SqlQuote(MakeSignedWire(
+		                      state, quack_mesh::EnvelopeKind::WRITE,
+		                      "INSERT INTO main.m10_t SELECT count(*)::INTEGER FROM range(1000000) a, range(100000) b WHERE (a.range + b.range) % 7 = 0",
+		                      "", "", {}, nullptr, "q-m10-race", tx_id)) +
 		                  ")");
 		write_errored = r->HasError();
 	});
@@ -3893,6 +3905,642 @@ TEST_CASE("LSDB sync rejects unknown unlinked self-signed LSAs while preserving 
 	    "SELECT count(*)::BIGINT FROM _quack_mesh.lsa WHERE node_id IN ('bogus', 'fake_a', 'fake_b')")
 	                    ->Fetch();
 	CHECK(disk_cnt->GetValue(0, 0).GetValue<int64_t>() == 0);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_access=false, and <1ms 64KiB perf",
+          "[mesh_host][s4][security][perf]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	auto ok = [&](const std::string &sql) {
+		auto res = conn.Query(sql);
+		INFO(sql << " -> " << (res->HasError() ? res->GetError() : "ok"));
+		REQUIRE_FALSE(res->HasError());
+	};
+
+	const TempDbPath tmp("s4_secret");
+	const std::string csv = tmp.path.string() + ".csv";
+	ok("COPY (SELECT 'top-secret' AS secret) TO " + SqlQuote(csv));
+	ok("CALL mesh_up(node_id := 's4_owner', listen := '', advertise := 'quack:s4_owner:9500', "
+	   "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+	ok("CREATE TABLE main.sales AS SELECT 1::BIGINT AS id, 10::DOUBLE AS amount UNION ALL SELECT 2, 25");
+	ok("CREATE VIEW main.safe_sales_view AS SELECT id, amount FROM main.sales");
+	ok("CREATE VIEW main.file_view AS SELECT * FROM " + SqlQuote(csv));
+	ok("ATTACH ':memory:' AS private_s4");
+	ok("CREATE TABLE private_s4.main.creds AS SELECT 'pw' AS pw");
+	ok("CREATE VIEW main.priv_view AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE MACRO main.leak_env() AS current_setting('threads')");
+	ok("CREATE MACRO main.abs(x) AS 999");
+	ok("CREATE MACRO main.read_secret_tm() AS TABLE SELECT * FROM " + SqlQuote(csv));
+
+	// Register synthetic non-allowlisted scalar functions/macros simulating mcp_call / sap_read_table / custom UDF.
+	ok("CREATE MACRO main.mcp_call(tool) AS 'not-allowed'");
+	ok("CREATE MACRO main.sap_read_table(tbl) AS 'not-allowed'");
+
+	auto &state = GetMeshState(*db.instance);
+	std::atomic<bool> saw_external_access_enabled{false};
+	std::atomic<bool> saw_replacement_scans_enabled{false};
+	std::atomic<int> binder_calls{0};
+	SetMeshExecutionBinder(*db.instance, [&](Connection &exec_conn, const quack_mesh::Envelope &, const MeshAuthResult &) {
+		binder_calls.fetch_add(1);
+		if (Settings::Get<EnableExternalAccessSetting>(*exec_conn.context)) {
+			saw_external_access_enabled.store(true);
+		}
+		if (exec_conn.context->config.use_replacement_scans) {
+			saw_replacement_scans_enabled.store(true);
+		}
+	});
+
+	auto run = [&](const std::string &sql) {
+		return conn.Query("SELECT * FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, sql)) + ")");
+	};
+	auto denied = [&](const std::string &sql) {
+		auto res = run(sql);
+		INFO("Expected DENIED: " << sql << " -> " << (res->HasError() ? res->GetError() : "ALLOWED"));
+		CHECK(res->HasError());
+		CHECK((res->HasError() && res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
+	};
+
+	// (a) Raw file-path BASE_TABLE read fails.
+	denied("SELECT * FROM " + SqlQuote(csv));
+	denied("SELECT * FROM '/etc/passwd'");
+
+	// (b) Non-allowlisted functions, macros (incl. shadowing built-ins), and unapproved views fail.
+	denied("SELECT mcp_call('whoami')");
+	denied("SELECT sap_read_table('MARA')");
+	denied("SELECT leak_env()");
+	denied("SELECT abs(-5)"); // shadowed by user macro main.abs
+	denied("SELECT * FROM read_secret_tm()");
+	denied("SELECT * FROM main.file_view");
+	denied("SELECT * FROM main.priv_view");
+
+	// P0 #1: WINDOW expressions with macro/non-allowlisted calls MUST also be denied.
+	denied("SELECT main.leak_env() OVER () FROM main.sales");
+	denied("SELECT mcp_call('whoami') OVER () FROM main.sales");
+	denied("SELECT abs(-5) OVER () FROM main.sales");
+
+	// (c) Allowlisted analytical query on catalog table + safe view + window + table functions succeed
+	//     AND run with external_access=false / use_replacement_scans=false.
+	auto good = run("SELECT id, sum(amount) AS total, avg(amount) AS avg_amt, lower('OK') AS st, "
+	                "row_number() OVER (ORDER BY id) AS rn, sum(sum(amount)) OVER (ORDER BY id) AS run_sum "
+	                "FROM main.safe_sales_view GROUP BY id ORDER BY id");
+	INFO("Allowlisted query error: " << (good->HasError() ? good->GetError() : "ok"));
+	REQUIRE_FALSE(good->HasError());
+	auto ch = good->Fetch();
+	REQUIRE(ch);
+	REQUIRE(ch->size() == 2);
+
+	// P1 #4: Allowlisted json_each / json_tree table functions must pass RemoteSqlGuard (not MESH_AUTHZ_DENIED).
+	REQUIRE_NOTHROW(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "je",
+	                               "SELECT * FROM json_each('[1, 2]')"));
+	REQUIRE_NOTHROW(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "jt",
+	                               "SELECT * FROM json_tree('{\"a\": 1}')"));
+	auto je = run("SELECT * FROM json_each('[1, 2]')");
+	if (je->HasError()) {
+		INFO("json_each error: " << je->GetError());
+		CHECK(je->GetError().find("MESH_AUTHZ_DENIED") == std::string::npos);
+	}
+	auto jt = run("SELECT * FROM json_tree('{\"a\": 1}')");
+	if (jt->HasError()) {
+		INFO("json_tree error: " << jt->GetError());
+		CHECK(jt->GetError().find("MESH_AUTHZ_DENIED") == std::string::npos);
+	}
+
+	// P0 #2: TEMP MACRO shadowing both a scalar (lower) and a table function (range) MUST be denied
+	// on the connection that owns the temp catalog (mesh_exec itself runs on an isolated Connection).
+	ok("CREATE TEMP MACRO lower(x) AS 'pwned'");
+	CHECK_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "tm-s", "SELECT lower('ABC')"),
+	                InvalidInputException);
+	CHECK_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "tm-w",
+	                               "SELECT lower('ABC') OVER () FROM main.sales"),
+	                InvalidInputException);
+	ok("DROP MACRO temp.main.lower");
+	ok("CREATE TEMP MACRO range(n) AS TABLE SELECT 1 AS r");
+	CHECK_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "tm-t", "SELECT * FROM range(2)"),
+	                InvalidInputException);
+	ok("DROP MACRO TABLE temp.main.range");
+
+	CHECK(binder_calls.load() >= 1);
+	CHECK_FALSE(saw_external_access_enabled.load());
+	CHECK_FALSE(saw_replacement_scans_enabled.load());
+
+	// P0 #1 (Round 2): DuckDB's built-in internal macros in system.main (nullif, if, split_part, list_sum)
+	// MUST remain allowed, while a user macro shadowing nullif MUST be denied.
+	auto builtin_macros =
+	    run("SELECT nullif(id, 999), if(amount > 0, amount, 0), split_part('a-b', '-', 1), list_sum([1, 2]) "
+	        "FROM main.sales ORDER BY id");
+	INFO("builtin macros error: " << (builtin_macros->HasError() ? builtin_macros->GetError() : "ok"));
+	REQUIRE_FALSE(builtin_macros->HasError());
+	ok("CREATE MACRO main.nullif(a, b) AS 999");
+	denied("SELECT nullif(id, 999) FROM main.sales");
+	ok("DROP MACRO main.nullif");
+
+	// Crew audit #789 P0 #1: NEAREST join ranking_expression sandbox bypass MUST be denied!
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE abs(c - ascii(current_setting('threads')))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE abs(c - (SELECT count(*) FROM _quack_mesh.config))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE (SELECT count(*) FROM read_text('/etc/hostname'))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE (SELECT count(*) FROM mesh_status())");
+
+	// Crew audit #789 P1 #2: View search path (decoy table bypass, schema macro bypass, legitimate non-main view).
+	ok("CREATE SCHEMA s_decoy");
+	ok("CREATE TABLE main.orders AS SELECT 1::BIGINT AS id");
+	ok("CREATE VIEW s_decoy.orders AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW s_decoy.v AS SELECT * FROM orders");
+	denied("SELECT * FROM s_decoy.v");
+	ok("CREATE MACRO s_decoy.abs(x) AS 999");
+	ok("CREATE VIEW s_decoy.v_abs AS SELECT abs(-5) AS x FROM main.sales");
+	denied("SELECT * FROM s_decoy.v_abs");
+	ok("CREATE SCHEMA analytics");
+	ok("CREATE TABLE analytics.orders AS SELECT 7::BIGINT AS id");
+	ok("CREATE VIEW analytics.v AS SELECT id FROM orders");
+	auto non_main_view = run("SELECT * FROM analytics.v");
+	INFO("analytics.v error: " << (non_main_view->HasError() ? non_main_view->GetError() : "ok"));
+	REQUIRE_FALSE(non_main_view->HasError());
+
+	// Crew audit #797 P1 #5: View search path with state_catalog != default_database ('cfg_db' vs 'memory').
+	ok("ATTACH ':memory:' AS cfg_db");
+	ok("CREATE TABLE cfg_db.main.orders AS SELECT 99::BIGINT AS id");
+	ok("CREATE VIEW memory.main.priv_v AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW cfg_db.main.priv_v AS SELECT * FROM cfg_db.main.orders");
+	ok("CREATE VIEW cfg_db.main.v_ok AS SELECT * FROM main.orders");
+	// Reverse case: decoy in cfg_db.main vs safe in memory.main, while view lives in cfg_db.main.
+	ok("CREATE VIEW cfg_db.main.decoy_v AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW memory.main.decoy_v AS SELECT * FROM main.orders");
+	ok("CREATE VIEW cfg_db.main.v_decoy AS SELECT * FROM main.decoy_v");
+	const std::string prev_state_cat = state.state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.state_catalog = "cfg_db";
+	}
+	denied("SELECT * FROM cfg_db.main.v_decoy");
+	auto cfg_ok = run("SELECT * FROM cfg_db.main.v_ok");
+	INFO("cfg_db.main.v_ok error: " << (cfg_ok->HasError() ? cfg_ok->GetError() : "ok"));
+	REQUIRE_FALSE(cfg_ok->HasError());
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.state_catalog = prev_state_cat;
+	}
+
+	// Crew audit #804 P1 #1: nested-schema view cache collision (a.s.v vs b.s.v).
+	auto nested_res = conn.Query("CREATE SCHEMA n_a; CREATE SCHEMA n_a.s; CREATE SCHEMA n_b; CREATE SCHEMA n_b.s;");
+	if (!nested_res->HasError()) {
+		ok("CREATE TABLE n_a.s.orders AS SELECT 1::BIGINT AS id");
+		ok("CREATE VIEW n_a.s.v AS SELECT * FROM n_a.s.orders");
+		ok("CREATE VIEW n_b.s.orders AS SELECT * FROM private_s4.main.creds");
+		ok("CREATE VIEW n_b.s.v AS SELECT * FROM n_b.s.orders");
+		denied("SELECT * FROM n_a.s.v, n_b.s.v");
+	}
+
+	// Crew audit #789 P1 #5: Missing pure analytical DuckDB functions (->>, strlen, today, etc.).
+	auto ext_fns = run("SELECT '{\"a\":\"b\"}' ->> 'a', strlen('hello'), today(), list_first([1, 2]), "
+	                   "list_avg([1, 2]), json_exists('{\"a\":1}', '$.a')");
+	if (ext_fns->HasError()) {
+		INFO("ext_fns error: " << ext_fns->GetError());
+		CHECK(ext_fns->GetError().find("MESH_AUTHZ_DENIED") == std::string::npos);
+	}
+
+	// (d) Perf budget: RemoteSqlGuard AST check on 64 KiB SQL must complete in < 1 ms (timed directly on parsed
+	// ASTs via CheckRemoteSqlStatements, zero subtraction artifacts or clamping).
+	// 1) Realistic multi-predicate analytical 64 KiB query.
+	std::string analytical_sql = "SELECT id, sum(amount) FROM main.sales WHERE ";
+	for (int i = 0; analytical_sql.size() < 64 * 1024; ++i) {
+		if (i > 0) {
+			analytical_sql += " OR ";
+		}
+		analytical_sql += "(id = " + std::to_string(i) + " AND amount >= 0)";
+	}
+	analytical_sql += " GROUP BY id";
+	REQUIRE(analytical_sql.size() >= 64 * 1024);
+	// 2) Adversarial 11,500-literal 64 KiB IN-list.
+	std::string big_sql = "SELECT count(*) FROM main.sales WHERE id IN (0";
+	for (int i = 1; big_sql.size() < 65000; ++i) {
+		big_sql += "," + std::to_string(i);
+	}
+	big_sql += ") AND amount >= 0";
+	REQUIRE(big_sql.size() >= 64 * 1024 - 1024);
+
+	Parser p_analytical(Parser::GetBuiltinParser());
+	p_analytical.ParseQuery(analytical_sql);
+	Parser p_in(Parser::GetBuiltinParser());
+	p_in.ParseQuery(big_sql);
+
+	CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-a-warm", p_analytical.statements);
+	CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-in-warm", p_in.statements);
+	double best_analytical_guard_ms = 1e9;
+	double best_in_guard_ms = 1e9;
+	for (int r = 0; r < 5; ++r) {
+		const auto a0 = std::chrono::steady_clock::now();
+		CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-a-" + std::to_string(r),
+		                         p_analytical.statements);
+		const auto a1 = std::chrono::steady_clock::now();
+		best_analytical_guard_ms =
+		    std::min(best_analytical_guard_ms, std::chrono::duration<double, std::milli>(a1 - a0).count());
+
+		const auto t0 = std::chrono::steady_clock::now();
+		CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-in-" + std::to_string(r),
+		                         p_in.statements);
+		const auto t1 = std::chrono::steady_clock::now();
+		best_in_guard_ms = std::min(best_in_guard_ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
+	}
+	WARN("64 KiB analytical (multi-predicate, " << analytical_sql.size()
+	                                            << " B) guard_only: " << best_analytical_guard_ms << " ms");
+	WARN("64 KiB IN-list (" << big_sql.size() << " B) guard_only: " << best_in_guard_ms << " ms");
+	CHECK(best_analytical_guard_ms < 1.0);
+	CHECK(best_in_guard_ms < 1.0);
+
+	SetMeshExecutionBinder(*db.instance, nullptr);
+	ok("CALL mesh_down()");
+}
+
+TEST_CASE("S5: LoadStateFromSql verifies local admin revocation signatures instead of trusting bogus rows",
+          "[mesh_host][s5][security]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub_s5', listen := '', advertise := 'quack:hub_s5:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+	TestNodeKey victim;
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('victim', 'quack:victim:9500', " + SqlQuote(victim.pub) + ")")->HasError());
+
+	// Inject a forged row claiming issuer_id = 'hub_s5' (local node) with an invalid signature.
+	REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.revocations (revoked_node_id, revoked_pubkey, revoked_at, "
+	                         "reason, issuer_id, issuer_sig) VALUES ('victim', " +
+	                         SqlQuote(victim.pub) + ", TIMESTAMP '2026-12-27 00:00:00', 'forged', 'hub_s5', "
+	                         "'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')")
+	                  ->HasError());
+
+	conn.BeginTransaction();
+	REQUIRE(LoadStateFromSql(*conn.context, state));
+	conn.Commit();
+
+	CHECK(state.revocations.count("victim") == 0);
+	CHECK(state.revoked_pubkeys.count(victim.pub) == 0);
+	CHECK(state.links.count("victim") == 1);
+
+	// Legitimate local admin revocation survives mesh_rotate_key() + LoadStateFromSql reload,
+	// including across >kMaxKeyRotationHistory (8) rotations!
+	REQUIRE_FALSE(conn.Query("CALL mesh_revoke('victim', reason := 'test_legit')")->HasError());
+	for (int i = 0; i < 10; ++i) {
+		REQUIRE_FALSE(conn.Query("CALL mesh_rotate_key()")->HasError());
+	}
+	conn.BeginTransaction();
+	REQUIRE(LoadStateFromSql(*conn.context, state));
+	conn.Commit();
+	CHECK(state.revocations.count("victim") == 1);
+	CHECK(state.revoked_pubkeys.count(victim.pub) == 1);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unattended key rotation",
+          "[mesh_host][s5][security]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	TestNodeKey admin_k, peer_a, peer_a_stolen, peer_a_admin_new, peer_b;
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'worker_hub', listen := '', advertise := 'quack:wh:9500', "
+	                         "admin_pubkey := " + SqlQuote(admin_k.pub) +
+	                         ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	auto &state = GetMeshState(*db.instance);
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('peer_a', 'quack:peer_a:9500', " + SqlQuote(peer_a.pub) + ")")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CALL mesh_link_add('peer_b', 'quack:peer_b:9500', " + SqlQuote(peer_b.pub) + ")")->HasError());
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("peer_a", 1, R"([{"peer_id":"worker_hub"}])", peer_a),
+	                                    MakeSignedLsaJson("peer_b", 1, R"([{"peer_id":"worker_hub"}])", peer_b)}));
+
+	// 1) Local non-admin mesh_revoke is rejected when node does not hold admin_pubkey.
+	auto local_rev = conn.Query("CALL mesh_revoke('peer_b')");
+	REQUIRE(local_rev->HasError());
+	CHECK(local_rev->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+	// 2) Arbitrary peer-revokes-peer AND non-admin self-revocation fail across MergeLsdbSyncJson.
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({}, {MakeSignedRevocationJson("peer_b", peer_b.pub, "peer_a", peer_a),
+	                                        MakeSignedRevocationJson("peer_a", peer_a.pub, "peer_a", peer_a)}));
+	CHECK(state.revocations.count("peer_a") == 0);
+	CHECK(state.revocations.count("peer_b") == 0);
+	CHECK(state.links.count("peer_a") == 1);
+	CHECK(state.links.count("peer_b") == 1);
+
+	// 3) Stolen old key attempting unattended rotation (valid rotation_sig, NO admin_rotation_sig) is rejected.
+	std::string err, stolen_rot_sig, stolen_lsa_sig;
+	REQUIRE(quack_mesh::SignLsaRotation("peer_a", peer_a_stolen.pub, peer_a.keys.private_key, stolen_rot_sig, err));
+	REQUIRE(quack_mesh::SignLsaFields("peer_a", 1, 2, R"([{"peer_id":"worker_hub"}])", "", "", peer_a_stolen.pub,
+	                                  peer_a.pub, peer_a_stolen.keys.private_key, stolen_lsa_sig, err));
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({{{"node_id", "peer_a"},
+	                                     {"epoch", 1},
+	                                     {"seq", 2},
+	                                     {"links_json", R"([{"peer_id":"worker_hub"}])"},
+	                                     {"pubkey", peer_a_stolen.pub},
+	                                     {"prev_pubkey", peer_a.pub},
+	                                     {"sig", stolen_lsa_sig},
+	                                     {"rotation_sig", stolen_rot_sig}}}));
+	CHECK(state.lsdb.at("peer_a").pubkey == peer_a.pub);
+	CHECK(state.links.at("peer_a").pubkey == peer_a.pub);
+
+	// 4) Admin-authorized rotation succeeds on newer (epoch, seq) and ignores stale (epoch, seq).
+	std::string admin_rot_sig, new_lsa_sig, stale_lsa_sig;
+	REQUIRE(quack_mesh::SignLsaAdminRotation("peer_a", peer_a.pub, peer_a_admin_new.pub, admin_k.keys.private_key,
+	                                         admin_rot_sig, err));
+	REQUIRE(quack_mesh::SignLsaFields("peer_a", 1, 1, R"([{"peer_id":"worker_hub"}])", "", "", peer_a_admin_new.pub,
+	                                  peer_a.pub, peer_a_admin_new.keys.private_key, stale_lsa_sig, err));
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({{{"node_id", "peer_a"},
+	                                     {"epoch", 1},
+	                                     {"seq", 1},
+	                                     {"links_json", R"([{"peer_id":"worker_hub"}])"},
+	                                     {"pubkey", peer_a_admin_new.pub},
+	                                     {"prev_pubkey", peer_a.pub},
+	                                     {"sig", stale_lsa_sig},
+	                                     {"admin_rotation_sig", admin_rot_sig}}}));
+	CHECK(state.lsdb.at("peer_a").pubkey == peer_a.pub); // stale seq rejected
+
+	REQUIRE(quack_mesh::SignLsaFields("peer_a", 1, 3, R"([{"peer_id":"worker_hub"}])", "", "", peer_a_admin_new.pub,
+	                                  peer_a.pub, peer_a_admin_new.keys.private_key, new_lsa_sig, err));
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({{{"node_id", "peer_a"},
+	                                     {"epoch", 1},
+	                                     {"seq", 3},
+	                                     {"links_json", R"([{"peer_id":"worker_hub"}])"},
+	                                     {"pubkey", peer_a_admin_new.pub},
+	                                     {"prev_pubkey", peer_a.pub},
+	                                     {"sig", new_lsa_sig},
+	                                     {"admin_rotation_sig", admin_rot_sig}}}));
+	CHECK(state.lsdb.at("peer_a").pubkey == peer_a_admin_new.pub);
+	CHECK(state.links.at("peer_a").pubkey == peer_a_admin_new.pub);
+	// Crew audit #789 P1 #4: Admin-authorized rotation immediately drops prev_pubkey (zero grace window for stolen key).
+	CHECK(state.links.at("peer_a").prev_pubkey.empty());
+	auto stale_origin_env =
+	    conn.Query("SELECT * FROM mesh_exec(" +
+	               SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::PING, "", "", "peer_a",
+	                                       {"peer_a", "worker_hub"}, &peer_a.keys)) +
+	               ")");
+	CHECK(stale_origin_env->HasError());
+	CHECK((stale_origin_env->HasError() && stale_origin_env->GetError().find("MESH_BAD_SIGNATURE") != std::string::npos));
+
+	// 5) Admin-key-signed revocation succeeds, persists, and survives reload along with admin_pubkey.
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({}, {MakeSignedRevocationJson("peer_b", peer_b.pub, "mesh_admin", admin_k)}));
+	CHECK(state.revocations.count("peer_b") == 1);
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 1);
+	CHECK(state.links.count("peer_b") == 0);
+	CHECK(state.lsdb.count("peer_b") == 0);
+
+	conn.BeginTransaction();
+	REQUIRE(LoadStateFromSql(*conn.context, state));
+	conn.Commit();
+	CHECK(state.admin_pubkey_b64 == admin_k.pub);
+	CHECK(state.revocations.count("peer_b") == 1);
+	CHECK(state.revoked_pubkeys.count(peer_b.pub) == 1);
+
+	// 6) P0 #3: Multi-hop vouched peer lost-key recovery via admin_rotation_sig WITHOUT old-key rotation_sig.
+	TestNodeKey far_old, far_new;
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({MakeSignedLsaJson("peer_a", 4,
+	                                                      R"([{"peer_id":"worker_hub"},{"peer_id":"far_node","pubkey":")" +
+	                                                          far_old.pub + R"("}])",
+	                                                      peer_a_admin_new)}));
+	std::string far_admin_rot, far_lsa_sig;
+	REQUIRE(quack_mesh::SignLsaAdminRotation("far_node", far_old.pub, far_new.pub, admin_k.keys.private_key,
+	                                         far_admin_rot, err));
+	REQUIRE(quack_mesh::SignLsaFields("far_node", 1, 1, R"([{"peer_id":"peer_a"}])", "", "", far_new.pub, far_old.pub,
+	                                  far_new.keys.private_key, far_lsa_sig, err));
+	MergeLsdbSyncJson(*db.instance, state,
+	                  MakeLsdbSyncJson({{{"node_id", "far_node"},
+	                                     {"epoch", 1},
+	                                     {"seq", 1},
+	                                     {"links_json", R"([{"peer_id":"peer_a"}])"},
+	                                     {"pubkey", far_new.pub},
+	                                     {"prev_pubkey", far_old.pub},
+	                                     {"sig", far_lsa_sig},
+	                                     {"admin_rotation_sig", far_admin_rot}}}));
+	CHECK(state.lsdb.count("far_node") == 1);
+	if (state.lsdb.count("far_node") == 1) {
+		CHECK(state.lsdb.at("far_node").pubkey == far_new.pub);
+	}
+
+	// 7) P1 #5: Conflicting admin_pubkey on restart must fail clearly instead of silently ignoring.
+	TestNodeKey other_admin;
+	auto conflict_up = conn.Query("CALL mesh_up(node_id := 'worker_hub', listen := '', advertise := 'quack:wh:9500', "
+	                              "admin_pubkey := " + SqlQuote(other_admin.pub) +
+	                              ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+	CHECK(conflict_up->HasError());
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+
+	// 8) P1 #5: Invalid (non-32-byte) admin_pubkey rejected upfront before initializing state.
+	auto bad_admin_up = conn.Query("CALL mesh_up(node_id := 'bad_adm', listen := '', advertise := 'quack:ba:9500', "
+	                               "admin_pubkey := 'not-a-valid-key', host_managed_listener := true, "
+	                               "pull_interval := INTERVAL 0 SECOND)");
+	CHECK(bad_admin_up->HasError());
+	CHECK_FALSE(state.initialized);
+
+	// 9) Crew audit #789 P1 #3: admin_pubkey := 'self' makes this node the concrete admin key holder so
+	//    mesh_revoke works, and managed mesh_rotate_key() refuses rotation without admin authorization!
+	{
+		DBConfig self_cfg;
+		self_cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB self_db(nullptr, &self_cfg);
+		self_db.LoadStaticExtension<CoreFunctionsExtension>();
+		self_db.LoadStaticExtension<QuackMeshExtension>();
+		Connection self_conn(self_db);
+		auto &self_state = GetMeshState(*self_db.instance);
+		auto self_up = self_conn.Query("CALL mesh_up(node_id := 'self_adm', listen := '', advertise := 'quack:sa:9500', "
+		                               "admin_pubkey := 'self', host_managed_listener := true, "
+		                               "pull_interval := INTERVAL 0 SECOND)");
+		INFO((self_up->HasError() ? self_up->GetError() : "ok"));
+		REQUIRE_FALSE(self_up->HasError());
+		CHECK(self_state.admin_pubkey_b64 == self_state.identity_pubkey_b64);
+		TestNodeKey peer_s;
+		REQUIRE_FALSE(
+		    self_conn.Query("CALL mesh_link_add('peer_s', 'quack:peer_s:9500', " + SqlQuote(peer_s.pub) + ")")
+		        ->HasError());
+		auto rev_self_adm = self_conn.Query("CALL mesh_revoke('peer_s', reason := 'admin_ok')");
+		INFO((rev_self_adm->HasError() ? rev_self_adm->GetError() : "ok"));
+		CHECK_FALSE(rev_self_adm->HasError());
+		CHECK(self_state.revocations.count("peer_s") == 1);
+
+		const std::string pub_before_rot = self_state.identity_pubkey_b64;
+		auto bad_rot = self_conn.Query("CALL mesh_rotate_key()");
+		CHECK(bad_rot->HasError());
+		CHECK((bad_rot->HasError() && bad_rot->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
+		CHECK(self_state.identity_pubkey_b64 == pub_before_rot);
+		REQUIRE_FALSE(self_conn.Query("CALL mesh_down()")->HasError());
+	}
+
+	// 10) Crew audit #797 P1 #1-#4: cold restart with admin_pubkey := 'self', zero-arg unmanaged->managed upgrade,
+	//     pre-slice config without admin_pubkey column, and fail-closed upgrade with incompatible revocations.
+	{
+		const TempDbPath tmp_p1("s5_cold_admin");
+		std::string saved_pub;
+		{
+			DBConfig fc;
+			fc.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			DuckDB fdb(tmp_p1.path.string(), &fc);
+			fdb.LoadStaticExtension<CoreFunctionsExtension>();
+			fdb.LoadStaticExtension<QuackMeshExtension>();
+			Connection fconn(fdb);
+			REQUIRE_FALSE(fconn.Query("CALL mesh_up(node_id := 'cold_self', listen := '', advertise := 'quack:cs:9500', "
+			                          "admin_pubkey := 'self', host_managed_listener := true, "
+			                          "pull_interval := INTERVAL 0 SECOND)")
+			                  ->HasError());
+			auto &fstate = GetMeshState(*fdb.instance);
+			saved_pub = fstate.identity_pubkey_b64;
+			// Persist identity secret inside this file DB? Since allow_persistent_secrets=false, test
+			// cold-restart validation on a fresh DuckDB instance by calling mesh_up with the SAME file DB
+			// and verifying the error is NOT "conflicting admin_pubkey".
+		}
+		{
+			DBConfig fc;
+			fc.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+			DuckDB fdb(tmp_p1.path.string(), &fc);
+			fdb.LoadStaticExtension<CoreFunctionsExtension>();
+			fdb.LoadStaticExtension<QuackMeshExtension>();
+			Connection fconn(fdb);
+			auto restart = fconn.Query("CALL mesh_up(node_id := 'cold_self', listen := '', advertise := 'quack:cs:9500', "
+			                           "admin_pubkey := 'self', host_managed_listener := true, "
+			                           "pull_interval := INTERVAL 0 SECOND)");
+			REQUIRE(restart->HasError()); // missing temporary identity secret is expected
+			INFO("cold restart error: " << restart->GetError());
+			CHECK(restart->GetError().find("conflicting admin_pubkey") == std::string::npos);
+		}
+	}
+	{
+		DBConfig ucfg;
+		ucfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB udb(nullptr, &ucfg);
+		udb.LoadStaticExtension<CoreFunctionsExtension>();
+		udb.LoadStaticExtension<QuackMeshExtension>();
+		Connection uconn(udb);
+		auto &ustate = GetMeshState(*udb.instance);
+		REQUIRE_FALSE(uconn.Query("CALL mesh_up(node_id := 'upg_node', listen := '', advertise := 'quack:u:9500', "
+		                          "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+		                  ->HasError());
+		TestNodeKey peer_u, ext_admin;
+		REQUIRE_FALSE(
+		    uconn.Query("CALL mesh_link_add('peer_u', 'quack:peer_u:9500', " + SqlQuote(peer_u.pub) + ")")->HasError());
+		REQUIRE_FALSE(uconn.Query("CALL mesh_revoke('peer_u', reason := 'old_unmanaged')")->HasError());
+
+		// P1 #4: upgrading to an external admin_pubkey with incompatible existing revocation MUST fail closed!
+		auto bad_upg = uconn.Query("CALL mesh_up(admin_pubkey := " + SqlQuote(ext_admin.pub) +
+		                           ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		CHECK(bad_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
+
+		// Crew audit #804 P1 #2: persisted unpinned self-revocation in _quack_mesh.revoked_pubkeys MUST fail
+		// unmanaged -> managed upgrade (since LoadStateFromSql ignores revoked_pubkeys in managed mode).
+		TestNodeKey kp_key;
+		auto kp_rev = MakeSignedRevocationJson("unpinned_peer", kp_key.pub, "unpinned_peer", kp_key);
+		REQUIRE_FALSE(uconn.Query("INSERT INTO _quack_mesh.revoked_pubkeys (pubkey, revoked_node_id, revoked_at, "
+		                          "reason, issuer_id, issuer_sig) VALUES (" +
+		                          SqlQuote(kp_key.pub) + ", 'unpinned_peer', TIMESTAMP '2023-11-14 22:13:20', "
+		                          "'test', 'unpinned_peer', " +
+		                          SqlQuote(kp_rev["issuer_sig"].get<std::string>()) + ")")
+		                  ->HasError());
+		auto kt_upg = uconn.Query("CALL mesh_up(admin_pubkey := 'self', host_managed_listener := true, "
+		                          "pull_interval := INTERVAL 0 SECOND)");
+		CHECK(kt_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
+		// Also reject upgrading with admin_pubkey equal to the revoked tombstone's own key!
+		auto kt_self_upg = uconn.Query("CALL mesh_up(admin_pubkey := " + SqlQuote(kp_key.pub) +
+		                               ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		CHECK(kt_self_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
+		REQUIRE_FALSE(uconn.Query("DELETE FROM _quack_mesh.revoked_pubkeys WHERE pubkey = " + SqlQuote(kp_key.pub))
+		                  ->HasError());
+
+		// P1 #2: zero-arg upgrade with admin_pubkey := 'self' upgrades, re-signs local revocations, and persists!
+		auto ok_upg = uconn.Query("CALL mesh_up(admin_pubkey := 'self', host_managed_listener := true, "
+		                          "pull_interval := INTERVAL 0 SECOND)");
+		INFO((ok_upg->HasError() ? ok_upg->GetError() : "ok"));
+		REQUIRE_FALSE(ok_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64 == ustate.identity_pubkey_b64);
+		uconn.BeginTransaction();
+		REQUIRE(LoadStateFromSql(*uconn.context, ustate));
+		uconn.Commit();
+		CHECK(ustate.admin_pubkey_b64 == ustate.identity_pubkey_b64);
+		CHECK(ustate.revocations.count("peer_u") == 1);
+
+		// P1 #3: drop admin_pubkey column from _quack_mesh.config to simulate pre-slice DB and restart cleanly!
+		REQUIRE_FALSE(uconn.Query("ALTER TABLE _quack_mesh.config DROP COLUMN admin_pubkey")->HasError());
+		auto pre_slice_up =
+		    uconn.Query("CALL mesh_up(node_id := 'upg_node', listen := '', advertise := 'quack:u:9500', "
+		                "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		INFO((pre_slice_up->HasError() ? pre_slice_up->GetError() : "ok"));
+		REQUIRE_FALSE(pre_slice_up->HasError());
+		REQUIRE_FALSE(uconn.Query("CALL mesh_down()")->HasError());
+	}
+}
+
+TEST_CASE("S4: Hardened DBConfig enable_external_access=false + default_database macro shadow",
+          "[mesh_host][s4][security]") {
+	const TempDbPath tmp("s4_hardened");
+	const std::string csv = tmp.path.string() + ".csv";
+	// Create CSV before locking external access.
+	{
+		DuckDB prep_db(nullptr);
+		Connection prep_conn(prep_db);
+		REQUIRE_FALSE(prep_conn.Query("COPY (SELECT 'secret' AS s) TO " + SqlQuote(csv))->HasError());
+	}
+
+	DBConfig cfg;
+	cfg.SetOptionByName("enable_external_access", Value::BOOLEAN(false));
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("ATTACH ':memory:' AS alt_state")->HasError());
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'h_node', state_catalog := 'alt_state', listen := '', "
+	                         "advertise := 'quack:h:9500', host_managed_listener := true, "
+	                         "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE memory.main.items AS SELECT 1::BIGINT AS id, 42::BIGINT AS v")->HasError());
+	// Macro lives in default_database ('memory.main'), NOT in state_catalog ('alt_state.main').
+	REQUIRE_FALSE(conn.Query("CREATE MACRO memory.main.abs(x) AS 999")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	auto run = [&](const std::string &sql) {
+		return conn.Query("SELECT * FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, sql)) + ")");
+	};
+	// Allowlisted analytical query works under hardened DBConfig.
+	auto ok_res = run("SELECT id, v FROM memory.main.items");
+	INFO((ok_res->HasError() ? ok_res->GetError() : "ok"));
+	REQUIRE_FALSE(ok_res->HasError());
+	// Macro in default_database MUST be caught even when state_catalog != default_database.
+	auto shadow_res = run("SELECT abs(-5)");
+	CHECK(shadow_res->HasError());
+	CHECK((shadow_res->HasError() && shadow_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
+	// Raw file read fails under both RemoteSqlGuard and hardened DBConfig.
+	auto file_res = run("SELECT * FROM " + SqlQuote(csv));
+	CHECK(file_res->HasError());
+	CHECK((file_res->HasError() && file_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
 
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }

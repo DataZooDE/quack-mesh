@@ -61,3 +61,66 @@ TEST_CASE("quack-oauth SQL builders and mesh_key fallback evaluation", "[auth_br
 	REQUIRE_FALSE(bad_sig.allowed);
 	REQUIRE(bad_sig.code == "MESH_BAD_SIGNATURE");
 }
+
+TEST_CASE("S4: Remote SQL function guard uses strict allowlist, not denylist", "[auth_bridge][s4][security]") {
+	// Previously unblocked under denylist: mcp_*, SAP/ERPL readers, arbitrary UDFs, dynamic SQL/file readers.
+	for (const char *blocked : {"mcp_call",
+	                            "mcp_tools",
+	                            "mcp_resources",
+	                            "mcp_read_resource",
+	                            "sap_read_table",
+	                            "sap_query",
+	                            "erpl_query",
+	                            "rfc_call",
+	                            "evil_udf",
+	                            "custom_secret_reader",
+	                            "read_csv",
+	                            "read_csv_auto",
+	                            "read_parquet",
+	                            "read_text",
+	                            "read_blob",
+	                            "glob",
+	                            "getenv",
+	                            "current_setting",
+	                            "which_secret",
+	                            "nextval",
+	                            "setval",
+	                            "write_log",
+	                            "json_serialize_plan",
+	                            "json_serialize_sql",
+	                            "json_execute_serialized_sql",
+	                            "parse_filename",
+	                            "mesh_invite",
+	                            "mesh_revoke",
+	                            "quack_query",
+	                            "tunnel_list",
+	                            "http_get",
+	                            "query",
+	                            "query_table",
+	                            "shell",
+	                            "eval",
+	                            "exec"}) {
+		INFO("Expected forbidden function: " << blocked);
+		CHECK(IsForbiddenRemoteMeshFunction(blocked));
+	}
+
+	// Safe analytical built-in functions and operators remain allowed.
+	for (const char *allowed : {"+",           "-",           "*",          "/",
+	                            "=",           "<>",          "<",          "<=",
+	                            ">",           ">=",          "||",         "~~",
+	                            "abs",         "round",       "sum",        "count",
+	                            "avg",         "min",         "max",        "lower",
+	                            "upper",       "concat",      "coalesce",   "nullif",
+	                            "length",      "substring",   "trim",       "json_extract",
+	                            "json_extract_string",        "regexp_matches",
+	                            "date_trunc",  "strftime",    "list_value", "struct_pack",
+	                            "array_slice", "mesh_bloom_contains",
+	                            "->>",         "->",          "strlen",     "today",
+	                            "row",         "overlay",     "str_split",  "sha1",
+	                            "bit_length",  "octet_length", "list_avg",  "list_count",
+	                            "list_first",  "map_contains", "json_exists", "struct_concat",
+	                            "fmod",        "wavg",        "days_in_month"}) {
+		INFO("Expected allowed function: " << allowed);
+		CHECK_FALSE(IsForbiddenRemoteMeshFunction(allowed));
+	}
+}

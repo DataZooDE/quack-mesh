@@ -1129,6 +1129,18 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool has_tunnel_port_param = HasNamedParam(input, "tunnel_port");
 	const bool has_tunnel_remote_port_param = HasNamedParam(input, "tunnel_remote_port");
 	const bool has_mdns_param = HasNamedParam(input, "mdns");
+	const bool has_admin_pubkey_param = HasNamedParam(input, "admin_pubkey");
+	const string req_admin_pubkey_raw = has_admin_pubkey_param ? GetStringParam(input, "admin_pubkey") : "";
+	const bool req_admin_self = (req_admin_pubkey_raw == "self");
+	const string req_admin_pubkey = req_admin_self ? "" : req_admin_pubkey_raw;
+	if (!req_admin_pubkey.empty()) {
+		std::vector<uint8_t> decoded_admin;
+		if (!quack_mesh::Base64UrlDecode(req_admin_pubkey, decoded_admin) ||
+		    decoded_admin.size() != quack_mesh::kEd25519PublicKeyBytes) {
+			throw InvalidInputException(
+			    "mesh_up: invalid admin_pubkey (expected 'self' or base64url-encoded 32-byte Ed25519 public key)");
+		}
+	}
 	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
 	const bool has_pull_interval_param = HasNamedParam(input, "pull_interval");
 
@@ -1307,6 +1319,15 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		// Explicit envelope-trust reconfig without cluster_token should not keep requiring an old cluster_token.
 		eff_cluster_token.clear();
 	}
+	if (has_persisted && has_admin_pubkey_param && !persisted.admin_pubkey_b64.empty()) {
+		const bool matches_self = req_admin_self && persisted.admin_pubkey_b64 == persisted.pubkey_b64;
+		if (!matches_self && req_admin_pubkey != persisted.admin_pubkey_b64) {
+			throw InvalidInputException(
+			    "mesh_up: conflicting admin_pubkey for existing node '%s' (cannot change mesh admin authority on "
+			    "restart)",
+			    persisted.node_id);
+		}
+	}
 	ValidateFlatDnsTrust(eff_dns_domain, eff_tunnel_secret, eff_mdns_enabled, eff_auth_mode, eff_cluster_token,
 	                     eff_dns_trust);
 
@@ -1331,6 +1352,10 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		state.state_catalog = target_catalog;
 		state.state_in_memory = target_in_memory;
 		const bool loaded = has_persisted ? LoadStateFromSql(context, state) : false;
+		if (loaded) {
+			// Migrate pre-slice schemas (e.g. missing config.admin_pubkey) before any PersistConfigRow call.
+			EnsureMeshSchema(*context.db, state);
+		}
 
 		state.ssl_cert_file = eff_ssl_cert;
 		state.ssl_key_file = eff_ssl_key;
@@ -1402,49 +1427,176 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			ClearDnsCache(state);
 		}
 
+		// Shared one-way unmanaged -> managed upgrade helper (fails closed if any existing revocation or
+		// key-only tombstone would be dropped/resurrected on reload under the new admin_pubkey).
+		// Runs under state.mu for identity snapshot + check + mutation; returns rollback closure on SQL failure.
+		std::vector<quack_mesh::RevocationRecord> prev_rev_records_snapshot;
+		string prev_admin_pubkey_snapshot;
+		bool admin_upgrade_applied = false;
+		auto rollback_admin_upgrade = [&]() {
+			if (!admin_upgrade_applied) {
+				return;
+			}
+			std::lock_guard<std::mutex> guard(state.mu);
+			state.admin_pubkey_b64 = std::move(prev_admin_pubkey_snapshot);
+			state.revocation_records = std::move(prev_rev_records_snapshot);
+			admin_upgrade_applied = false;
+		};
+		auto apply_admin_upgrade = [&]() -> bool {
+			if (!has_admin_pubkey_param) {
+				return false;
+			}
+			vector<quack_mesh::RevocationRecord> resigned_revs;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				if (!state.admin_pubkey_b64.empty()) {
+					return false;
+				}
+				const string target_admin_pub = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
+				if (target_admin_pub.empty()) {
+					throw InvalidInputException(
+					    "mesh_up: cannot set admin_pubkey := 'self' when local identity public key is empty");
+				}
+				if (state.revoked_pubkeys.count(target_admin_pub) > 0) {
+					throw InvalidInputException(
+					    "mesh_up: cannot upgrade to a revoked public key as admin_pubkey");
+				}
+				const bool is_self_admin = (target_admin_pub == state.identity_pubkey_b64);
+				// Verify every active revocation/tombstone is compatible with target_admin_pub.
+				std::unordered_set<string> covered_nodes;
+				std::unordered_set<string> covered_pubkeys;
+				for (const auto &rev : state.revocation_records) {
+					// LoadStateFromSql only loads _quack_mesh.revoked_pubkeys in unmanaged mode, so any
+					// key-only tombstone (not backed by state.revocations) would vanish on reload in managed mode.
+					if (rev.revoked_node_id.empty() || state.revocations.count(rev.revoked_node_id) == 0) {
+						throw InvalidInputException(
+						    "mesh_up: cannot upgrade to admin_pubkey while key-only revoked_pubkeys tombstone "
+						    "exists for '%s' (would be dropped on reload)",
+						    rev.revoked_pubkey);
+					}
+					const bool verifies_new = quack_mesh::VerifyRevocationSignature(rev, target_admin_pub);
+					if (verifies_new) {
+						covered_nodes.insert(rev.revoked_node_id);
+						if (!rev.revoked_pubkey.empty()) {
+							covered_pubkeys.insert(rev.revoked_pubkey);
+						}
+					} else if (is_self_admin && rev.issuer_id == state.node_id && state.identity_keys) {
+						quack_mesh::RevocationRecord updated = rev;
+						updated.issuer_sig.clear();
+						string sign_err;
+						if (!quack_mesh::SignRevocation(updated, state.identity_keys->private_key, sign_err)) {
+							throw InvalidInputException(
+							    "mesh_up: failed to re-sign local revocation during admin_pubkey upgrade: %s",
+							    sign_err);
+						}
+						covered_nodes.insert(updated.revoked_node_id);
+						if (!updated.revoked_pubkey.empty()) {
+							covered_pubkeys.insert(updated.revoked_pubkey);
+						}
+						resigned_revs.push_back(std::move(updated));
+					} else {
+						throw InvalidInputException(
+						    "mesh_up: cannot upgrade to admin_pubkey while incompatible revocation exists for "
+						    "'%s' (would be dropped on reload)",
+						    rev.revoked_node_id);
+					}
+				}
+				for (const auto &kv : state.revocations) {
+					if (covered_nodes.count(kv.first) == 0) {
+						throw InvalidInputException(
+						    "mesh_up: cannot upgrade to admin_pubkey while unverified revocation exists for '%s'",
+						    kv.first);
+					}
+				}
+				for (const auto &pk : state.revoked_pubkeys) {
+					if (covered_pubkeys.count(pk) == 0) {
+						throw InvalidInputException(
+						    "mesh_up: cannot upgrade to admin_pubkey while unverified revoked pubkey tombstone "
+						    "exists");
+					}
+				}
+				// Snapshot before committing in-memory mutation so SQL failure can roll back cleanly.
+				prev_admin_pubkey_snapshot = state.admin_pubkey_b64;
+				prev_rev_records_snapshot = state.revocation_records;
+				for (const auto &up : resigned_revs) {
+					for (auto &rec : state.revocation_records) {
+						if (rec.revoked_node_id == up.revoked_node_id && rec.issuer_id == state.node_id) {
+							rec.issuer_sig = up.issuer_sig;
+						}
+					}
+				}
+				state.admin_pubkey_b64 = target_admin_pub;
+				admin_upgrade_applied = true;
+			}
+			try {
+				for (const auto &up : resigned_revs) {
+					PersistRevocationRow(*context.db, state, up.revoked_node_id, up.revoked_pubkey, up.revoked_at_ms,
+					                     up.reason, up.issuer_id, up.issuer_sig);
+				}
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
+			}
+			return true;
+		};
+
 		if (req_node_id.empty()) {
 			// Zero-arg restart recovery: CALL mesh_up()
-			if (!req_listen.empty()) {
-				if (!state.host_managed_listener && state.serving &&
-				    (req_listen != state.listen || !ssl_cert.empty())) {
-					StopQuackListener(*context.db, state);
+			const bool upgraded_admin = apply_admin_upgrade();
+			try {
+				if (!req_listen.empty()) {
+					if (!state.host_managed_listener && state.serving &&
+					    (req_listen != state.listen || !ssl_cert.empty())) {
+						StopQuackListener(*context.db, state);
+					}
+					state.listen = req_listen;
 				}
-				state.listen = req_listen;
-			}
-			if (!req_advertise.empty()) {
-				state.advertise = req_advertise;
-			}
-			if (!state.listen.empty() && !state.host_managed_listener) {
-				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
-			}
-			if (has_dns_domain_param || has_dns_port_param || has_dns_trust_param || has_dns_srv_param ||
-			    has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param || has_tunnel_tag_param ||
-			    has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param || !req_listen.empty() ||
-			    !req_advertise.empty()) {
-				PersistConfigRow(*context.db, state, NowEpochMs());
-			}
-			if (has_cluster_token_param || has_dns_trust_param) {
-				PersistClusterTokenSecret(context, state);
+				if (!req_advertise.empty()) {
+					state.advertise = req_advertise;
+				}
+				if (!state.listen.empty() && !state.host_managed_listener) {
+					StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+				}
+				if (has_cluster_token_param || has_dns_trust_param) {
+					PersistClusterTokenSecret(context, state);
+				}
+				if (upgraded_admin || has_dns_domain_param || has_dns_port_param || has_dns_trust_param ||
+				    has_dns_srv_param || has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param ||
+				    has_tunnel_tag_param || has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param ||
+				    !req_listen.empty() || !req_advertise.empty()) {
+					PersistConfigRow(*context.db, state, NowEpochMs());
+					admin_upgrade_applied = false; // committed to SQL; do not roll back memory afterwards
+				}
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
 			}
 		} else if (loaded && state.node_id == req_node_id) {
-			if (!req_listen.empty()) {
-				if (!state.host_managed_listener && state.serving &&
-				    (req_listen != state.listen || !ssl_cert.empty())) {
-					StopQuackListener(*context.db, state);
+			apply_admin_upgrade();
+			try {
+				if (!req_listen.empty()) {
+					if (!state.host_managed_listener && state.serving &&
+					    (req_listen != state.listen || !ssl_cert.empty())) {
+						StopQuackListener(*context.db, state);
+					}
+					state.listen = req_listen;
 				}
-				state.listen = req_listen;
+				if (!req_advertise.empty()) {
+					state.advertise = req_advertise;
+				}
+				if (has_auth_mode_param) {
+					state.auth_mode = canonical_auth_mode;
+				}
+				if (!state.listen.empty() && !state.host_managed_listener) {
+					StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
+				}
+				PersistClusterTokenSecret(context, state);
+				PersistConfigRow(*context.db, state, NowEpochMs());
+				admin_upgrade_applied = false;
+			} catch (...) {
+				rollback_admin_upgrade();
+				throw;
 			}
-			if (!req_advertise.empty()) {
-				state.advertise = req_advertise;
-			}
-			if (has_auth_mode_param) {
-				state.auth_mode = canonical_auth_mode;
-			}
-			if (!state.listen.empty() && !state.host_managed_listener) {
-				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
-			}
-			PersistClusterTokenSecret(context, state);
-			PersistConfigRow(*context.db, state, NowEpochMs());
 		} else {
 			// BUG-7 (F2): On initial bootstrap, bind Quack listener BEFORE persisting _quack_mesh.config
 			// or setting state.initialized = true so port-in-use errors never brick the database!
@@ -1484,6 +1636,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				state.auth_mode = canonical_auth_mode;
 				state.identity_pubkey_b64 =
 				    quack_mesh::Base64UrlEncode(gen_keys->public_key.data(), gen_keys->public_key.size());
+				state.admin_pubkey_b64 = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
 				state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(gen_keys->public_key);
 				state.identity_keys = std::move(gen_keys);
 				RecomputeRoutingTableLocked(state);
@@ -1616,6 +1769,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			state.prev_identity_keys_history.clear();
 			state.identity_pubkey_b64.clear();
 			state.prev_identity_pubkey_b64.clear();
+			state.admin_pubkey_b64.clear();
 			state.key_rotation_sig.clear();
 			state.key_rotation_chain.clear();
 			state.identity_fingerprint.clear();
@@ -2151,6 +2305,10 @@ unique_ptr<GlobalTableFunctionState> MeshRevokeInit(ClientContext &context, Tabl
 	}
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty() && state.identity_pubkey_b64 != state.admin_pubkey_b64) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_revoke requires the configured mesh admin key on this node");
+		}
 		auto existing_rev = state.revocations.find(target_id);
 		if (existing_rev != state.revocations.end() && !existing_rev->second.empty() && revoked_pubkey.empty()) {
 			revoked_pubkey = existing_rev->second; // monotonic: sign & persist existing known key
@@ -3392,6 +3550,14 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 		throw InvalidInputException(
 		    "MESH_NOT_READY: mesh_rotate_key: node is not initialized; run CALL mesh_up(...) first");
 	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty()) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_rotate_key cannot rotate a managed node's identity key without mesh admin "
+			    "authorization");
+		}
+	}
 	auto next_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 	string err;
 	if (!quack_mesh::GenerateEd25519KeyPair(*next_keys, err)) {
@@ -3399,8 +3565,14 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	}
 	const string new_pub_b64 =
 	    quack_mesh::Base64UrlEncode(next_keys->public_key.data(), next_keys->public_key.size());
+	vector<quack_mesh::RevocationRecord> resigned_local_revs;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty()) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_rotate_key cannot rotate a managed node's identity key without mesh admin "
+			    "authorization");
+		}
 		string rot_sig;
 		if (state.identity_keys &&
 		    !quack_mesh::SignLsaRotation(state.node_id, new_pub_b64, state.identity_keys->private_key, rot_sig, err)) {
@@ -3420,6 +3592,18 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 				state.key_rotation_chain.erase(state.key_rotation_chain.begin());
 			}
 		}
+		// Re-sign active local-admin revocations with the new key before pruning old rotation chain entries
+		// so durable local revocations survive >kMaxKeyRotationHistory rotations across reload.
+		for (auto &rev : state.revocation_records) {
+			if (rev.issuer_id == state.node_id && !rev.revoked_node_id.empty()) {
+				quack_mesh::RevocationRecord updated = rev;
+				updated.issuer_sig.clear();
+				if (quack_mesh::SignRevocation(updated, next_keys->private_key, err)) {
+					rev = updated;
+					resigned_local_revs.push_back(std::move(updated));
+				}
+			}
+		}
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
 		state.key_rotated_at_ms = NowEpochMs();
 		state.key_rotation_sig = std::move(rot_sig);
@@ -3429,6 +3613,10 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	}
 	PersistIdentitySecret(context, state);
 	PersistConfigRow(*context.db, state, NowEpochMs());
+	for (const auto &rev : resigned_local_revs) {
+		PersistRevocationRow(*context.db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms,
+		                     rev.reason, rev.issuer_id, rev.issuer_sig);
+	}
 	PublishSelfLsa(*context.db, state);
 	WakeBackgroundGossipAgent(state);
 
@@ -3693,6 +3881,7 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("tunnel_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("tunnel_remote_port"), LogicalType::INTEGER, Value(LogicalType::INTEGER));
 		sig.AddKeywordOnly(Identifier("mdns"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
+		sig.AddKeywordOnly(Identifier("admin_pubkey"), LogicalType::VARCHAR, Value(LogicalType::VARCHAR));
 		sig.AddKeywordOnly(Identifier("host_managed_listener"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		sig.AddKeywordOnly(Identifier("host_managed_export"), LogicalType::BOOLEAN, Value(LogicalType::BOOLEAN));
 		TableFunction fn("mesh_up", std::move(sig), ScanVectorRows, MeshUpBind, MeshUpInit);

@@ -1,3 +1,4 @@
+#include "quack_mesh/auth_bridge_core.hpp"
 #include "quack_mesh/expr_serializer.hpp"
 #include "quack_mesh/mesh_exec.hpp"
 
@@ -490,7 +491,8 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			sql_out = "(" + lhs + " NOT ILIKE " + rhs + ")";
 			return true;
 		}
-		if (fname == "mesh_semi_join_collect" || !IsSafeSqlFunctionIdentifier(raw_name)) {
+		if (fname == "mesh_semi_join_collect" || !IsSafeSqlFunctionIdentifier(raw_name) ||
+		    !quack_mesh::IsAllowedRemoteMeshFunction(fname)) {
 			return false;
 		}
 		// The result depends on argument names (struct_pack, alias, ...): the generated SQL does not carry them
@@ -533,7 +535,8 @@ bool TryDeparseBoundExpr(const Expression &expr, const BindingMap &bindings, str
 			base = "COUNT(*)";
 		} else if (children.size() == 1) {
 			const string emit_name = (fname == "sum_no_overflow") ? "SUM" : StringUtil::Upper(raw_name);
-			if (!IsSafeSqlFunctionIdentifier(emit_name)) {
+			if (!IsSafeSqlFunctionIdentifier(emit_name) ||
+			    !quack_mesh::IsAllowedRemoteMeshFunction(StringUtil::Lower(emit_name))) {
 				return false;
 			}
 			string arg;

@@ -178,6 +178,53 @@ bool VerifyLsaRotation(const std::string &node_id, const std::string &new_pubkey
 	return VerifyEd25519(old_pubkey_b64url, LsaRotationCanonicalBytes(node_id, new_pubkey), rotation_sig_b64url);
 }
 
+std::string LsaAdminRotationCanonicalBytes(const std::string &node_id, const std::string &old_pubkey,
+                                           const std::string &new_pubkey) {
+	return "admin_rotate|" + node_id + "|" + old_pubkey + "|" + new_pubkey;
+}
+
+bool SignLsaAdminRotation(const std::string &node_id, const std::string &old_pubkey, const std::string &new_pubkey,
+                          const std::array<uint8_t, kEd25519PrivateKeyBytes> &admin_private_key, std::string &sig_out,
+                          std::string &err) {
+	if (node_id.empty() || old_pubkey.empty() || new_pubkey.empty()) {
+		err = "empty node_id, old_pubkey, or new_pubkey";
+		return false;
+	}
+	return SignEd25519(admin_private_key, LsaAdminRotationCanonicalBytes(node_id, old_pubkey, new_pubkey), sig_out,
+	                   err);
+}
+
+bool VerifyLsaAdminRotation(const std::string &node_id, const std::string &old_pubkey, const std::string &new_pubkey,
+                            const std::string &admin_sig_b64url, const std::string &admin_pubkey_b64url) {
+	if (node_id.empty() || old_pubkey.empty() || new_pubkey.empty() || admin_sig_b64url.empty() ||
+	    admin_pubkey_b64url.empty()) {
+		return false;
+	}
+	return VerifyEd25519(admin_pubkey_b64url, LsaAdminRotationCanonicalBytes(node_id, old_pubkey, new_pubkey),
+	                     admin_sig_b64url);
+}
+
+void Lsdb::SetAdminPubkey(const std::string &admin_pubkey_b64url) {
+	admin_pubkey_ = admin_pubkey_b64url;
+}
+
+const std::string &Lsdb::GetAdminPubkey() const {
+	return admin_pubkey_;
+}
+
+bool Lsdb::IsRevocationAuthorized(const RevocationRecord &rev, const std::string &issuer_pubkey_b64url) const {
+	if (rev.revoked_node_id.empty() || rev.issuer_id.empty() || issuer_pubkey_b64url.empty()) {
+		return false;
+	}
+	if (!admin_pubkey_.empty()) {
+		// Managed mesh: single concrete admin key is sole revocation authority.
+		return issuer_pubkey_b64url == admin_pubkey_;
+	}
+	// Unmanaged mesh: reject arbitrary peer-revokes-peer; allow self-revocation only with matching non-empty key.
+	return rev.issuer_id == rev.revoked_node_id && !rev.revoked_pubkey.empty() &&
+	       rev.revoked_pubkey == issuer_pubkey_b64url;
+}
+
 bool Lsdb::ApplyVerifiedRevocation(const RevocationRecord &rev) {
 	if (rev.revoked_node_id.empty() && rev.revoked_pubkey.empty()) {
 		return false;
@@ -209,8 +256,16 @@ LsaMergeStatus Lsdb::MergeLsa(const Lsa &lsa, int64_t now_ms) {
 	}
 
 	auto existing = lsas_.find(lsa.node_id);
-	if (existing != lsas_.end() && !IsNewerSequence(lsa, existing->second)) {
-		return LsaMergeStatus::IGNORED_STALE;
+	if (existing != lsas_.end()) {
+		if (!IsNewerSequence(lsa, existing->second)) {
+			return LsaMergeStatus::IGNORED_STALE;
+		}
+		if (!admin_pubkey_.empty() && !existing->second.pubkey.empty() && lsa.pubkey != existing->second.pubkey) {
+			if (!VerifyLsaAdminRotation(lsa.node_id, existing->second.pubkey, lsa.pubkey, lsa.admin_rotation_sig,
+			                            admin_pubkey_)) {
+				return LsaMergeStatus::REJECTED_MALFORMED;
+			}
+		}
 	}
 
 	Lsa stored = lsa;
@@ -223,6 +278,10 @@ bool Lsdb::RecordRevocation(const RevocationRecord &rev, const std::string &issu
 	err.clear();
 	if (rev.revoked_node_id.empty() && rev.revoked_pubkey.empty()) {
 		err = "revocation must target a node_id or pubkey";
+		return false;
+	}
+	if (!IsRevocationAuthorized(rev, issuer_pubkey_b64url)) {
+		err = "revocation issuer is not authorized";
 		return false;
 	}
 	if (!VerifyRevocationSignature(rev, issuer_pubkey_b64url)) {

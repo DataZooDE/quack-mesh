@@ -45,6 +45,7 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -98,6 +99,26 @@ struct RemoteSqlGuard {
 	/// The mesh_tmp table of this write: the only target of WRITE_STAGE, readable by WRITE_COMMIT.
 	const string stage_table;
 	int depth = 0;
+	vector<CatalogSearchEntry> active_search_path;
+	string search_path_key;
+	std::unordered_set<string> verified_safe_functions;
+	std::unordered_set<string> verified_safe_tables;
+	std::unordered_set<string> active_views;
+
+	struct ScopedSearchPath {
+		RemoteSqlGuard &guard;
+		vector<CatalogSearchEntry> prev_path;
+		string prev_key;
+		ScopedSearchPath(RemoteSqlGuard &g, vector<CatalogSearchEntry> new_path, string new_key)
+		    : guard(g), prev_path(std::move(g.active_search_path)), prev_key(std::move(g.search_path_key)) {
+			guard.active_search_path = std::move(new_path);
+			guard.search_path_key = std::move(new_key);
+		}
+		~ScopedSearchPath() {
+			guard.active_search_path = std::move(prev_path);
+			guard.search_path_key = std::move(prev_key);
+		}
+	};
 
 	[[noreturn]] static void Deny(const string &what) {
 		throw InvalidInputException("MESH_AUTHZ_DENIED: %s is forbidden via remote mesh_exec", what);
@@ -122,14 +143,116 @@ struct RemoteSqlGuard {
 		return catalog == Identifier(state_catalog) || catalog == DatabaseManager::GetDefaultDatabase(*conn.context);
 	}
 
-	void CheckExpression(const ParsedExpression &expr, const identifier_set_t &ctes) {
-		Nesting nesting(depth);
-		if (expr.GetExpressionClass() == ExpressionClass::FUNCTION) {
-			const auto &name = expr.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-			if (quack_mesh::IsForbiddenRemoteMeshFunction(StringUtil::Lower(name))) {
-				Deny("function '" + name + "'");
+	void CheckFunctionMacroShadow(const string &schema, const string &name, CatalogType macro_type) {
+		bool is_user_macro = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			const string target_schema = schema.empty() ? "main" : schema;
+			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
+			const CatalogType fn_type =
+			    (macro_type == CatalogType::TABLE_MACRO_ENTRY) ? CatalogType::TABLE_FUNCTION_ENTRY
+			                                                   : CatalogType::SCALAR_FUNCTION_ENTRY;
+			auto is_forbidden_entry = [](CatalogEntry &entry) -> bool {
+				const string res_cat = StringUtil::Lower(entry.ParentCatalog().GetName().GetIdentifierName());
+				const bool is_macro =
+				    entry.type == CatalogType::MACRO_ENTRY || entry.type == CatalogType::TABLE_MACRO_ENTRY;
+				return res_cat != "system" || (is_macro && !entry.internal);
+			};
+			// Probe temp.main, default_database, and state_catalog (DuckDB resolves TEMP MACRO and
+			// default_database macros ahead of system built-ins).
+			auto probe_macro = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
+				EntryLookupInfo lookup(macro_type, QualifiedName(cat_id, schema_id, Identifier(name)));
+				auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+				return entry && !entry->internal;
+			};
+			if (probe_macro(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA)) ||
+			    probe_macro(default_db, Identifier(target_schema)) ||
+			    (!state_catalog.empty() && Identifier(state_catalog) != default_db &&
+			     probe_macro(Identifier(state_catalog), Identifier(target_schema)))) {
+				is_user_macro = true;
+				return;
 			}
-		} else if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+			// When recursing into a view body, follow the view's own search path first so schema-local macros
+			// (e.g. s.abs inside s.v) are caught identically to DuckDB's view binder.
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+				if (schema.empty()) {
+					for (const auto &sp : active_search_path) {
+						if (sp.GetSchema() == INVALID_SCHEMA) {
+							continue;
+						}
+						EntryLookupInfo m_lookup(macro_type,
+						                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+						auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
+						if (m_entry && is_forbidden_entry(*m_entry)) {
+							is_user_macro = true;
+							return;
+						}
+						EntryLookupInfo f_lookup(fn_type,
+						                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+						auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
+						if (f_entry) {
+							if (is_forbidden_entry(*f_entry)) {
+								is_user_macro = true;
+							}
+							return;
+						}
+					}
+				}
+			}
+			// Also follow DuckDB's real lookup path for scalar/table function entries, allowing
+			// DuckDB's own built-in internal macros in system.main (nullif, if, split_part, list_sum, etc.).
+			EntryLookupInfo fn_lookup(fn_type, QualifiedName(Identifier(), Identifier(schema), Identifier(name)));
+			auto resolved = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
+			if (resolved && is_forbidden_entry(*resolved)) {
+				is_user_macro = true;
+			}
+		});
+		if (is_user_macro) {
+			Deny("unapproved macro '" + name + "'");
+		}
+	}
+
+	void CheckFunctionNameAndMacroShadow(const QualifiedName &qn, CatalogType macro_type, bool is_table_fn) {
+		const string &name = qn.Name().GetIdentifierName();
+		const string &cat = qn.Catalog().GetIdentifierName();
+		const string &schema = qn.Schema().GetIdentifierName();
+		const string lower_cat = StringUtil::Lower(cat);
+		const string lower_schema = StringUtil::Lower(schema);
+		if ((!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main")) {
+			Deny((is_table_fn ? "table function '" : "function '") + qn.ToString() + "'");
+		}
+		const string lower_name = StringUtil::Lower(name);
+		const bool allowed = is_table_fn ? quack_mesh::IsAllowedRemoteMeshTableFunction(lower_name)
+		                                 : quack_mesh::IsAllowedRemoteMeshFunction(lower_name);
+		if (!allowed) {
+			Deny((is_table_fn ? "table function '" : "function '") + name + "'");
+		}
+		if (lower_cat != "system") {
+			const string fn_key = search_path_key + "|" + (is_table_fn ? "T:" : "S:") + lower_schema + "." + lower_name;
+			if (verified_safe_functions.find(fn_key) == verified_safe_functions.end()) {
+				CheckFunctionMacroShadow(schema, name, macro_type);
+				verified_safe_functions.insert(fn_key);
+			}
+		}
+	}
+
+	void CheckExpression(const ParsedExpression &expr, const identifier_set_t &ctes) {
+		const auto expr_class = expr.GetExpressionClass();
+		if (expr_class == ExpressionClass::CONSTANT || expr_class == ExpressionClass::COLUMN_REF ||
+		    expr_class == ExpressionClass::PARAMETER) {
+			return;
+		}
+		Nesting nesting(depth);
+		if (expr_class == ExpressionClass::FUNCTION) {
+			CheckFunctionNameAndMacroShadow(expr.Cast<FunctionExpression>().GetQualifiedName(),
+			                                CatalogType::MACRO_ENTRY, false);
+		} else if (expr_class == ExpressionClass::WINDOW) {
+			// BaseSelectBinder::BindWindowExpression resolves WINDOW names via SCALAR_FUNCTION_ENTRY and expands
+			// MACRO_ENTRY bodies into FunctionExpressions, so validate WINDOW names identically to FUNCTION.
+			CheckFunctionNameAndMacroShadow(expr.Cast<WindowExpression>().GetQualifiedName(),
+			                                CatalogType::MACRO_ENTRY, false);
+		} else if (expr_class == ExpressionClass::SUBQUERY) {
 			CheckQuery(*expr.Cast<SubqueryExpression>().Subquery()->node, ctes);
 		}
 		ParsedExpressionIterator::EnumerateChildren(
@@ -152,9 +275,19 @@ struct RemoteSqlGuard {
 		if (name.Schema().empty() && name.Catalog().empty() && ctes.count(name.Name()) > 0) {
 			return;
 		}
+		const string qkey = search_path_key + "|" + StringUtil::Lower(name.ToString());
+		if (verified_safe_tables.count(qkey) > 0) {
+			return;
+		}
 		bool allowed = false;
+		unique_ptr<QueryNode> view_query_copy;
+		string view_key;
+		vector<CatalogSearchEntry> view_search_path;
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+			}
 			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
 			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
 			if (!entry || entry->internal || !IsServedCatalog(entry->ParentCatalog().GetName())) {
@@ -165,14 +298,52 @@ struct RemoteSqlGuard {
 			if (schema == "mesh_tmp") {
 				allowed = kind == quack_mesh::EnvelopeKind::WRITE_COMMIT &&
 				          (table == stage_table || StringUtil::StartsWith(table, stage_table + "_"));
-			} else {
-				allowed = schema != "_quack_mesh";
+				return;
+			}
+			if (schema == "_quack_mesh") {
+				return;
+			}
+			if (entry->type == CatalogType::TABLE_ENTRY) {
+				allowed = true;
+			} else if (entry->type == CatalogType::VIEW_ENTRY) {
+				auto &view = entry->Cast<ViewCatalogEntry>();
+				if (view.query && view.query->node) {
+					view_key = StringUtil::Lower(entry->ParentSchema().GetQualifiedName(entry->name).ToString());
+					// Mirror Binder::GetSearchPath(view.ParentCatalog(), view.ParentSchema().GetSchemaPath(), true)
+					// exactly, including the INVALID_SCHEMA sentinel for schema-qualified catalog lookups.
+					const auto &vcat_name = view.ParentCatalog().GetName();
+					const auto vschema_path = view.ParentSchema().GetSchemaPath();
+					if (!vschema_path.empty()) {
+						view_search_path.push_back(CatalogSearchEntry::FromSchemaPath(vcat_name, vschema_path));
+					}
+					auto vdef = view.ParentCatalog().GetDefaultSchema();
+					if (vdef && vschema_path.empty() && !vdef->empty()) {
+						view_search_path.emplace_back(vcat_name, *vdef);
+					}
+					view_search_path.emplace_back(vcat_name, INVALID_SCHEMA, true);
+					view_query_copy = view.query->node->Copy();
+					allowed = true;
+				}
 			}
 		});
 		if (!allowed) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: table '%s' does not exist or is not served to the mesh",
 			                            name.ToString());
 		}
+		if (view_query_copy) {
+			if (!active_views.insert(view_key).second) {
+				Deny("recursive view '" + name.ToString() + "'");
+			}
+			try {
+				ScopedSearchPath scoped_sp(*this, std::move(view_search_path), view_key);
+				CheckQuery(*view_query_copy, {});
+			} catch (...) {
+				active_views.erase(view_key);
+				throw;
+			}
+			active_views.erase(view_key);
+		}
+		verified_safe_tables.insert(qkey);
 	}
 
 	/// Checks the target of INSERT and CREATE TABLE, which need not exist yet.
@@ -213,20 +384,37 @@ struct RemoteSqlGuard {
 			break;
 		case TableReferenceType::JOIN: {
 			auto &join = ref.Cast<JoinRef>();
+			switch (join.ref_type) {
+			case JoinRefType::REGULAR:
+			case JoinRefType::NATURAL:
+			case JoinRefType::CROSS:
+			case JoinRefType::POSITIONAL:
+			case JoinRefType::ASOF:
+			case JoinRefType::DEPENDENT:
+			case JoinRefType::NEAREST:
+				break;
+			default:
+				Deny("join type in FROM clause");
+			}
 			CheckTableRef(*join.left, ctes);
 			CheckTableRef(*join.right, ctes);
 			CheckExpression(join.condition, ctes);
+			CheckExpression(join.ranking_expression, ctes);
+			CheckExpressions(join.duplicate_eliminated_columns, ctes);
 			break;
 		}
 		case TableReferenceType::TABLE_FUNCTION: {
-			static const case_insensitive_set_t kAllowed = {"range", "generate_series", "unnest", "json_each",
-			                                                "json_tree"};
-			const auto &function = *ref.Cast<TableFunctionRef>().function;
-			const auto &name = function.Cast<FunctionExpression>().FunctionName().GetIdentifierName();
-			if (kAllowed.count(name) == 0) {
-				Deny("table function '" + name + "'");
+			const auto &tf_ref = ref.Cast<TableFunctionRef>();
+			if (tf_ref.subquery) {
+				Deny("table function subquery");
 			}
-			CheckExpression(function, ctes);
+			const auto &function = *tf_ref.function;
+			const auto &fn_expr = function.Cast<FunctionExpression>();
+			CheckFunctionNameAndMacroShadow(fn_expr.GetQualifiedName(), CatalogType::TABLE_MACRO_ENTRY, true);
+			// Enumerate only the table function's argument expressions (do not re-check the table function name
+			// against the scalar allowlist, which previously rejected json_each/json_tree).
+			ParsedExpressionIterator::EnumerateChildren(
+			    function, [&](const ParsedExpression &child) { CheckExpression(child, ctes); });
 			break;
 		}
 		case TableReferenceType::EXPRESSION_LIST:
@@ -347,18 +535,21 @@ struct RemoteSqlGuard {
 				CheckExpression(constraint->Cast<CheckConstraint>().expression, {});
 			}
 		}
+		CheckExpressions(info.partition_keys, {});
+		CheckExpressions(info.sort_keys, {});
+		for (const auto &opt : info.options) {
+			CheckExpression(opt.second, {});
+		}
 	}
 
-	void Check(const string &sql) {
-		Parser parser(Parser::GetBuiltinParser());
-		parser.ParseQuery(sql);
+	void CheckStatements(const vector<unique_ptr<SQLStatement>> &statements) {
 		const bool is_query = kind == quack_mesh::EnvelopeKind::QUERY;
 		const bool is_stage = kind == quack_mesh::EnvelopeKind::WRITE_STAGE;
-		if (parser.statements.empty() || (is_query && parser.statements.size() != 1)) {
+		if (statements.empty() || (is_query && statements.size() != 1)) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: remote QUERY only permits a single SELECT statement and "
 			                            "remote writes require at least one statement");
 		}
-		for (const auto &stmt : parser.statements) {
+		for (const auto &stmt : statements) {
 			if (is_query && stmt->type == StatementType::SELECT_STATEMENT) {
 				CheckQuery(*stmt->Cast<SelectStatement>().node, {});
 			} else if (!is_query && stmt->type == StatementType::INSERT_STATEMENT) {
@@ -374,6 +565,12 @@ struct RemoteSqlGuard {
 				throw InvalidInputException("MESH_AUTHZ_DENIED: statement type not permitted via remote mesh_exec");
 			}
 		}
+	}
+
+	void Check(const string &sql) {
+		Parser parser(Parser::GetBuiltinParser());
+		parser.ParseQuery(sql);
+		CheckStatements(parser.statements);
 	}
 };
 
@@ -1776,8 +1973,16 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 	bool sig_ok = quack_mesh::VerifyEnvelopeSignature(env, pubkey_b64);
 	if (!sig_ok && !prev_pubkey_b64.empty()) {
 		const int64_t kKeyRotationGraceMs = 24LL * 60LL * 60LL * 1000LL;
-		const int64_t rotated_at = (env.origin == state.node_id) ? state.key_rotated_at_ms : 0;
-		if (rotated_at == 0 || (NowEpochMs() - rotated_at) <= kKeyRotationGraceMs) {
+		int64_t rotated_at = 0;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			if (env.origin == state.node_id) {
+				rotated_at = state.key_rotated_at_ms;
+			} else if (auto lit = state.links.find(env.origin); lit != state.links.end()) {
+				rotated_at = lit->second.rotated_at_ms;
+			}
+		}
+		if (rotated_at > 0 && (NowEpochMs() - rotated_at) <= kKeyRotationGraceMs) {
 			sig_ok = quack_mesh::VerifyEnvelopeSignature(env, prev_pubkey_b64);
 		}
 	}
@@ -4167,14 +4372,24 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 
 } // namespace
 
-void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
-                    const string &sql) {
+void CheckRemoteSqlStatements(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind,
+                              const string &qid, const vector<unique_ptr<SQLStatement>> &statements) {
+	conn.context->config.use_replacement_scans = false;
+	conn.context->config.user_settings.SetUserSetting(EnableExternalAccessSetting::SettingIndex, Value::BOOLEAN(false));
 	string state_catalog;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
 	}
-	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}.Check(sql);
+	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
+	    .CheckStatements(statements);
+}
+
+void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
+                    const string &sql) {
+	Parser parser(Parser::GetBuiltinParser());
+	parser.ParseQuery(sql);
+	CheckRemoteSqlStatements(state, conn, kind, qid, parser.statements);
 }
 
 MeshTxStreamController::~MeshTxStreamController() {
