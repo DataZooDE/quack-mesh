@@ -19,6 +19,9 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader);
 /// transaction).
 void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
                     const string &sql);
+/// Same guard operating on already-parsed statements (also used by perf benchmarks to time guard overhead directly).
+void CheckRemoteSqlStatements(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind,
+                              const string &qid, const vector<unique_ptr<SQLStatement>> &statements);
 
 string QuoteMeshSqlIdentifier(const string &ident);
 /// False for types whose text does not say which member type it has (UNION, VARIANT, also nested).

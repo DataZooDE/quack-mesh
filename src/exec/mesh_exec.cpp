@@ -153,11 +153,11 @@ struct RemoteSqlGuard {
 			                                                   : CatalogType::SCALAR_FUNCTION_ENTRY;
 			EntryLookupInfo fn_lookup(fn_type, QualifiedName(Identifier(), Identifier(schema), Identifier(name)));
 			auto resolved = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
-			if (resolved && (resolved->type == CatalogType::MACRO_ENTRY ||
-			                 resolved->type == CatalogType::TABLE_MACRO_ENTRY || !resolved->internal)) {
+			if (resolved) {
 				const string res_cat = StringUtil::Lower(resolved->ParentCatalog().GetName().GetIdentifierName());
-				if (res_cat != "system" || resolved->type == CatalogType::MACRO_ENTRY ||
-				    resolved->type == CatalogType::TABLE_MACRO_ENTRY) {
+				const bool is_macro = resolved->type == CatalogType::MACRO_ENTRY ||
+				                      resolved->type == CatalogType::TABLE_MACRO_ENTRY;
+				if (res_cat != "system" || (is_macro && !resolved->internal)) {
 					is_user_macro = true;
 				}
 			}
@@ -462,16 +462,14 @@ struct RemoteSqlGuard {
 		}
 	}
 
-	void Check(const string &sql) {
-		Parser parser(Parser::GetBuiltinParser());
-		parser.ParseQuery(sql);
+	void CheckStatements(const vector<unique_ptr<SQLStatement>> &statements) {
 		const bool is_query = kind == quack_mesh::EnvelopeKind::QUERY;
 		const bool is_stage = kind == quack_mesh::EnvelopeKind::WRITE_STAGE;
-		if (parser.statements.empty() || (is_query && parser.statements.size() != 1)) {
+		if (statements.empty() || (is_query && statements.size() != 1)) {
 			throw InvalidInputException("MESH_AUTHZ_DENIED: remote QUERY only permits a single SELECT statement and "
 			                            "remote writes require at least one statement");
 		}
-		for (const auto &stmt : parser.statements) {
+		for (const auto &stmt : statements) {
 			if (is_query && stmt->type == StatementType::SELECT_STATEMENT) {
 				CheckQuery(*stmt->Cast<SelectStatement>().node, {});
 			} else if (!is_query && stmt->type == StatementType::INSERT_STATEMENT) {
@@ -487,6 +485,12 @@ struct RemoteSqlGuard {
 				throw InvalidInputException("MESH_AUTHZ_DENIED: statement type not permitted via remote mesh_exec");
 			}
 		}
+	}
+
+	void Check(const string &sql) {
+		Parser parser(Parser::GetBuiltinParser());
+		parser.ParseQuery(sql);
+		CheckStatements(parser.statements);
 	}
 };
 
@@ -4280,8 +4284,8 @@ void MeshPingScan(ClientContext &, TableFunctionInput &data, DataChunk &output) 
 
 } // namespace
 
-void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
-                    const string &sql) {
+void CheckRemoteSqlStatements(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind,
+                              const string &qid, const vector<unique_ptr<SQLStatement>> &statements) {
 	conn.context->config.use_replacement_scans = false;
 	conn.context->config.user_settings.SetUserSetting(EnableExternalAccessSetting::SettingIndex, Value::BOOLEAN(false));
 	string state_catalog;
@@ -4289,7 +4293,15 @@ void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::Enve
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
 	}
-	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}.Check(sql);
+	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
+	    .CheckStatements(statements);
+}
+
+void CheckRemoteSql(MeshInstanceState &state, Connection &conn, quack_mesh::EnvelopeKind kind, const string &qid,
+                    const string &sql) {
+	Parser parser(Parser::GetBuiltinParser());
+	parser.ParseQuery(sql);
+	CheckRemoteSqlStatements(state, conn, kind, qid, parser.statements);
 }
 
 MeshTxStreamController::~MeshTxStreamController() {

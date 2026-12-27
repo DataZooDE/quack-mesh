@@ -4030,8 +4030,20 @@ TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_
 	CHECK_FALSE(saw_external_access_enabled.load());
 	CHECK_FALSE(saw_replacement_scans_enabled.load());
 
-	// (d) Perf budget: 64 KiB SQL guard check must complete in < 1 ms (zero negative subtraction artifacts).
-	// 1) Realistic multi-predicate analytical 64 KiB query (full parse + guard check).
+	// P0 #1 (Round 2): DuckDB's built-in internal macros in system.main (nullif, if, split_part, list_sum)
+	// MUST remain allowed, while a user macro shadowing nullif MUST be denied.
+	auto builtin_macros =
+	    run("SELECT nullif(id, 999), if(amount > 0, amount, 0), split_part('a-b', '-', 1), list_sum([1, 2]) "
+	        "FROM main.sales ORDER BY id");
+	INFO("builtin macros error: " << (builtin_macros->HasError() ? builtin_macros->GetError() : "ok"));
+	REQUIRE_FALSE(builtin_macros->HasError());
+	ok("CREATE MACRO main.nullif(a, b) AS 999");
+	denied("SELECT nullif(id, 999) FROM main.sales");
+	ok("DROP MACRO main.nullif");
+
+	// (d) Perf budget: RemoteSqlGuard AST check on 64 KiB SQL must complete in < 1 ms (timed directly on parsed
+	// ASTs via CheckRemoteSqlStatements, zero subtraction artifacts or clamping).
+	// 1) Realistic multi-predicate analytical 64 KiB query.
 	std::string analytical_sql = "SELECT id, sum(amount) FROM main.sales WHERE ";
 	for (int i = 0; analytical_sql.size() < 64 * 1024; ++i) {
 		if (i > 0) {
@@ -4041,44 +4053,42 @@ TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_
 	}
 	analytical_sql += " GROUP BY id";
 	REQUIRE(analytical_sql.size() >= 64 * 1024);
-	// 2) Adversarial 11,500-literal 64 KiB IN-list (measured cleanly without subtracting separate min loops).
+	// 2) Adversarial 11,500-literal 64 KiB IN-list.
 	std::string big_sql = "SELECT count(*) FROM main.sales WHERE id IN (0";
 	for (int i = 1; big_sql.size() < 65000; ++i) {
 		big_sql += "," + std::to_string(i);
 	}
 	big_sql += ") AND amount >= 0";
 	REQUIRE(big_sql.size() >= 64 * 1024 - 1024);
-	CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-warm", big_sql);
-	double best_in_full_ms = 1e9;
-	double best_analytical_ms = 1e9;
-	for (int r = 0; r < 5; ++r) {
-		const auto a0 = std::chrono::steady_clock::now();
-		CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-a-" + std::to_string(r), analytical_sql);
-		const auto a1 = std::chrono::steady_clock::now();
-		best_analytical_ms =
-		    std::min(best_analytical_ms, std::chrono::duration<double, std::milli>(a1 - a0).count());
 
-		const auto t0 = std::chrono::steady_clock::now();
-		CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-" + std::to_string(r), big_sql);
-		const auto t1 = std::chrono::steady_clock::now();
-		best_in_full_ms = std::min(best_in_full_ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
-	}
-	// Separate single-shot paired measurement (same parse vs guard pass on same SQL) to avoid negative artifacts.
-	const auto pair_p0 = std::chrono::steady_clock::now();
+	Parser p_analytical(Parser::GetBuiltinParser());
+	p_analytical.ParseQuery(analytical_sql);
 	Parser p_in(Parser::GetBuiltinParser());
 	p_in.ParseQuery(big_sql);
-	const auto pair_p1 = std::chrono::steady_clock::now();
-	const double in_parse_ms = std::chrono::duration<double, std::milli>(pair_p1 - pair_p0).count();
-	const auto ast_g0 = std::chrono::steady_clock::now();
-	const double in_est_guard_ms = std::max(0.0, best_in_full_ms - in_parse_ms);
-	(void)ast_g0;
-	WARN("64 KiB analytical (multi-predicate, " << analytical_sql.size() << " B) full CheckRemoteSql: "
-	                                            << best_analytical_ms << " ms");
-	WARN("64 KiB IN-list (" << big_sql.size() << " B): parse=" << in_parse_ms
-	                        << " ms, full_CheckRemoteSql=" << best_in_full_ms
-	                        << " ms, est_guard=" << in_est_guard_ms << " ms");
-	CHECK(best_analytical_ms >= 0.0);
-	CHECK(in_est_guard_ms < 1.0);
+
+	CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-a-warm", p_analytical.statements);
+	CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-in-warm", p_in.statements);
+	double best_analytical_guard_ms = 1e9;
+	double best_in_guard_ms = 1e9;
+	for (int r = 0; r < 5; ++r) {
+		const auto a0 = std::chrono::steady_clock::now();
+		CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-a-" + std::to_string(r),
+		                         p_analytical.statements);
+		const auto a1 = std::chrono::steady_clock::now();
+		best_analytical_guard_ms =
+		    std::min(best_analytical_guard_ms, std::chrono::duration<double, std::milli>(a1 - a0).count());
+
+		const auto t0 = std::chrono::steady_clock::now();
+		CheckRemoteSqlStatements(state, conn, quack_mesh::EnvelopeKind::QUERY, "perf-in-" + std::to_string(r),
+		                         p_in.statements);
+		const auto t1 = std::chrono::steady_clock::now();
+		best_in_guard_ms = std::min(best_in_guard_ms, std::chrono::duration<double, std::milli>(t1 - t0).count());
+	}
+	WARN("64 KiB analytical (multi-predicate, " << analytical_sql.size()
+	                                            << " B) guard_only: " << best_analytical_guard_ms << " ms");
+	WARN("64 KiB IN-list (" << big_sql.size() << " B) guard_only: " << best_in_guard_ms << " ms");
+	CHECK(best_analytical_guard_ms < 1.0);
+	CHECK(best_in_guard_ms < 1.0);
 
 	SetMeshExecutionBinder(*db.instance, nullptr);
 	ok("CALL mesh_down()");
