@@ -473,6 +473,7 @@ struct MeshPersistedConfigPreview {
 	uint16_t tunnel_port = 9494;
 	int32_t tunnel_remote_port = -1;
 	bool mdns_enabled = false;
+	string admin_pubkey_b64;
 	string cluster_token;
 };
 

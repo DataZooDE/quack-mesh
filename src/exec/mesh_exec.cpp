@@ -45,6 +45,7 @@
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
+#include "duckdb/parser/expression/window_expression.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -130,17 +131,63 @@ struct RemoteSqlGuard {
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
 			const string target_schema = schema.empty() ? "main" : schema;
-			const auto cat_name = state_catalog.empty() ? DatabaseManager::GetDefaultDatabase(*conn.context)
-			                                            : Identifier(state_catalog);
-			EntryLookupInfo lookup(macro_type,
-			                       QualifiedName(cat_name, Identifier(target_schema), Identifier(name)));
-			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
-			if (entry && !entry->internal) {
+			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
+			// Probe temp.main, default_database, and state_catalog (plus the active search-path resolution),
+			// because DuckDB resolves TEMP MACRO and default_database macros ahead of system built-ins.
+			auto probe_macro = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
+				EntryLookupInfo lookup(macro_type, QualifiedName(cat_id, schema_id, Identifier(name)));
+				auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+				return entry && !entry->internal;
+			};
+			if (probe_macro(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA)) ||
+			    probe_macro(default_db, Identifier(target_schema)) ||
+			    (!state_catalog.empty() && Identifier(state_catalog) != default_db &&
+			     probe_macro(Identifier(state_catalog), Identifier(target_schema)))) {
 				is_user_macro = true;
+				return;
+			}
+			// Also follow DuckDB's real unqualified/qualified lookup path for scalar/table function entries
+			// so search_path macros cannot shadow built-ins either.
+			const CatalogType fn_type =
+			    (macro_type == CatalogType::TABLE_MACRO_ENTRY) ? CatalogType::TABLE_FUNCTION_ENTRY
+			                                                   : CatalogType::SCALAR_FUNCTION_ENTRY;
+			EntryLookupInfo fn_lookup(fn_type, QualifiedName(Identifier(), Identifier(schema), Identifier(name)));
+			auto resolved = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
+			if (resolved && (resolved->type == CatalogType::MACRO_ENTRY ||
+			                 resolved->type == CatalogType::TABLE_MACRO_ENTRY || !resolved->internal)) {
+				const string res_cat = StringUtil::Lower(resolved->ParentCatalog().GetName().GetIdentifierName());
+				if (res_cat != "system" || resolved->type == CatalogType::MACRO_ENTRY ||
+				    resolved->type == CatalogType::TABLE_MACRO_ENTRY) {
+					is_user_macro = true;
+				}
 			}
 		});
 		if (is_user_macro) {
 			Deny("unapproved macro '" + name + "'");
+		}
+	}
+
+	void CheckFunctionNameAndMacroShadow(const QualifiedName &qn, CatalogType macro_type, bool is_table_fn) {
+		const string &name = qn.Name().GetIdentifierName();
+		const string &cat = qn.Catalog().GetIdentifierName();
+		const string &schema = qn.Schema().GetIdentifierName();
+		const string lower_cat = StringUtil::Lower(cat);
+		const string lower_schema = StringUtil::Lower(schema);
+		if ((!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main")) {
+			Deny((is_table_fn ? "table function '" : "function '") + qn.ToString() + "'");
+		}
+		const string lower_name = StringUtil::Lower(name);
+		const bool allowed = is_table_fn ? quack_mesh::IsAllowedRemoteMeshTableFunction(lower_name)
+		                                 : quack_mesh::IsAllowedRemoteMeshFunction(lower_name);
+		if (!allowed) {
+			Deny((is_table_fn ? "table function '" : "function '") + name + "'");
+		}
+		if (lower_cat != "system") {
+			const string fn_key = (is_table_fn ? "T:" : "S:") + lower_schema + "." + lower_name;
+			if (verified_safe_functions.find(fn_key) == verified_safe_functions.end()) {
+				CheckFunctionMacroShadow(schema, name, macro_type);
+				verified_safe_functions.insert(fn_key);
+			}
 		}
 	}
 
@@ -152,31 +199,13 @@ struct RemoteSqlGuard {
 		}
 		Nesting nesting(depth);
 		if (expr_class == ExpressionClass::FUNCTION) {
-			const auto &func = expr.Cast<FunctionExpression>();
-			const auto &qn = func.GetQualifiedName();
-			const string &name = qn.Name().GetIdentifierName();
-			const string &cat = qn.Catalog().GetIdentifierName();
-			const string &schema = qn.Schema().GetIdentifierName();
-			const string lower_cat = StringUtil::Lower(cat);
-			const string lower_schema = StringUtil::Lower(schema);
-			if (!lower_cat.empty() && lower_cat != "system") {
-				Deny("function '" + func.ToString() + "'");
-			}
-			if (!lower_schema.empty() && lower_schema != "main") {
-				Deny("function '" + func.ToString() + "'");
-			}
-			const string lower_name = StringUtil::Lower(name);
-			if (!quack_mesh::IsAllowedRemoteMeshFunction(lower_name)) {
-				Deny("function '" + name + "'");
-			}
-			// Reject user-defined scalar macros even if they shadow an allowlisted built-in name (unless system-qualified).
-			if (lower_cat != "system") {
-				const string fn_key = lower_schema + "." + lower_name;
-				if (verified_safe_functions.find(fn_key) == verified_safe_functions.end()) {
-					CheckFunctionMacroShadow(schema, name, CatalogType::MACRO_ENTRY);
-					verified_safe_functions.insert(fn_key);
-				}
-			}
+			CheckFunctionNameAndMacroShadow(expr.Cast<FunctionExpression>().GetQualifiedName(),
+			                                CatalogType::MACRO_ENTRY, false);
+		} else if (expr_class == ExpressionClass::WINDOW) {
+			// BaseSelectBinder::BindWindowExpression resolves WINDOW names via SCALAR_FUNCTION_ENTRY and expands
+			// MACRO_ENTRY bodies into FunctionExpressions, so validate WINDOW names identically to FUNCTION.
+			CheckFunctionNameAndMacroShadow(expr.Cast<WindowExpression>().GetQualifiedName(),
+			                                CatalogType::MACRO_ENTRY, false);
 		} else if (expr_class == ExpressionClass::SUBQUERY) {
 			CheckQuery(*expr.Cast<SubqueryExpression>().Subquery()->node, ctes);
 		}
@@ -301,20 +330,11 @@ struct RemoteSqlGuard {
 		case TableReferenceType::TABLE_FUNCTION: {
 			const auto &function = *ref.Cast<TableFunctionRef>().function;
 			const auto &fn_expr = function.Cast<FunctionExpression>();
-			const auto &qn = fn_expr.GetQualifiedName();
-			const string &name = qn.Name().GetIdentifierName();
-			const string &cat = qn.Catalog().GetIdentifierName();
-			const string &schema = qn.Schema().GetIdentifierName();
-			const string lower_cat = StringUtil::Lower(cat);
-			const string lower_schema = StringUtil::Lower(schema);
-			if ((!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main") ||
-			    !quack_mesh::IsAllowedRemoteMeshTableFunction(StringUtil::Lower(name))) {
-				Deny("table function '" + name + "'");
-			}
-			if (lower_cat != "system") {
-				CheckFunctionMacroShadow(schema, name, CatalogType::TABLE_MACRO_ENTRY);
-			}
-			CheckExpression(function, ctes);
+			CheckFunctionNameAndMacroShadow(fn_expr.GetQualifiedName(), CatalogType::TABLE_MACRO_ENTRY, true);
+			// Enumerate only the table function's argument expressions (do not re-check the table function name
+			// against the scalar allowlist, which previously rejected json_each/json_tree).
+			ParsedExpressionIterator::EnumerateChildren(
+			    function, [&](const ParsedExpression &child) { CheckExpression(child, ctes); });
 			break;
 		}
 		case TableReferenceType::EXPRESSION_LIST:
@@ -434,6 +454,11 @@ struct RemoteSqlGuard {
 			if (constraint->type == ConstraintType::CHECK) {
 				CheckExpression(constraint->Cast<CheckConstraint>().expression, {});
 			}
+		}
+		CheckExpressions(info.partition_keys, {});
+		CheckExpressions(info.sort_keys, {});
+		for (const auto &opt : info.options) {
+			CheckExpression(opt.second, {});
 		}
 	}
 

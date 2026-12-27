@@ -467,13 +467,16 @@ bool IsLsaVouchedByTrustedPeers(const MeshLsaRecord &rec, const VoucherRefMap &v
 			if (ref_pub == rec.pubkey) {
 				continue;
 			}
-			if (!admin_pubkey_b64.empty() &&
-			    !quack_mesh::VerifyLsaAdminRotation(rec.node_id, ref_pub, rec.pubkey, rec.admin_rotation_sig,
-			                                        admin_pubkey_b64)) {
-				return false;
-			}
-			if (!VerifyKeyRotationChain(rec.node_id, ref_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
-			                            rec.rotation_chain, revoked_pubkeys)) {
+			if (!admin_pubkey_b64.empty()) {
+				// Managed mesh: require single admin key authorization (never fall through to old-key chain),
+				// and still reject rotations from/to revoked keys.
+				if (revoked_pubkeys.count(ref_pub) > 0 || revoked_pubkeys.count(rec.pubkey) > 0 ||
+				    !quack_mesh::VerifyLsaAdminRotation(rec.node_id, ref_pub, rec.pubkey, rec.admin_rotation_sig,
+				                                        admin_pubkey_b64)) {
+					return false;
+				}
+			} else if (!VerifyKeyRotationChain(rec.node_id, ref_pub, rec.pubkey, rec.prev_pubkey, rec.rotation_sig,
+			                                   rec.rotation_chain, revoked_pubkeys)) {
 				return false;
 			}
 		}
@@ -1438,14 +1441,15 @@ bool PeekPersistedConfig(ClientContext &context, const string &catalog_name, Mes
 	}
 	const string cfg_tbl =
 	    catalog_name.empty() ? "_quack_mesh.config" : (QuoteSqlIdentifier(catalog_name) + "._quack_mesh.config");
+	const bool cfg_has_admin_pub = TableHasColumn(db, catalog_name, "config", "admin_pubkey");
 	auto cfg_res = ExecReadSql(
-	    db, "SELECT node_id, listen, advertise, auth_mode, "
-	        "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
-	        "COALESCE(pull_interval_ms, 5000), COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), "
-	        "COALESCE(dns_trust, 'auto'), COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
-	        "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:quack-tunnel'), "
-	        "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false) FROM " +
-	            cfg_tbl);
+	    db, string("SELECT node_id, listen, advertise, auth_mode, "
+	               "COALESCE(disable_ssl, true), ssl_cert_file, ssl_key_file, ssl_ca_file, "
+	               "COALESCE(pull_interval_ms, 5000), COALESCE(dns_domain, ''), COALESCE(dns_port, 9494), "
+	               "COALESCE(dns_trust, 'auto'), COALESCE(dns_srv, false), COALESCE(dns_srv_name, ''), "
+	               "COALESCE(tunnel_secret, ''), COALESCE(tunnel_tag, 'tag:quack-tunnel'), "
+	               "COALESCE(tunnel_port, 9494), COALESCE(tunnel_remote_port, -1), COALESCE(mdns_enabled, false), ") +
+	            (cfg_has_admin_pub ? "COALESCE(admin_pubkey, '')" : "''") + " FROM " + cfg_tbl);
 	auto cfg_chunk = cfg_res->Fetch();
 	if (!cfg_chunk || cfg_chunk->size() == 0) {
 		return false;
@@ -1472,6 +1476,7 @@ bool PeekPersistedConfig(ClientContext &context, const string &catalog_name, Mes
 	out.tunnel_port = (raw_tunnel_port > 0 && raw_tunnel_port <= 65535) ? static_cast<uint16_t>(raw_tunnel_port) : 9494;
 	out.tunnel_remote_port = cfg_chunk->GetValue(17, 0).GetValue<int32_t>();
 	out.mdns_enabled = cfg_chunk->GetValue(18, 0).GetValue<bool>();
+	out.admin_pubkey_b64 = cfg_chunk->GetValue(19, 0).IsNull() ? "" : cfg_chunk->GetValue(19, 0).ToString();
 
 	auto &sm = SecretManager::Get(context);
 	auto txn = CatalogTransaction::GetSystemCatalogTransaction(context);
@@ -2047,6 +2052,7 @@ void RecomputeRoutingTableLocked(MeshInstanceState &state) {
 		lsa.seq = static_cast<uint64_t>(std::max<int64_t>(0, rec.seq));
 		lsa.pubkey = rec.pubkey;
 		lsa.prev_pubkey = rec.prev_pubkey;
+		lsa.admin_rotation_sig = rec.admin_rotation_sig;
 
 		if (!quack_mesh::DecodeLsaLinksJson(rec.links_json, lsa.links)) {
 			continue;

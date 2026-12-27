@@ -1131,6 +1131,14 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool has_mdns_param = HasNamedParam(input, "mdns");
 	const bool has_admin_pubkey_param = HasNamedParam(input, "admin_pubkey");
 	const string req_admin_pubkey = has_admin_pubkey_param ? GetStringParam(input, "admin_pubkey") : "";
+	if (!req_admin_pubkey.empty()) {
+		std::vector<uint8_t> decoded_admin;
+		if (!quack_mesh::Base64UrlDecode(req_admin_pubkey, decoded_admin) ||
+		    decoded_admin.size() != quack_mesh::kEd25519PublicKeyBytes) {
+			throw InvalidInputException(
+			    "mesh_up: invalid admin_pubkey (expected base64url-encoded 32-byte Ed25519 public key)");
+		}
+	}
 	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
 	const bool has_pull_interval_param = HasNamedParam(input, "pull_interval");
 
@@ -1308,6 +1316,11 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	     StringUtil::Lower(req_dns_trust) == "oauth")) {
 		// Explicit envelope-trust reconfig without cluster_token should not keep requiring an old cluster_token.
 		eff_cluster_token.clear();
+	}
+	if (has_persisted && has_admin_pubkey_param && req_admin_pubkey != persisted.admin_pubkey_b64) {
+		throw InvalidInputException(
+		    "mesh_up: conflicting admin_pubkey for existing node '%s' (cannot change mesh admin authority on restart)",
+		    persisted.node_id);
 	}
 	ValidateFlatDnsTrust(eff_dns_domain, eff_tunnel_secret, eff_mdns_enabled, eff_auth_mode, eff_cluster_token,
 	                     eff_dns_trust);
@@ -1619,6 +1632,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			state.prev_identity_keys_history.clear();
 			state.identity_pubkey_b64.clear();
 			state.prev_identity_pubkey_b64.clear();
+			state.admin_pubkey_b64.clear();
 			state.key_rotation_sig.clear();
 			state.key_rotation_chain.clear();
 			state.identity_fingerprint.clear();

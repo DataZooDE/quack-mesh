@@ -63,10 +63,10 @@ bool IsAllowedRemoteMeshFunction(const std::string &lower_name) {
 	    "levenshtein", "like", "lower", "lpad", "ltrim", "md5", "md5_number", "md5_number_lower", "md5_number_upper",
 	    "mismatches", "nfc_normalize", "ord", "position", "prefix", "printf", "regexp_escape", "regexp_extract",
 	    "regexp_extract_all", "regexp_full_match", "regexp_matches", "regexp_replace", "regexp_split_to_array",
-	    "regexp_split_to_table", "repeat", "replace", "reverse", "right", "right_grapheme", "rpad", "rtrim", "sha256",
-	    "split", "split_part", "starts_with", "string_split", "string_split_regex", "string_to_array", "strip_accents",
-	    "strpos", "substr", "substring", "substring_grapheme", "suffix", "translate", "trim", "ucase", "unicode",
-	    "upper", "url_decode", "url_encode", "hash", "hmac", "mismatches",
+	    "repeat", "replace", "reverse", "right", "right_grapheme", "rpad", "rtrim", "sha256", "split", "split_part",
+	    "starts_with", "string_split", "string_split_regex", "string_to_array", "strip_accents", "strpos", "substr",
+	    "substring", "substring_grapheme", "suffix", "translate", "trim", "ucase", "unicode", "upper", "url_decode",
+	    "url_encode", "hash", "hmac",
 	    // Date, time & intervals
 	    "age", "century", "date_add", "date_diff", "date_part", "date_sub", "date_trunc", "datediff", "datepart",
 	    "datesub", "datetrunc", "day", "dayname", "dayofmonth", "dayofweek", "dayofyear", "decade", "epoch",
@@ -121,8 +121,8 @@ bool IsAllowedRemoteMeshFunction(const std::string &lower_name) {
 	    // UUID (pure) & quack_mesh bloom predicate
 	    "gen_random_uuid", "uuid", "uuid_extract_timestamp", "uuid_extract_version", "uuidv4", "uuidv7",
 	    "mesh_bloom_contains",
-	    // Structural/type helpers
-	    "can_cast_implicitly", "cast_to_type", "make_type", "replace_type", "vector_type", "index_key", "main",
+	    // Pure type helper
+	    "can_cast_implicitly",
 	};
 	return kStrictAllowed.find(lower_name) != kStrictAllowed.end();
 }

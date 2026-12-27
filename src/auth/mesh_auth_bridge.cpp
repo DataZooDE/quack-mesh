@@ -43,8 +43,11 @@ void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const
                                const MeshAuthResult &auth) {
 	if (env.kind == quack_mesh::EnvelopeKind::QUERY || env.kind == quack_mesh::EnvelopeKind::WRITE ||
 	    env.kind == quack_mesh::EnvelopeKind::WRITE_STAGE || env.kind == quack_mesh::EnvelopeKind::WRITE_COMMIT) {
-		// Lock down the remote execution context: disable external access, disable replacement scans
-		// (file/URL/Python), and hide attached non-served catalog names from error suggestions.
+		// Lock down the remote execution context: disable replacement scans (file/URL/Python), hide attached
+		// non-served catalog names from error suggestions, and set enable_external_access=false in user_settings
+		// (gates ClientContext checks like bind_attach/bind_external_resource; note that in DuckDB 2.0.1
+		// EnableExternalAccessSetting is GLOBAL_ONLY, so full OpenerFileSystem blocking requires opening the DB
+		// with enable_external_access=false).
 		conn.context->config.use_replacement_scans = false;
 		conn.context->config.user_settings.SetUserSetting(EnableExternalAccessSetting::SettingIndex,
 		                                                  Value::BOOLEAN(false));

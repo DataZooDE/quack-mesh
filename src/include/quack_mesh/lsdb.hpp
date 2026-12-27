@@ -96,6 +96,7 @@ struct Lsa {
 	std::vector<LsaLink> links;
 	std::string pubkey;
 	std::string prev_pubkey;
+	std::string admin_rotation_sig;
 	int64_t received_at_ms = 0;
 };
 

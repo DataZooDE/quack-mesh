@@ -256,8 +256,16 @@ LsaMergeStatus Lsdb::MergeLsa(const Lsa &lsa, int64_t now_ms) {
 	}
 
 	auto existing = lsas_.find(lsa.node_id);
-	if (existing != lsas_.end() && !IsNewerSequence(lsa, existing->second)) {
-		return LsaMergeStatus::IGNORED_STALE;
+	if (existing != lsas_.end()) {
+		if (!IsNewerSequence(lsa, existing->second)) {
+			return LsaMergeStatus::IGNORED_STALE;
+		}
+		if (!admin_pubkey_.empty() && !existing->second.pubkey.empty() && lsa.pubkey != existing->second.pubkey) {
+			if (!VerifyLsaAdminRotation(lsa.node_id, existing->second.pubkey, lsa.pubkey, lsa.admin_rotation_sig,
+			                            admin_pubkey_)) {
+				return LsaMergeStatus::REJECTED_MALFORMED;
+			}
+		}
 	}
 
 	Lsa stored = lsa;

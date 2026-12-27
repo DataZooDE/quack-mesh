@@ -335,4 +335,21 @@ TEST_CASE("S5: Lsdb::RecordRevocation rejects arbitrary peer-revokes-peer withou
 	REQUIRE_FALSE(VerifyLsaAdminRotation("node_m", node_pk, stolen_next_pk, admin_rot_sig, admin_pk));
 	REQUIRE(SignLsaAdminRotation("node_m", node_pk, stolen_next_pk, node_k.private_key, stolen_rot_sig, err));
 	REQUIRE_FALSE(VerifyLsaAdminRotation("node_m", node_pk, stolen_next_pk, stolen_rot_sig, admin_pk));
+
+	// P0 #3: Lsdb::MergeLsa in managed mode rejects unauthorized pubkey change even on higher (epoch, seq),
+	// and accepts pubkey change only with a valid admin_rotation_sig.
+	Lsdb managed_rot;
+	managed_rot.SetAdminPubkey(admin_pk);
+	REQUIRE(managed_rot.MergeLsa(MakeSampleLsa("node_r", 1, 1, node_pk), 1000) == LsaMergeStatus::ACCEPTED);
+	Lsa unauthorized_rot = MakeSampleLsa("node_r", 1, 2, stolen_next_pk);
+	unauthorized_rot.prev_pubkey = node_pk;
+	unauthorized_rot.admin_rotation_sig = stolen_rot_sig;
+	REQUIRE(managed_rot.MergeLsa(unauthorized_rot, 2000) == LsaMergeStatus::REJECTED_MALFORMED);
+	REQUIRE(FindLsa(managed_rot, "node_r")->pubkey == node_pk);
+	Lsa authorized_rot = MakeSampleLsa("node_r", 1, 3, next_pk);
+	authorized_rot.prev_pubkey = node_pk;
+	REQUIRE(SignLsaAdminRotation("node_r", node_pk, next_pk, admin_k.private_key, authorized_rot.admin_rotation_sig,
+	                             err));
+	REQUIRE(managed_rot.MergeLsa(authorized_rot, 3000) == LsaMergeStatus::ACCEPTED);
+	REQUIRE(FindLsa(managed_rot, "node_r")->pubkey == next_pk);
 }
