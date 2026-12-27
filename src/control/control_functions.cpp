@@ -1457,14 +1457,18 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 					throw InvalidInputException(
 					    "mesh_up: cannot set admin_pubkey := 'self' when local identity public key is empty");
 				}
+				if (state.revoked_pubkeys.count(target_admin_pub) > 0) {
+					throw InvalidInputException(
+					    "mesh_up: cannot upgrade to a revoked public key as admin_pubkey");
+				}
 				const bool is_self_admin = (target_admin_pub == state.identity_pubkey_b64);
 				// Verify every active revocation/tombstone is compatible with target_admin_pub.
 				std::unordered_set<string> covered_nodes;
 				std::unordered_set<string> covered_pubkeys;
 				for (const auto &rev : state.revocation_records) {
 					// LoadStateFromSql only loads _quack_mesh.revoked_pubkeys in unmanaged mode, so any
-					// key-only tombstone (empty revoked_node_id) would vanish on reload in managed mode.
-					if (rev.revoked_node_id.empty()) {
+					// key-only tombstone (not backed by state.revocations) would vanish on reload in managed mode.
+					if (rev.revoked_node_id.empty() || state.revocations.count(rev.revoked_node_id) == 0) {
 						throw InvalidInputException(
 						    "mesh_up: cannot upgrade to admin_pubkey while key-only revoked_pubkeys tombstone "
 						    "exists for '%s' (would be dropped on reload)",
@@ -1553,14 +1557,15 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				if (!state.listen.empty() && !state.host_managed_listener) {
 					StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
 				}
+				if (has_cluster_token_param || has_dns_trust_param) {
+					PersistClusterTokenSecret(context, state);
+				}
 				if (upgraded_admin || has_dns_domain_param || has_dns_port_param || has_dns_trust_param ||
 				    has_dns_srv_param || has_dns_srv_name_param || has_pull_interval_param || has_tunnel_secret_param ||
 				    has_tunnel_tag_param || has_tunnel_port_param || has_tunnel_remote_port_param || has_mdns_param ||
 				    !req_listen.empty() || !req_advertise.empty()) {
 					PersistConfigRow(*context.db, state, NowEpochMs());
-				}
-				if (has_cluster_token_param || has_dns_trust_param) {
-					PersistClusterTokenSecret(context, state);
+					admin_upgrade_applied = false; // committed to SQL; do not roll back memory afterwards
 				}
 			} catch (...) {
 				rollback_admin_upgrade();
@@ -1587,6 +1592,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				}
 				PersistClusterTokenSecret(context, state);
 				PersistConfigRow(*context.db, state, NowEpochMs());
+				admin_upgrade_applied = false;
 			} catch (...) {
 				rollback_admin_upgrade();
 				throw;

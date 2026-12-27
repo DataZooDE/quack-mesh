@@ -4465,6 +4465,11 @@ TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unatten
 		                          "pull_interval := INTERVAL 0 SECOND)");
 		CHECK(kt_upg->HasError());
 		CHECK(ustate.admin_pubkey_b64.empty());
+		// Also reject upgrading with admin_pubkey equal to the revoked tombstone's own key!
+		auto kt_self_upg = uconn.Query("CALL mesh_up(admin_pubkey := " + SqlQuote(kp_key.pub) +
+		                               ", host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)");
+		CHECK(kt_self_upg->HasError());
+		CHECK(ustate.admin_pubkey_b64.empty());
 		REQUIRE_FALSE(uconn.Query("DELETE FROM _quack_mesh.revoked_pubkeys WHERE pubkey = " + SqlQuote(kp_key.pub))
 		                  ->HasError());
 
