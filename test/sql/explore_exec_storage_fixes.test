@@ -39,11 +39,11 @@ SELECT * FROM hub_r.main.v_cast_err;
 ----
 not_an_int
 
-# Chunk-1 error() function on remote view must propagate
+# Chunk-1 error() function on remote view is blocked by the strict S4 remote SQL allowlist
 statement error
 SELECT * FROM hub_r.main.v_err_fn;
 ----
-kaboom
+MESH_AUTHZ_DENIED
 
 # Pushed projection CAST error must propagate
 statement error

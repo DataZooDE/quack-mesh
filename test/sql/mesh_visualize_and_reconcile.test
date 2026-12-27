@@ -34,10 +34,6 @@ INSERT INTO _quack_mesh.pending_peers (node_id, pubkey, advertise_uri, requested
 VALUES ('plant_18', 'pk_plant18', 'quack:plant18.internal:19504', TIMESTAMP '2026-12-19 10:01:00', 'PENDING');
 
 statement ok
-INSERT INTO _quack_mesh.revocations (revoked_node_id, revoked_pubkey, revoked_at, reason, issuer_id, issuer_sig)
-VALUES ('old_node', 'pk_old', TIMESTAMP '2026-12-19 09:00:00', 'decommissioned', 'hub', 'sig_rev');
-
-statement ok
 CREATE SCHEMA IF NOT EXISTS sap;
 
 statement ok
@@ -45,6 +41,13 @@ CREATE TABLE IF NOT EXISTS sap.mara (matnr VARCHAR, maktx VARCHAR);
 
 statement ok
 INSERT INTO sap.mara VALUES ('MAT-1', 'Widget');
+
+statement ok
+CALL mesh_up();
+
+# Issue a real Ed25519-signed revocation (S5 rejects forged issuer_sig rows on reload)
+statement ok
+CALL mesh_revoke('old_node', reason := 'decommissioned', force := true);
 
 statement ok
 CALL mesh_up();
