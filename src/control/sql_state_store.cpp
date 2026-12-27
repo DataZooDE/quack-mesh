@@ -762,7 +762,14 @@ void ApplySyncLsasLocked(MeshInstanceState &state, const Json &lsas_arr, vector<
 				return false;
 			}
 			if (has_pinned_link) {
-				lit->second.prev_pubkey = known_pub;
+				if (!state.admin_pubkey_b64.empty()) {
+					// Admin-authorized rotation immediately invalidates the old key (zero grace window).
+					lit->second.prev_pubkey.clear();
+					lit->second.rotated_at_ms = 0;
+				} else {
+					lit->second.prev_pubkey = known_pub;
+					lit->second.rotated_at_ms = now_ms;
+				}
 				lit->second.pubkey = rec.pubkey;
 				rotated_links_to_persist.push_back(lit->second);
 			}
@@ -1213,6 +1220,7 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS disable_ssl BOOLEAN DEFAULT false");
 	ExecWriteSql(db, state,
 	             "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS has_disable_ssl_override BOOLEAN DEFAULT false");
+	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS rotated_at_ms BIGINT DEFAULT 0");
 
 	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
@@ -1504,12 +1512,13 @@ void PersistLinkRow(DatabaseInstance &db, MeshInstanceState &state, const MeshPe
 	    link.last_ok_ms > 0 ? ("TIMESTAMP " + SqlQuote(FormatEpochMsUtc(link.last_ok_ms))) : "NULL";
 	const string sql = StringUtil::Format(
 	    "INSERT OR REPLACE INTO %s (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source, "
-	    "via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override) "
-	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s, %s, %s, %s, %s)",
+	    "via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override, rotated_at_ms) "
+	    "VALUES (%s, %s, %s, %s, %s, %f, %f, %d, %s, %s, %s, %s, %s, %s, %lld)",
 	    tbl, SqlQuote(link.peer_id), SqlQuote(link.uri), SqlQuote(link.pubkey), SqlQuote(link.secret_name),
 	    SqlQuote(link.state), link.rtt_ms, link.mbps, link.failures, last_ok_sql,
 	    SqlQuote(link.source.empty() ? "paired" : link.source), SqlQuote(link.via_tunnel), SqlQuote(link.remote_uri),
-	    link.disable_ssl ? "true" : "false", link.has_disable_ssl_override ? "true" : "false");
+	    link.disable_ssl ? "true" : "false", link.has_disable_ssl_override ? "true" : "false",
+	    static_cast<long long>(link.rotated_at_ms));
 	ExecWriteSql(db, state, sql);
 }
 
@@ -1737,10 +1746,12 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	string l_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
 
 	std::unordered_map<string, MeshPeerLink> l_links;
+	const bool links_has_rotated_at = TableHasColumn(db, state.state_catalog, "links", "rotated_at_ms");
 	auto links_res = ExecReadSql(
-	    db, "SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
-	        "COALESCE(source, 'paired'), COALESCE(via_tunnel, ''), COALESCE(remote_uri, ''), "
-	        "COALESCE(disable_ssl, false), COALESCE(has_disable_ssl_override, false) FROM " +
+	    db, string("SELECT peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, COALESCE(epoch_ms(last_ok), 0), "
+	               "COALESCE(source, 'paired'), COALESCE(via_tunnel, ''), COALESCE(remote_uri, ''), "
+	               "COALESCE(disable_ssl, false), COALESCE(has_disable_ssl_override, false), ") +
+	            (links_has_rotated_at ? "COALESCE(rotated_at_ms, 0)" : "0") + " FROM " +
 	            QualifiedMeshTable(state, "links"));
 	while (auto chunk = links_res->Fetch()) {
 		for (idx_t r = 0; r < chunk->size(); ++r) {
@@ -1759,6 +1770,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 			link.remote_uri = chunk->GetValue(11, r).IsNull() ? "" : chunk->GetValue(11, r).ToString();
 			link.disable_ssl = chunk->GetValue(12, r).GetValue<bool>();
 			link.has_disable_ssl_override = chunk->GetValue(13, r).GetValue<bool>();
+			link.rotated_at_ms = chunk->GetValue(14, r).GetValue<int64_t>();
 			l_links[link.peer_id] = std::move(link);
 		}
 	}

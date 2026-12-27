@@ -191,6 +191,7 @@ struct MeshPeerLink {
 	bool metrics_initialized = false;
 	int32_t failures = 0;
 	int64_t last_ok_ms = 0;
+	int64_t rotated_at_ms = 0;
 	uint64_t peer_rx_cursor = 0;
 	int64_t suspect_until_ms = 0;
 };

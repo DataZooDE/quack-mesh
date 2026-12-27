@@ -4041,6 +4041,40 @@ TEST_CASE("S4: Remote SQL enforces strict function/relation allowlist, external_
 	denied("SELECT nullif(id, 999) FROM main.sales");
 	ok("DROP MACRO main.nullif");
 
+	// Crew audit #789 P0 #1: NEAREST join ranking_expression sandbox bypass MUST be denied!
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE abs(c - ascii(current_setting('threads')))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE abs(c - (SELECT count(*) FROM _quack_mesh.config))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE (SELECT count(*) FROM read_text('/etc/hostname'))");
+	denied("SELECT c FROM (SELECT 1) JOIN (SELECT range AS c FROM range(128)) "
+	       "NEAREST 1 BY DISTANCE (SELECT count(*) FROM mesh_status())");
+
+	// Crew audit #789 P1 #2: View search path (decoy table bypass, schema macro bypass, legitimate non-main view).
+	ok("CREATE SCHEMA s_decoy");
+	ok("CREATE TABLE main.orders AS SELECT 1::BIGINT AS id");
+	ok("CREATE VIEW s_decoy.orders AS SELECT * FROM private_s4.main.creds");
+	ok("CREATE VIEW s_decoy.v AS SELECT * FROM orders");
+	denied("SELECT * FROM s_decoy.v");
+	ok("CREATE MACRO s_decoy.abs(x) AS 999");
+	ok("CREATE VIEW s_decoy.v_abs AS SELECT abs(-5) AS x FROM main.sales");
+	denied("SELECT * FROM s_decoy.v_abs");
+	ok("CREATE SCHEMA analytics");
+	ok("CREATE TABLE analytics.orders AS SELECT 7::BIGINT AS id");
+	ok("CREATE VIEW analytics.v AS SELECT id FROM orders");
+	auto non_main_view = run("SELECT * FROM analytics.v");
+	INFO("analytics.v error: " << (non_main_view->HasError() ? non_main_view->GetError() : "ok"));
+	REQUIRE_FALSE(non_main_view->HasError());
+
+	// Crew audit #789 P1 #5: Missing pure analytical DuckDB functions (->>, strlen, today, etc.).
+	auto ext_fns = run("SELECT '{\"a\":\"b\"}' ->> 'a', strlen('hello'), today(), list_first([1, 2]), "
+	                   "list_avg([1, 2]), json_exists('{\"a\":1}', '$.a')");
+	if (ext_fns->HasError()) {
+		INFO("ext_fns error: " << ext_fns->GetError());
+		CHECK(ext_fns->GetError().find("MESH_AUTHZ_DENIED") == std::string::npos);
+	}
+
 	// (d) Perf budget: RemoteSqlGuard AST check on 64 KiB SQL must complete in < 1 ms (timed directly on parsed
 	// ASTs via CheckRemoteSqlStatements, zero subtraction artifacts or clamping).
 	// 1) Realistic multi-predicate analytical 64 KiB query.
@@ -4125,9 +4159,12 @@ TEST_CASE("S5: LoadStateFromSql verifies local admin revocation signatures inste
 	CHECK(state.revoked_pubkeys.count(victim.pub) == 0);
 	CHECK(state.links.count("victim") == 1);
 
-	// Legitimate local admin revocation survives mesh_rotate_key() + LoadStateFromSql reload.
+	// Legitimate local admin revocation survives mesh_rotate_key() + LoadStateFromSql reload,
+	// including across >kMaxKeyRotationHistory (8) rotations!
 	REQUIRE_FALSE(conn.Query("CALL mesh_revoke('victim', reason := 'test_legit')")->HasError());
-	REQUIRE_FALSE(conn.Query("CALL mesh_rotate_key()")->HasError());
+	for (int i = 0; i < 10; ++i) {
+		REQUIRE_FALSE(conn.Query("CALL mesh_rotate_key()")->HasError());
+	}
 	conn.BeginTransaction();
 	REQUIRE(LoadStateFromSql(*conn.context, state));
 	conn.Commit();
@@ -4221,6 +4258,15 @@ TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unatten
 	                                     {"admin_rotation_sig", admin_rot_sig}}}));
 	CHECK(state.lsdb.at("peer_a").pubkey == peer_a_admin_new.pub);
 	CHECK(state.links.at("peer_a").pubkey == peer_a_admin_new.pub);
+	// Crew audit #789 P1 #4: Admin-authorized rotation immediately drops prev_pubkey (zero grace window for stolen key).
+	CHECK(state.links.at("peer_a").prev_pubkey.empty());
+	auto stale_origin_env =
+	    conn.Query("SELECT * FROM mesh_exec(" +
+	               SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::PING, "", "", "peer_a",
+	                                       {"peer_a", "worker_hub"}, &peer_a.keys)) +
+	               ")");
+	CHECK(stale_origin_env->HasError());
+	CHECK((stale_origin_env->HasError() && stale_origin_env->GetError().find("MESH_BAD_SIGNATURE") != std::string::npos));
 
 	// 5) Admin-key-signed revocation succeeds, persists, and survives reload along with admin_pubkey.
 	MergeLsdbSyncJson(*db.instance, state,
@@ -4278,6 +4324,39 @@ TEST_CASE("S5: Managed mesh enforces single admin key for revocation and unatten
 	                               "pull_interval := INTERVAL 0 SECOND)");
 	CHECK(bad_admin_up->HasError());
 	CHECK_FALSE(state.initialized);
+
+	// 9) Crew audit #789 P1 #3: admin_pubkey := 'self' makes this node the concrete admin key holder so
+	//    mesh_revoke works, and managed mesh_rotate_key() refuses rotation without admin authorization!
+	{
+		DBConfig self_cfg;
+		self_cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB self_db(nullptr, &self_cfg);
+		self_db.LoadStaticExtension<CoreFunctionsExtension>();
+		self_db.LoadStaticExtension<QuackMeshExtension>();
+		Connection self_conn(self_db);
+		auto &self_state = GetMeshState(*self_db.instance);
+		auto self_up = self_conn.Query("CALL mesh_up(node_id := 'self_adm', listen := '', advertise := 'quack:sa:9500', "
+		                               "admin_pubkey := 'self', host_managed_listener := true, "
+		                               "pull_interval := INTERVAL 0 SECOND)");
+		INFO((self_up->HasError() ? self_up->GetError() : "ok"));
+		REQUIRE_FALSE(self_up->HasError());
+		CHECK(self_state.admin_pubkey_b64 == self_state.identity_pubkey_b64);
+		TestNodeKey peer_s;
+		REQUIRE_FALSE(
+		    self_conn.Query("CALL mesh_link_add('peer_s', 'quack:peer_s:9500', " + SqlQuote(peer_s.pub) + ")")
+		        ->HasError());
+		auto rev_self_adm = self_conn.Query("CALL mesh_revoke('peer_s', reason := 'admin_ok')");
+		INFO((rev_self_adm->HasError() ? rev_self_adm->GetError() : "ok"));
+		CHECK_FALSE(rev_self_adm->HasError());
+		CHECK(self_state.revocations.count("peer_s") == 1);
+
+		const std::string pub_before_rot = self_state.identity_pubkey_b64;
+		auto bad_rot = self_conn.Query("CALL mesh_rotate_key()");
+		CHECK(bad_rot->HasError());
+		CHECK((bad_rot->HasError() && bad_rot->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
+		CHECK(self_state.identity_pubkey_b64 == pub_before_rot);
+		REQUIRE_FALSE(self_conn.Query("CALL mesh_down()")->HasError());
+	}
 }
 
 TEST_CASE("S4: Hardened DBConfig enable_external_access=false + default_database macro shadow",

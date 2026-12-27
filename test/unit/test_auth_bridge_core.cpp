@@ -114,7 +114,12 @@ TEST_CASE("S4: Remote SQL function guard uses strict allowlist, not denylist", "
 	                            "length",      "substring",   "trim",       "json_extract",
 	                            "json_extract_string",        "regexp_matches",
 	                            "date_trunc",  "strftime",    "list_value", "struct_pack",
-	                            "array_slice", "mesh_bloom_contains"}) {
+	                            "array_slice", "mesh_bloom_contains",
+	                            "->>",         "->",          "strlen",     "today",
+	                            "row",         "overlay",     "str_split",  "sha1",
+	                            "bit_length",  "octet_length", "list_avg",  "list_count",
+	                            "list_first",  "map_contains", "json_exists", "struct_concat",
+	                            "fmod",        "wavg",        "days_in_month"}) {
 		INFO("Expected allowed function: " << allowed);
 		CHECK_FALSE(IsForbiddenRemoteMeshFunction(allowed));
 	}

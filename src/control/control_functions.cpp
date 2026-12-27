@@ -1130,13 +1130,15 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 	const bool has_tunnel_remote_port_param = HasNamedParam(input, "tunnel_remote_port");
 	const bool has_mdns_param = HasNamedParam(input, "mdns");
 	const bool has_admin_pubkey_param = HasNamedParam(input, "admin_pubkey");
-	const string req_admin_pubkey = has_admin_pubkey_param ? GetStringParam(input, "admin_pubkey") : "";
+	const string req_admin_pubkey_raw = has_admin_pubkey_param ? GetStringParam(input, "admin_pubkey") : "";
+	const bool req_admin_self = (req_admin_pubkey_raw == "self");
+	const string req_admin_pubkey = req_admin_self ? "" : req_admin_pubkey_raw;
 	if (!req_admin_pubkey.empty()) {
 		std::vector<uint8_t> decoded_admin;
 		if (!quack_mesh::Base64UrlDecode(req_admin_pubkey, decoded_admin) ||
 		    decoded_admin.size() != quack_mesh::kEd25519PublicKeyBytes) {
 			throw InvalidInputException(
-			    "mesh_up: invalid admin_pubkey (expected base64url-encoded 32-byte Ed25519 public key)");
+			    "mesh_up: invalid admin_pubkey (expected 'self' or base64url-encoded 32-byte Ed25519 public key)");
 		}
 	}
 	const bool has_disable_ssl_param = HasNamedParam(input, "disable_ssl");
@@ -1317,10 +1319,14 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 		// Explicit envelope-trust reconfig without cluster_token should not keep requiring an old cluster_token.
 		eff_cluster_token.clear();
 	}
-	if (has_persisted && has_admin_pubkey_param && req_admin_pubkey != persisted.admin_pubkey_b64) {
-		throw InvalidInputException(
-		    "mesh_up: conflicting admin_pubkey for existing node '%s' (cannot change mesh admin authority on restart)",
-		    persisted.node_id);
+	if (has_persisted && has_admin_pubkey_param && !persisted.admin_pubkey_b64.empty()) {
+		const bool matches_self = req_admin_self && persisted.admin_pubkey_b64 == state.identity_pubkey_b64;
+		if (!matches_self && req_admin_pubkey != persisted.admin_pubkey_b64) {
+			throw InvalidInputException(
+			    "mesh_up: conflicting admin_pubkey for existing node '%s' (cannot change mesh admin authority on "
+			    "restart)",
+			    persisted.node_id);
+		}
 	}
 	ValidateFlatDnsTrust(eff_dns_domain, eff_tunnel_secret, eff_mdns_enabled, eff_auth_mode, eff_cluster_token,
 	                     eff_dns_trust);
@@ -1455,6 +1461,10 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 			if (has_auth_mode_param) {
 				state.auth_mode = canonical_auth_mode;
 			}
+			// One-way upgrade from unmanaged (empty admin_pubkey) to managed mode.
+			if (has_admin_pubkey_param && state.admin_pubkey_b64.empty()) {
+				state.admin_pubkey_b64 = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
+			}
 			if (!state.listen.empty() && !state.host_managed_listener) {
 				StartQuackListener(context, state, state.ssl_cert_file, state.ssl_key_file);
 			}
@@ -1491,7 +1501,6 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				state.key_rotated_at_ms = 0;
 				state.key_rotation_sig.clear();
 				state.key_rotation_chain.clear();
-				state.admin_pubkey_b64 = req_admin_pubkey;
 				state.node_id = req_node_id;
 				state.listen = eff_listen;
 				state.advertise = eff_advertise;
@@ -1500,6 +1509,7 @@ unique_ptr<GlobalTableFunctionState> MeshUpInit(ClientContext &context, TableFun
 				state.auth_mode = canonical_auth_mode;
 				state.identity_pubkey_b64 =
 				    quack_mesh::Base64UrlEncode(gen_keys->public_key.data(), gen_keys->public_key.size());
+				state.admin_pubkey_b64 = req_admin_self ? state.identity_pubkey_b64 : req_admin_pubkey;
 				state.identity_fingerprint = quack_mesh::KeyFingerprintSha256(gen_keys->public_key);
 				state.identity_keys = std::move(gen_keys);
 				RecomputeRoutingTableLocked(state);
@@ -3413,6 +3423,14 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 		throw InvalidInputException(
 		    "MESH_NOT_READY: mesh_rotate_key: node is not initialized; run CALL mesh_up(...) first");
 	}
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty()) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_rotate_key cannot rotate a managed node's identity key without mesh admin "
+			    "authorization");
+		}
+	}
 	auto next_keys = std::make_shared<quack_mesh::Ed25519KeyPair>();
 	string err;
 	if (!quack_mesh::GenerateEd25519KeyPair(*next_keys, err)) {
@@ -3420,8 +3438,14 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	}
 	const string new_pub_b64 =
 	    quack_mesh::Base64UrlEncode(next_keys->public_key.data(), next_keys->public_key.size());
+	vector<quack_mesh::RevocationRecord> resigned_local_revs;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		if (!state.admin_pubkey_b64.empty()) {
+			throw InvalidInputException(
+			    "MESH_AUTHZ_DENIED: mesh_rotate_key cannot rotate a managed node's identity key without mesh admin "
+			    "authorization");
+		}
 		string rot_sig;
 		if (state.identity_keys &&
 		    !quack_mesh::SignLsaRotation(state.node_id, new_pub_b64, state.identity_keys->private_key, rot_sig, err)) {
@@ -3441,6 +3465,18 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 				state.key_rotation_chain.erase(state.key_rotation_chain.begin());
 			}
 		}
+		// Re-sign active local-admin revocations with the new key before pruning old rotation chain entries
+		// so durable local revocations survive >kMaxKeyRotationHistory rotations across reload.
+		for (auto &rev : state.revocation_records) {
+			if (rev.issuer_id == state.node_id && !rev.revoked_node_id.empty()) {
+				quack_mesh::RevocationRecord updated = rev;
+				updated.issuer_sig.clear();
+				if (quack_mesh::SignRevocation(updated, next_keys->private_key, err)) {
+					rev = updated;
+					resigned_local_revs.push_back(std::move(updated));
+				}
+			}
+		}
 		state.prev_identity_pubkey_b64 = state.identity_pubkey_b64;
 		state.key_rotated_at_ms = NowEpochMs();
 		state.key_rotation_sig = std::move(rot_sig);
@@ -3450,6 +3486,10 @@ unique_ptr<GlobalTableFunctionState> MeshRotateKeyInit(ClientContext &context, T
 	}
 	PersistIdentitySecret(context, state);
 	PersistConfigRow(*context.db, state, NowEpochMs());
+	for (const auto &rev : resigned_local_revs) {
+		PersistRevocationRow(*context.db, state, rev.revoked_node_id, rev.revoked_pubkey, rev.revoked_at_ms,
+		                     rev.reason, rev.issuer_id, rev.issuer_sig);
+	}
 	PublishSelfLsa(*context.db, state);
 	WakeBackgroundGossipAgent(state);
 

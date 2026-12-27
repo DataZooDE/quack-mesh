@@ -99,9 +99,26 @@ struct RemoteSqlGuard {
 	/// The mesh_tmp table of this write: the only target of WRITE_STAGE, readable by WRITE_COMMIT.
 	const string stage_table;
 	int depth = 0;
+	vector<CatalogSearchEntry> active_search_path;
+	string search_path_key;
 	std::unordered_set<string> verified_safe_functions;
 	std::unordered_set<string> verified_safe_tables;
 	std::unordered_set<string> active_views;
+
+	struct ScopedSearchPath {
+		RemoteSqlGuard &guard;
+		vector<CatalogSearchEntry> prev_path;
+		string prev_key;
+		ScopedSearchPath(RemoteSqlGuard &g, vector<CatalogSearchEntry> new_path, string new_key)
+		    : guard(g), prev_path(std::move(g.active_search_path)), prev_key(std::move(g.search_path_key)) {
+			guard.active_search_path = std::move(new_path);
+			guard.search_path_key = std::move(new_key);
+		}
+		~ScopedSearchPath() {
+			guard.active_search_path = std::move(prev_path);
+			guard.search_path_key = std::move(prev_key);
+		}
+	};
 
 	[[noreturn]] static void Deny(const string &what) {
 		throw InvalidInputException("MESH_AUTHZ_DENIED: %s is forbidden via remote mesh_exec", what);
@@ -132,8 +149,17 @@ struct RemoteSqlGuard {
 			CatalogEntryRetriever retriever(*conn.context);
 			const string target_schema = schema.empty() ? "main" : schema;
 			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
-			// Probe temp.main, default_database, and state_catalog (plus the active search-path resolution),
-			// because DuckDB resolves TEMP MACRO and default_database macros ahead of system built-ins.
+			const CatalogType fn_type =
+			    (macro_type == CatalogType::TABLE_MACRO_ENTRY) ? CatalogType::TABLE_FUNCTION_ENTRY
+			                                                   : CatalogType::SCALAR_FUNCTION_ENTRY;
+			auto is_forbidden_entry = [](CatalogEntry &entry) -> bool {
+				const string res_cat = StringUtil::Lower(entry.ParentCatalog().GetName().GetIdentifierName());
+				const bool is_macro =
+				    entry.type == CatalogType::MACRO_ENTRY || entry.type == CatalogType::TABLE_MACRO_ENTRY;
+				return res_cat != "system" || (is_macro && !entry.internal);
+			};
+			// Probe temp.main, default_database, and state_catalog (DuckDB resolves TEMP MACRO and
+			// default_database macros ahead of system built-ins).
 			auto probe_macro = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
 				EntryLookupInfo lookup(macro_type, QualifiedName(cat_id, schema_id, Identifier(name)));
 				auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
@@ -146,20 +172,34 @@ struct RemoteSqlGuard {
 				is_user_macro = true;
 				return;
 			}
-			// Also follow DuckDB's real unqualified/qualified lookup path for scalar/table function entries
-			// so search_path macros cannot shadow built-ins either.
-			const CatalogType fn_type =
-			    (macro_type == CatalogType::TABLE_MACRO_ENTRY) ? CatalogType::TABLE_FUNCTION_ENTRY
-			                                                   : CatalogType::SCALAR_FUNCTION_ENTRY;
+			// When recursing into a view body, follow the view's own search path first so schema-local macros
+			// (e.g. s.abs inside s.v) are caught identically to DuckDB's view binder.
+			if (!active_search_path.empty() && schema.empty()) {
+				for (const auto &sp : active_search_path) {
+					EntryLookupInfo m_lookup(macro_type,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+					auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
+					if (m_entry && is_forbidden_entry(*m_entry)) {
+						is_user_macro = true;
+						return;
+					}
+					EntryLookupInfo f_lookup(fn_type,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(name)));
+					auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
+					if (f_entry) {
+						if (is_forbidden_entry(*f_entry)) {
+							is_user_macro = true;
+						}
+						return;
+					}
+				}
+			}
+			// Also follow DuckDB's real lookup path for scalar/table function entries, allowing
+			// DuckDB's own built-in internal macros in system.main (nullif, if, split_part, list_sum, etc.).
 			EntryLookupInfo fn_lookup(fn_type, QualifiedName(Identifier(), Identifier(schema), Identifier(name)));
 			auto resolved = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
-			if (resolved) {
-				const string res_cat = StringUtil::Lower(resolved->ParentCatalog().GetName().GetIdentifierName());
-				const bool is_macro = resolved->type == CatalogType::MACRO_ENTRY ||
-				                      resolved->type == CatalogType::TABLE_MACRO_ENTRY;
-				if (res_cat != "system" || (is_macro && !resolved->internal)) {
-					is_user_macro = true;
-				}
+			if (resolved && is_forbidden_entry(*resolved)) {
+				is_user_macro = true;
 			}
 		});
 		if (is_user_macro) {
@@ -183,7 +223,7 @@ struct RemoteSqlGuard {
 			Deny((is_table_fn ? "table function '" : "function '") + name + "'");
 		}
 		if (lower_cat != "system") {
-			const string fn_key = (is_table_fn ? "T:" : "S:") + lower_schema + "." + lower_name;
+			const string fn_key = search_path_key + "|" + (is_table_fn ? "T:" : "S:") + lower_schema + "." + lower_name;
 			if (verified_safe_functions.find(fn_key) == verified_safe_functions.end()) {
 				CheckFunctionMacroShadow(schema, name, macro_type);
 				verified_safe_functions.insert(fn_key);
@@ -229,17 +269,30 @@ struct RemoteSqlGuard {
 		if (name.Schema().empty() && name.Catalog().empty() && ctes.count(name.Name()) > 0) {
 			return;
 		}
-		const string qkey = StringUtil::Lower(name.ToString());
+		const string qkey = search_path_key + "|" + StringUtil::Lower(name.ToString());
 		if (verified_safe_tables.count(qkey) > 0) {
 			return;
 		}
 		bool allowed = false;
 		unique_ptr<QueryNode> view_query_copy;
 		string view_key;
+		vector<CatalogSearchEntry> view_search_path;
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
-			EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
-			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			optional_ptr<CatalogEntry> entry;
+			if (!active_search_path.empty() && name.Catalog().empty() && name.Schema().empty()) {
+				for (const auto &sp : active_search_path) {
+					EntryLookupInfo lookup(CatalogType::TABLE_ENTRY,
+					                       QualifiedName(sp.GetCatalog(), sp.GetSchema(), name.Name()));
+					entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+					if (entry) {
+						break;
+					}
+				}
+			} else {
+				EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, Binder::BindTableName(retriever, name));
+				entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			}
 			if (!entry || entry->internal || !IsServedCatalog(entry->ParentCatalog().GetName())) {
 				return;
 			}
@@ -260,6 +313,20 @@ struct RemoteSqlGuard {
 				if (view.query && view.query->node) {
 					view_key = StringUtil::Lower(entry->ParentCatalog().GetName().GetIdentifierName()) + "." + schema +
 					           "." + table;
+					// Mirror Binder::GetSearchPath(view.ParentCatalog(), view.ParentSchema().GetSchemaPath(), true).
+					const auto &vcat_name = view.ParentCatalog().GetName();
+					const auto vschema_path = view.ParentSchema().GetSchemaPath();
+					if (!vschema_path.empty()) {
+						view_search_path.push_back(CatalogSearchEntry::FromSchemaPath(vcat_name, vschema_path));
+					}
+					auto vdef = view.ParentCatalog().GetDefaultSchema();
+					if (vdef && vschema_path.empty() && !vdef->empty()) {
+						view_search_path.emplace_back(vcat_name, *vdef);
+					}
+					if (vdef && !vdef->empty() &&
+					    (vschema_path.empty() || vschema_path.back() != *vdef)) {
+						view_search_path.emplace_back(vcat_name, *vdef, true);
+					}
 					view_query_copy = view.query->node->Copy();
 					allowed = true;
 				}
@@ -274,6 +341,7 @@ struct RemoteSqlGuard {
 				Deny("recursive view '" + name.ToString() + "'");
 			}
 			try {
+				ScopedSearchPath scoped_sp(*this, std::move(view_search_path), view_key);
 				CheckQuery(*view_query_copy, {});
 			} catch (...) {
 				active_views.erase(view_key);
@@ -322,13 +390,31 @@ struct RemoteSqlGuard {
 			break;
 		case TableReferenceType::JOIN: {
 			auto &join = ref.Cast<JoinRef>();
+			switch (join.ref_type) {
+			case JoinRefType::REGULAR:
+			case JoinRefType::NATURAL:
+			case JoinRefType::CROSS:
+			case JoinRefType::POSITIONAL:
+			case JoinRefType::ASOF:
+			case JoinRefType::DEPENDENT:
+			case JoinRefType::NEAREST:
+				break;
+			default:
+				Deny("join type in FROM clause");
+			}
 			CheckTableRef(*join.left, ctes);
 			CheckTableRef(*join.right, ctes);
 			CheckExpression(join.condition, ctes);
+			CheckExpression(join.ranking_expression, ctes);
+			CheckExpressions(join.duplicate_eliminated_columns, ctes);
 			break;
 		}
 		case TableReferenceType::TABLE_FUNCTION: {
-			const auto &function = *ref.Cast<TableFunctionRef>().function;
+			const auto &tf_ref = ref.Cast<TableFunctionRef>();
+			if (tf_ref.subquery) {
+				Deny("table function subquery");
+			}
+			const auto &function = *tf_ref.function;
 			const auto &fn_expr = function.Cast<FunctionExpression>();
 			CheckFunctionNameAndMacroShadow(fn_expr.GetQualifiedName(), CatalogType::TABLE_MACRO_ENTRY, true);
 			// Enumerate only the table function's argument expressions (do not re-check the table function name
@@ -1893,8 +1979,16 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 	bool sig_ok = quack_mesh::VerifyEnvelopeSignature(env, pubkey_b64);
 	if (!sig_ok && !prev_pubkey_b64.empty()) {
 		const int64_t kKeyRotationGraceMs = 24LL * 60LL * 60LL * 1000LL;
-		const int64_t rotated_at = (env.origin == state.node_id) ? state.key_rotated_at_ms : 0;
-		if (rotated_at == 0 || (NowEpochMs() - rotated_at) <= kKeyRotationGraceMs) {
+		int64_t rotated_at = 0;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			if (env.origin == state.node_id) {
+				rotated_at = state.key_rotated_at_ms;
+			} else if (auto lit = state.links.find(env.origin); lit != state.links.end()) {
+				rotated_at = lit->second.rotated_at_ms;
+			}
+		}
+		if (rotated_at > 0 && (NowEpochMs() - rotated_at) <= kKeyRotationGraceMs) {
 			sig_ok = quack_mesh::VerifyEnvelopeSignature(env, prev_pubkey_b64);
 		}
 	}
