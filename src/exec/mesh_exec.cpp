@@ -5744,20 +5744,13 @@ unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, c
 	                          : (now_ms + std::max<int64_t>(50, GetMeshQueryTimeoutMs(*conn->context)));
 	ApplyPerConnectionTimeZone(*conn, env.tz);
 
-	// Arm watchdog BEFORE CheckRemoteSql, host binder, schema verification, and Submit so every phase is bounded.
+	// Arm watchdog BEFORE CheckRemoteSql, host binder, Submit, and schema verification so every phase is bounded.
 	ScopedDeadlineWatchdog submit_wd(state, conn.get(), eff_deadline_ms);
 	// Single-pass: InvokeMeshExecutionBinder locks down conn, runs CheckRemoteSql ONCE,
 	// and invokes the host MeshExecutionBinder ONCE with verified_principal.
 	InvokeMeshExecutionBinder(state, *conn, env, verified_principal);
 	if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
-	}
-	if (!env.schema_hash.empty()) {
-		// Never run a separate conn.Prepare() for views inside ExecuteHostAuthenticatedQuery.
-		VerifySchemaHash(*conn, state, env.schema_hash, /*allow_view_prepare=*/false);
-		if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
-			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
-		}
 	}
 
 	// Execute ONCE on this single connection (zero separate Prepare / second bind).
@@ -5769,6 +5762,16 @@ unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, c
 	}
 	if (!res || res->HasError()) {
 		throw InvalidInputException("MESH_QUERY_ERROR: %s", res ? res->GetError() : "submit failed");
+	}
+	if (!env.schema_hash.empty()) {
+		// Validate schema_hash AFTER Submit() using the live result schema (no extra Prepare(),
+		// and catches stale ViewCatalogEntry::GetColumnInfo() after ALTER TABLE).
+		const auto &rnames = res->GetNames();
+		vector<string> rname_strs(rnames.begin(), rnames.end());
+		VerifySchemaHashNoPrepare(*conn, state, env.sql, env.schema_hash, rname_strs, res->GetTypes());
+		if (NowEpochMs() >= eff_deadline_ms) {
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+		}
 	}
 	return make_uniq<MeshHostStream>(state, std::move(conn), std::move(res), eff_deadline_ms);
 }

@@ -4680,10 +4680,31 @@ TEST_CASE("Host transport API: SetMeshTransport is thread-safe and honors deadli
 		REQUIRE(weak_t.expired());
 	}
 
-	// Concurrent OpenStream calls racing with SetMeshTransport replacement (no Catch2 assertions inside threads).
+	// Concurrent OpenStream calls racing deterministically with SetMeshTransport replacement
+	// (no Catch2 assertions inside worker threads).
 	auto t1 = std::make_shared<FakeTransport>();
 	auto t2 = std::make_shared<FakeTransport>();
-	SetMeshTransport(*db.instance, t1);
+	std::promise<void> first_entered;
+	std::shared_future<void> first_entered_f = first_entered.get_future().share();
+	std::promise<void> allow_proceed;
+	std::shared_future<void> allow_proceed_f = allow_proceed.get_future().share();
+	struct LatchTransport final : public IMeshTransport {
+		std::shared_ptr<FakeTransport> delegate;
+		std::promise<void> *entered;
+		std::atomic<bool> signaled{false};
+		std::shared_future<void> proceed;
+		LatchTransport(std::shared_ptr<FakeTransport> d, std::promise<void> *e, std::shared_future<void> p)
+		    : delegate(std::move(d)), entered(e), proceed(std::move(p)) {
+		}
+		unique_ptr<MeshTransportStream> OpenStream(const MeshTransportRequest &r) override {
+			if (!signaled.exchange(true)) {
+				entered->set_value();
+			}
+			proceed.wait();
+			return delegate->OpenStream(r);
+		}
+	};
+	SetMeshTransport(*db.instance, std::make_shared<LatchTransport>(t1, &first_entered, allow_proceed_f));
 	constexpr int kThreads = 8;
 	std::vector<std::future<std::pair<bool, std::string>>> futs;
 	futs.reserve(kThreads);
@@ -4719,7 +4740,9 @@ TEST_CASE("Host transport API: SetMeshTransport is thread-safe and honors deadli
 			}
 		}));
 	}
+	first_entered_f.wait();
 	SetMeshTransport(*db.instance, t2);
+	allow_proceed.set_value();
 	for (int i = 0; i < kThreads; ++i) {
 		auto [ok, val] = futs[i].get();
 		INFO("thread " << i << " result: " << val);
@@ -4747,14 +4770,12 @@ TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (n
 	db.LoadStaticExtension<CoreFunctionsExtension>();
 	db.LoadStaticExtension<QuackMeshExtension>();
 
-	// Count every optimizer invocation (fires once per bind/plan cycle: 2x for Prepare+Submit, 1x for single Submit).
+	// Count EVERY pre-optimization invocation (no table-name filter, so even LIMIT 0 Prepare is caught).
 	static std::atomic<int> g_opt_calls{0};
 	g_opt_calls.store(0);
 	OptimizerExtension probe_opt;
-	probe_opt.optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {
-		if (plan && plan->ToString().find("single_pass_t") != std::string::npos) {
-			g_opt_calls.fetch_add(1, std::memory_order_relaxed);
-		}
+	probe_opt.pre_optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &) {
+		g_opt_calls.fetch_add(1, std::memory_order_relaxed);
 	};
 	OptimizerExtension::Register(DBConfig::GetConfig(*db.instance), std::move(probe_opt));
 
@@ -4801,14 +4822,14 @@ TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (n
 	REQUIRE(g_opt_calls.load() == 1);
 	REQUIRE(bound_principal == "sp:reader-1");
 
-	// View schema_hash must ALSO stay single-pass (no extra Prepare!).
-	REQUIRE_FALSE(conn.Query("CREATE VIEW main.single_pass_v AS SELECT id, v FROM main.single_pass_t")->HasError());
+	// View schema_hash must ALSO stay single-pass (no extra Prepare!) AND catch stale view metadata after ALTER TABLE.
+	REQUIRE_FALSE(conn.Query("CREATE VIEW main.single_pass_v AS SELECT * FROM main.single_pass_t")->HasError());
 	const string v_hash =
 	    ComputeTableSchemaHash("main", "single_pass_v", {{"id", "BIGINT"}, {"v", "VARCHAR"}});
 	g_opt_calls.store(0);
 	binder_calls.store(0);
 	quack_mesh::Envelope view_env = env;
-	view_env.sql = "SELECT id, v FROM main.single_pass_v ORDER BY id";
+	view_env.sql = "SELECT * FROM main.single_pass_v ORDER BY id";
 	view_env.schema_hash = nlohmann::json{{"main.single_pass_v", v_hash}}.dump();
 	auto v_stream = ExecuteHostAuthenticatedQuery(*db.instance, view_env, principal);
 	int64_t v_rows = 0;
@@ -4817,6 +4838,20 @@ TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (n
 	}
 	REQUIRE(v_rows == 5);
 	REQUIRE(binder_calls.load() == 1);
+	REQUIRE(g_opt_calls.load() == 1);
+
+	// ALTER TABLE underneath the view MUST trigger MESH_SCHEMA_CHANGED without an extra Prepare.
+	REQUIRE_FALSE(conn.Query("ALTER TABLE main.single_pass_t ADD COLUMN extra INTEGER DEFAULT 0")->HasError());
+	g_opt_calls.store(0);
+	bool threw_stale_view = false;
+	try {
+		(void)ExecuteHostAuthenticatedQuery(*db.instance, view_env, principal);
+	} catch (const std::exception &ex) {
+		threw_stale_view = true;
+		INFO("stale view err: " << ex.what());
+		REQUIRE(std::string(ex.what()).find("MESH_SCHEMA_CHANGED") != std::string::npos);
+	}
+	REQUIRE(threw_stale_view);
 	REQUIRE(g_opt_calls.load() == 1);
 
 	// Cancel before NextChunk, destroy unfinished stream, mid-stream deadline expiry, and error-tag checks.
@@ -4857,10 +4892,17 @@ TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (n
 		inf_env.sql = "SELECT count(*) FROM range(20000000) a WHERE sha256(CAST(a.range AS VARCHAR)) <> ''";
 		inf_env.deadline_ms = NowEpochMs() + 15000;
 		auto inf_stream = ExecuteHostAuthenticatedQuery(*db.instance, inf_env, principal);
-		std::thread canceller([&]() {
+		struct ThreadJoinGuard {
+			std::thread t;
+			~ThreadJoinGuard() {
+				if (t.joinable()) {
+					t.join();
+				}
+			}
+		} canceller_guard{std::thread([&]() {
 			std::this_thread::sleep_for(std::chrono::milliseconds(50));
 			inf_stream->Cancel();
-		});
+		})};
 		bool threw_inf_cancel = false;
 		try {
 			while (inf_stream->NextChunk()) {
@@ -4870,7 +4912,6 @@ TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (n
 			INFO("in-flight cancel err: " << ex.what());
 			REQUIRE(std::string(ex.what()).find("MESH_STREAM_ABORTED") != std::string::npos);
 		}
-		canceller.join();
 		REQUIRE(threw_inf_cancel);
 	}
 
@@ -5055,12 +5096,26 @@ TEST_CASE("Host transport API: SetMeshPackMacroChecker enforces default-deny, QU
 		return env;
 	};
 
+	auto expect_denied = [](auto &&fn, const char *label) {
+		bool threw = false;
+		try {
+			fn();
+		} catch (const std::exception &ex) {
+			threw = true;
+			INFO(label << " err: " << ex.what());
+			REQUIRE(std::string(ex.what()).find("MESH_AUTHZ_DENIED") != std::string::npos);
+		}
+		REQUIRE(threw);
+	};
+
 	// 1) Default-deny when no checker is installed.
-	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
-	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
-	                                             "SELECT * FROM demo_pack.read_items(1)"),
-	                      principal),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM demo_pack.read_items(1)"), principal);
+	    },
+	    "default_deny");
 
 	// 2) Install exact (catalog, schema, name) checker approving only demo_pack macros;
 	//    verify it is NEVER invoked with empty identity strings.
@@ -5099,11 +5154,13 @@ TEST_CASE("Host transport API: SetMeshPackMacroChecker enforces default-deny, QU
 	REQUIRE_FALSE(conn.Query("CREATE VIEW main.items AS SELECT * FROM duckdb_secrets()")->HasError());
 	REQUIRE_FALSE(
 	    conn.Query("CREATE MACRO demo_pack.unqual_items() AS TABLE SELECT * FROM items")->HasError());
-	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
-	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
-	                                             "SELECT * FROM demo_pack.unqual_items()"),
-	                      principal),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM demo_pack.unqual_items()"), principal);
+	    },
+	    "colliding_main_view");
 
 	// 2c) Non-constant default parameter expressions (e.g. from C++-registered or legacy macros)
 	//     are validated by RemoteSqlGuard. (DuckDB v2.0.1 constant-folds SQL CREATE MACRO defaults
@@ -5140,37 +5197,49 @@ TEST_CASE("Host transport API: SetMeshPackMacroChecker enforces default-deny, QU
 	// 3) Unlisted pack macro is denied even with checker installed.
 	REQUIRE_FALSE(
 	    conn.Query("CREATE MACRO demo_pack.unapproved_macro() AS TABLE SELECT 1 AS id")->HasError());
-	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
-	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
-	                                             "SELECT * FROM demo_pack.unapproved_macro()"),
-	                      principal),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM demo_pack.unapproved_macro()"), principal);
+	    },
+	    "unapproved_macro");
 
 	// 4) QUERY-only: WRITE using approved pack macro is denied!
-	REQUIRE_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::WRITE, "q-w-pm",
-	                                 "INSERT INTO main.dst SELECT * FROM demo_pack.read_items(1)"),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::WRITE, "q-w-pm",
+		                   "INSERT INTO main.dst SELECT * FROM demo_pack.read_items(1)");
+	    },
+	    "write_using_pack_macro");
 
 	// 5) Expanded macro body checked: evil_body (duckdb_secrets()) and mutually recursive macros are denied even when checker returns true.
-	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
-	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
-	                                             "SELECT * FROM demo_pack.evil_body()"),
-	                      principal),
-	                  InvalidInputException);
-	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
-	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
-	                                             "SELECT * FROM demo_pack.rec_macro()"),
-	                      principal),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM demo_pack.evil_body()"), principal);
+	    },
+	    "evil_body");
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM demo_pack.rec_macro()"), principal);
+	    },
+	    "rec_macro");
 
 	// 6) User TEMP macro shadowing blocks execution on the connection carrying the temp macro,
 	//    and on a fresh ExecuteHostAuthenticatedQuery connection the temp macro is isolated (never shadows the pack).
 	REQUIRE_FALSE(
 	    conn.Query("CREATE TEMP MACRO read_items(min_id) AS TABLE SELECT 999 AS id, 'shadow' AS name")
 	        ->HasError());
-	REQUIRE_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "q-shadow",
-	                                 "SELECT * FROM demo_pack.read_items(1)"),
-	                  InvalidInputException);
+	expect_denied(
+	    [&]() {
+		    CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "q-shadow",
+		                   "SELECT * FROM demo_pack.read_items(1)");
+	    },
+	    "temp_macro_shadow");
 	auto isolated_stream = ExecuteHostAuthenticatedQuery(
 	    *db.instance,
 	    make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT id, name FROM demo_pack.read_items(1) ORDER BY id"),

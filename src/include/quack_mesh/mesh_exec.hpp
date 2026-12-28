@@ -129,6 +129,13 @@ private:
 /// connection); throws MESH_SCHEMA_CHANGED on mismatch.
 void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec,
                       bool allow_view_prepare = true);
+/// Verifies schema_hash entries without issuing a separate `Prepare()`. Base tables are checked
+/// immediately via catalog metadata; views are checked against the `Submit()` result schema when
+/// `sql` is a direct `SELECT * FROM <view>` (catching stale `ViewCatalogEntry::GetColumnInfo()`
+/// after `ALTER TABLE`), otherwise falling back to cached view column info.
+void VerifySchemaHashNoPrepare(Connection &conn, MeshInstanceState &state, const string &sql,
+                               const string &schema_hash_spec, const vector<string> &result_names,
+                               const vector<LogicalType> &result_types);
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).
