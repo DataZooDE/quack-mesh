@@ -127,6 +127,16 @@ void SetMeshPackMacroChecker(DatabaseInstance &db, MeshPackMacroChecker checker)
 	}
 }
 
+void SetMeshPackMacroTrampolineChecker(DatabaseInstance &db, MeshPackMacroTrampolineChecker checker) {
+	auto &state = GetMeshState(db);
+	MeshPackMacroTrampolineChecker old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.pack_macro_trampoline_checker);
+		state.pack_macro_trampoline_checker = std::move(checker);
+	}
+}
+
 void SetMeshRemoteWritesDisabled(DatabaseInstance &db, bool disabled) {
 	auto &state = GetMeshState(db);
 	state.remote_writes_disabled.store(disabled, std::memory_order_release);
@@ -301,6 +311,26 @@ bool InvokeMeshPackMacroChecker(MeshInstanceState &state, const string &catalog,
 		return false;
 	}
 	return checker(catalog, schema, name);
+}
+
+bool HasMeshPackMacroTrampolineChecker(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	return static_cast<bool>(state.pack_macro_trampoline_checker);
+}
+
+bool InvokeMeshPackMacroTrampolineChecker(MeshInstanceState &state, const string &catalog, const string &schema,
+                                          const string &name, const string &fn_name, const string &arg0,
+                                          const string &arg1, bool &has_checker_out) {
+	MeshPackMacroTrampolineChecker checker;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		checker = state.pack_macro_trampoline_checker;
+	}
+	has_checker_out = static_cast<bool>(checker);
+	if (!checker) {
+		return false;
+	}
+	return checker(catalog, schema, name, fn_name, arg0, arg1);
 }
 
 MeshAuthResult QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &state,

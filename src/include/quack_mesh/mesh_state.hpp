@@ -402,6 +402,8 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::function<void(const string &, const quack_mesh::Envelope &, const MeshAuthResult &, bool, const string &)>
 	    control_audit_callback;
 	std::function<bool(const string &, const string &, const string &)> pack_macro_checker;
+	std::function<bool(const string &, const string &, const string &, const string &, const string &, const string &)>
+	    pack_macro_trampoline_checker;
 	std::atomic<bool> remote_writes_disabled{false};
 	std::atomic<bool> control_rpcs_disabled{false};
 	size_t max_dynamic_links = kMaxDynamicLinks;

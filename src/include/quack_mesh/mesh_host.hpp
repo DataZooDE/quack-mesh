@@ -34,6 +34,12 @@ using MeshControlAuditCallback =
 /// host-installed read-only pack definitions.
 using MeshPackMacroChecker =
     std::function<bool(const string &catalog, const string &schema, const string &name)>;
+/// Optional host-provided checker authorizing a single unqualified host-internal trampoline
+/// table function (e.g. `gw_invoke(pack, tool[, {...}])`) when it is the sole body of an
+/// already-approved pack table macro. Never consulted for top-level remote SQL.
+using MeshPackMacroTrampolineChecker =
+    std::function<bool(const string &catalog, const string &schema, const string &name,
+                       const string &fn_name, const string &arg0, const string &arg1)>;
 
 /// Request passed to a host-supplied `IMeshTransport`.
 struct MeshTransportRequest {
@@ -122,6 +128,10 @@ unique_ptr<MeshTransportStream> OpenMeshTransportStream(DatabaseInstance &db, co
 /// `(catalog, schema, name)` for schema-qualified table macros against host-installed read-only packs.
 void SetMeshPackMacroChecker(DatabaseInstance &db, MeshPackMacroChecker checker);
 
+/// Installs (or clears when empty) an optional default-deny checker authorizing a host-internal
+/// trampoline table function inside the body of an already-approved pack table macro.
+void SetMeshPackMacroTrampolineChecker(DatabaseInstance &db, MeshPackMacroTrampolineChecker checker);
+
 /// Receiver host API: accepts `QUERY` envelopes only, enforces `CheckRemoteSql`, binds
 /// `verified_principal` via any registered `MeshExecutionBinder`, verifies `env.schema_hash` if set,
 /// and executes `conn.Submit(env.sql)` ONCE on a single connection (no separate `Prepare`).
@@ -172,6 +182,10 @@ void InvokeMeshControlAuditCallback(MeshInstanceState &state, const string &even
 bool HasMeshPackMacroChecker(MeshInstanceState &state);
 bool InvokeMeshPackMacroChecker(MeshInstanceState &state, const string &catalog, const string &schema,
                                 const string &name, bool &has_checker_out);
+bool HasMeshPackMacroTrampolineChecker(MeshInstanceState &state);
+bool InvokeMeshPackMacroTrampolineChecker(MeshInstanceState &state, const string &catalog, const string &schema,
+                                          const string &name, const string &fn_name, const string &arg0,
+                                          const string &arg1, bool &has_checker_out);
 
 /// C++ peer-link auth helpers sharing exact logic with `quack_mesh_check_token` and
 /// `quack_mesh_check_authorization`.

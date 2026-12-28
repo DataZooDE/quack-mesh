@@ -475,6 +475,9 @@ struct RemoteSqlGuard {
 				CheckExpression(*dp_expr, {});
 			}
 			for (auto &body : body_copies) {
+				if (TryApprovePackTrampolineBody(*body, resolved_cat, resolved_schema, resolved_name)) {
+					continue;
+				}
 				CheckQuery(*body, {});
 			}
 		} catch (...) {
@@ -482,6 +485,93 @@ struct RemoteSqlGuard {
 			throw;
 		}
 		active_pack_macros.erase(macro_key);
+		return true;
+	}
+
+	bool TryApprovePackTrampolineBody(QueryNode &body, const string &resolved_cat, const string &resolved_schema,
+	                                  const string &resolved_name) {
+		if (!HasMeshPackMacroTrampolineChecker(state)) {
+			return false;
+		}
+		if (body.type != QueryNodeType::SELECT_NODE || !body.cte_map.map.empty() || !body.modifiers.empty()) {
+			return false;
+		}
+		auto &select = body.Cast<SelectNode>();
+		if (select.where_clause || !select.groups.group_expressions.empty() || select.having || select.qualify ||
+		    select.sample) {
+			return false;
+		}
+		if (select.select_list.size() != 1 || !select.select_list[0] ||
+		    select.select_list[0]->GetExpressionClass() != ExpressionClass::STAR) {
+			return false;
+		}
+		if (!select.from_table || select.from_table->type != TableReferenceType::TABLE_FUNCTION) {
+			return false;
+		}
+		const auto &tf_ref = select.from_table->Cast<TableFunctionRef>();
+		if (tf_ref.subquery || !tf_ref.function ||
+		    tf_ref.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		const auto &fn_expr = tf_ref.function->Cast<FunctionExpression>();
+		const auto &fn_qn = fn_expr.GetQualifiedName();
+		if (!fn_qn.Catalog().empty() || !fn_qn.Schema().empty()) {
+			return false;
+		}
+		const string &fn_name = fn_qn.Name().GetIdentifierName();
+		vector<const ParsedExpression *> args;
+		for (const auto &c : fn_expr.Children()) {
+			args.push_back(&c);
+		}
+		if (args.size() != 2 && args.size() != 3) {
+			return false;
+		}
+		if (args[0]->GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    args[1]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		const Value v0 = args[0]->Cast<ConstantExpression>().GetLiteral().ToValue();
+		const Value v1 = args[1]->Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (v0.IsNull() || v1.IsNull() || v0.type().id() != LogicalTypeId::VARCHAR ||
+		    v1.type().id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		const string arg0 = v0.ToString();
+		const string arg1 = v1.ToString();
+		bool has_checker = false;
+		if (!InvokeMeshPackMacroTrampolineChecker(state, resolved_cat, resolved_schema, resolved_name, fn_name, arg0,
+		                                          arg1, has_checker) ||
+		    !has_checker) {
+			return false;
+		}
+		// Reject TEMP or user-defined table-macro shadowing of the trampoline function itself.
+		bool shadowed = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
+			auto probe = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
+				EntryLookupInfo lookup(CatalogType::TABLE_MACRO_ENTRY,
+				                       QualifiedName(cat_id, schema_id, Identifier(fn_name)));
+				auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+				return entry && !entry->internal;
+			};
+			if (probe(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA)) ||
+			    probe(Identifier(TEMP_CATALOG), Identifier(resolved_schema)) ||
+			    probe(default_db, Identifier(DEFAULT_SCHEMA)) ||
+			    probe(default_db, Identifier(resolved_schema)) ||
+			    (!state_catalog.empty() && Identifier(state_catalog) != default_db &&
+			     (probe(Identifier(state_catalog), Identifier(DEFAULT_SCHEMA)) ||
+			      probe(Identifier(state_catalog), Identifier(resolved_schema))))) {
+				shadowed = true;
+			}
+		});
+		if (shadowed) {
+			Deny("shadowed trampoline table function '" + fn_name + "'");
+		}
+		CheckExpression(*select.select_list[0], {});
+		if (args.size() == 3) {
+			CheckExpression(*args[2], {});
+		}
 		return true;
 	}
 
