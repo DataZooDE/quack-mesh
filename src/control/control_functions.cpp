@@ -165,8 +165,10 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 	}
 
 	// 3) Flat-mesh discovery admission (dns_domain / tunnel_secret / mdns): shared cluster_token
-	//    (constant-time) or envelope-level trust ('oauth', 'dns_txt', or WireGuard-ACL 'network')
-	//    strictly confined to 1-hop mesh_exec.
+	//    (constant-time) or envelope-level trust ('dns_txt', or WireGuard-ACL 'network') strictly
+	//    confined to 1-hop mesh_exec.
+	//    Anonymous open sessions are NOT permitted when dns_trust == 'oauth'; callers must present
+	//    a paired LINK token, a valid INVITE nonce, or an explicit cluster_token.
 	//    M4: Distinguish token-verified CLUSTER sessions ("__cluster_tok__") from tokenless flat-trust
 	//    sessions ("__cluster_open__") so adding a cluster_token later never upgrades an open session.
 	const bool flat_discovery_active =
@@ -178,7 +180,7 @@ bool CheckTokenImpl(MeshInstanceState &mesh, const string &sid, const string &to
 				return true;
 			}
 		} else if ((!mesh.host_managed_listener || tok.empty() || tok == "dns-mesh") &&
-		           (mesh.dns_trust == "oauth" || mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
+		           (mesh.dns_trust == "dns_txt" || mesh.dns_trust == "network")) {
 			record_session(MeshAuthSession::Kind::CLUSTER, "__cluster_open__");
 			return true;
 		}
@@ -924,16 +926,26 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 						if (it != state.links.end()) {
 							status = (it->second.source == "paired") ? "PAIRED" : "KNOWN";
 						} else {
-							MeshPeerLink link;
-							link.peer_id = peer_id;
-							link.uri = quack_mesh::BuildDnsPeerUri(fqdn, port);
-							link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(peer_id);
-							link.state = "UP";
-							link.source = "srv";
-							link.outbound_token = cluster_token;
-							link.last_ok_ms = NowEpochMs();
-							state.links[peer_id] = std::move(link);
-							RecomputeRoutingTableLocked(state);
+							size_t dyn_cnt = 0;
+							for (const auto &kv : state.links) {
+								if (kv.second.source != "paired") {
+									++dyn_cnt;
+								}
+							}
+							if (dyn_cnt >= state.max_dynamic_links) {
+								status = "LIMIT_REACHED";
+							} else {
+								MeshPeerLink link;
+								link.peer_id = peer_id;
+								link.uri = quack_mesh::BuildDnsPeerUri(fqdn, port);
+								link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(peer_id);
+								link.state = "UP";
+								link.source = "srv";
+								link.outbound_token = cluster_token;
+								link.last_ok_ms = NowEpochMs();
+								state.links[peer_id] = std::move(link);
+								RecomputeRoutingTableLocked(state);
+							}
 						}
 					}
 				}
@@ -990,7 +1002,22 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 					}
 				}
 				if (!is_revoked && !is_paired_direct) {
-					try {
+					bool at_limit = false;
+					if (!already_known) {
+						std::lock_guard<std::mutex> guard(state.mu);
+						if (state.links.find(peer_id) == state.links.end()) {
+							size_t dyn_cnt = 0;
+							for (const auto &kv : state.links) {
+								if (kv.second.source != "paired") {
+									++dyn_cnt;
+								}
+							}
+							at_limit = (dyn_cnt >= state.max_dynamic_links);
+						}
+					}
+					if (at_limit) {
+						status = "LIMIT_REACHED";
+					} else try {
 						auto imp = EnsureImportTunnel(db, state, peer_id, tunnel_secret, dial_target, tunnel_port);
 						std::lock_guard<std::mutex> guard(state.mu);
 						auto &link = state.links[peer_id];
@@ -1045,16 +1072,26 @@ vector<vector<Value>> RunSrvDiscovery(DatabaseInstance &db, MeshInstanceState &s
 					if (it != state.links.end()) {
 						status = (it->second.source == "paired") ? "PAIRED" : "KNOWN";
 					} else {
-						MeshPeerLink link;
-						link.peer_id = rec.node_id;
-						link.uri = quack_mesh::BuildDnsPeerUri(addr, rec.port);
-						link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(rec.node_id);
-						link.state = "UP";
-						link.source = "mdns";
-						link.outbound_token = cluster_token;
-						link.last_ok_ms = NowEpochMs();
-						state.links[rec.node_id] = std::move(link);
-						RecomputeRoutingTableLocked(state);
+						size_t dyn_cnt = 0;
+						for (const auto &kv : state.links) {
+							if (kv.second.source != "paired") {
+								++dyn_cnt;
+							}
+						}
+						if (dyn_cnt >= state.max_dynamic_links) {
+							status = "LIMIT_REACHED";
+						} else {
+							MeshPeerLink link;
+							link.peer_id = rec.node_id;
+							link.uri = quack_mesh::BuildDnsPeerUri(addr, rec.port);
+							link.secret_name = "quack_mesh_link_" + SanitizeIdentifierSuffix(rec.node_id);
+							link.state = "UP";
+							link.source = "mdns";
+							link.outbound_token = cluster_token;
+							link.last_ok_ms = NowEpochMs();
+							state.links[rec.node_id] = std::move(link);
+							RecomputeRoutingTableLocked(state);
+						}
 					}
 				}
 			}
@@ -4045,6 +4082,89 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 		sig.AddKeywordOnly(Identifier("decisions"), LogicalType::VARCHAR, Value(""));
 		sig.AddKeywordOnly(Identifier("dry_run"), LogicalType::BOOLEAN, Value::BOOLEAN(true));
 		TableFunction fn("mesh_reconcile", std::move(sig), ScanVectorRows, MeshReconcileBind, MeshReconcileInit);
+		loader.RegisterFunction(fn);
+	}
+
+	// mesh_purge_unpaired_links()
+	{
+		auto bind_fn = [](ClientContext &, TableFunctionBindInput &input, vector<LogicalType> &return_types,
+		                  vector<Identifier> &names) -> unique_ptr<FunctionData> {
+			return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+			                LogicalType::VARCHAR, LogicalType::VARCHAR};
+			names = {"peer_id", "source", "pubkey", "uri", "status"};
+			return CallArgsBindData::Capture(input);
+		};
+		auto init_fn = [](ClientContext &context,
+		                  TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+			auto &state = GetMeshState(context);
+			if (!state.initialized) {
+				throw InvalidInputException(
+				    "MESH_NOT_READY: mesh_purge_unpaired_links: node is not initialized; run CALL mesh_up(...) first");
+			}
+			auto quarantined = QuarantineUnpairedLinksMigration(*context.db, state, /*only_if_unapplied=*/false);
+			vector<QuarantinedLinkInfo> memory_only;
+			vector<string> evicted_ids;
+			vector<int64_t> tunnels_to_close;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				for (auto it = state.links.begin(); it != state.links.end();) {
+					if (it->second.source != "paired") {
+						const string pid = it->first;
+						if (it->second.tunnel_id >= 0) {
+							tunnels_to_close.push_back(it->second.tunnel_id);
+						}
+						const bool already_recorded = std::any_of(
+						    quarantined.begin(), quarantined.end(),
+						    [&](const QuarantinedLinkInfo &q) { return q.peer_id == pid; });
+						if (!already_recorded) {
+							memory_only.push_back({pid, it->second.source, it->second.pubkey, it->second.uri});
+						}
+						evicted_ids.push_back(pid);
+						it = state.links.erase(it);
+					} else {
+						++it;
+					}
+				}
+				for (const auto &q : quarantined) {
+					if (std::find(evicted_ids.begin(), evicted_ids.end(), q.peer_id) == evicted_ids.end()) {
+						evicted_ids.push_back(q.peer_id);
+					}
+				}
+				for (const auto &pid : evicted_ids) {
+					EvictAuthSessionsLocked(state, pid);
+					auto ls_it = state.lsdb.find(pid);
+					if (ls_it != state.lsdb.end()) {
+						state.lsdb.erase(ls_it);
+					}
+				}
+				if (!evicted_ids.empty()) {
+					RecomputeRoutingTableLocked(state);
+				}
+			}
+			for (int64_t tid : tunnels_to_close) {
+				CloseManagedTunnel(*context.db, state, tid);
+			}
+			for (const auto &pid : evicted_ids) {
+				EvictTransportPoolPeer(state, pid);
+			}
+			if (!evicted_ids.empty()) {
+				try {
+					PublishSelfLsa(*context.db, state);
+				} catch (...) {
+				}
+			}
+			auto gs = make_uniq<VectorRowsGlobalState>();
+			for (const auto &q : quarantined) {
+				gs->rows.push_back({Value(q.peer_id), Value(q.source), Value(q.pubkey), Value(q.uri),
+				                    Value("QUARANTINED")});
+			}
+			for (const auto &m : memory_only) {
+				gs->rows.push_back({Value(m.peer_id), Value(m.source), Value(m.pubkey), Value(m.uri),
+				                    Value("EVICTED_MEMORY")});
+			}
+			return std::move(gs);
+		};
+		TableFunction fn("mesh_purge_unpaired_links", {}, ScanVectorRows, bind_fn, init_fn);
 		loader.RegisterFunction(fn);
 	}
 

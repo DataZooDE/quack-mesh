@@ -44,6 +44,8 @@ inline constexpr size_t kMaxTraceRingEntries = 4096;
 inline constexpr size_t kMaxBindSchemaCacheEntries = 256;
 /// Route computation is quadratic in the number of nodes and runs under `state.mu` (about 1.7 s at this size).
 inline constexpr size_t kMaxLsdbEntries = 1024;
+/// Upper bound on non-paired dynamically pinned peer links (dns/srv/tunnel/mdns).
+inline constexpr size_t kMaxDynamicLinks = 256;
 
 struct MeshBindSchemaCacheEntry {
 	string key;
@@ -392,7 +394,14 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::shared_ptr<IMeshAuthorizer> host_authorizer;
 	std::function<void(Connection &, const quack_mesh::Envelope &, const MeshAuthResult &)> host_execution_binder;
 	std::function<void(Connection &)> host_connection_marker;
+	std::function<bool(const quack_mesh::Envelope &)> peer_identity_verifier;
+	std::function<bool(const quack_mesh::Envelope &, const MeshAuthResult &)> control_policy_checker;
+	std::function<bool(const MeshAuthResult &, const string &, const string &)> metadata_filter;
+	std::function<void(const string &, const quack_mesh::Envelope &, const MeshAuthResult &, bool, const string &)>
+	    control_audit_callback;
 	std::atomic<bool> remote_writes_disabled{false};
+	std::atomic<bool> control_rpcs_disabled{false};
+	size_t max_dynamic_links = kMaxDynamicLinks;
 
 	// Test-only lifecycle hook for deterministic fault/timing injection (guarded by mu; empty in production).
 	std::function<void(const string &stage, const string &tx_id)> test_tx_hook;
@@ -442,6 +451,19 @@ string GenerateQid();
 
 /// Creates `_quack_mesh.*` schema & tables inside `state.state_catalog`.
 void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state);
+
+struct QuarantinedLinkInfo {
+	string peer_id;
+	string source;
+	string pubkey;
+	string uri;
+};
+
+/// Moves every `_quack_mesh.links` row whose `source != 'paired'` into `_quack_mesh.links_quarantine`
+/// and deletes it from `_quack_mesh.links` (regardless of current `dns_trust`).
+/// When `only_if_unapplied` is true, records completion in `_quack_mesh.migrations` so it runs once on upgrade.
+vector<QuarantinedLinkInfo> QuarantineUnpairedLinksMigration(DatabaseInstance &db, MeshInstanceState &state,
+                                                             bool only_if_unapplied);
 
 /// Secrets persistence via DuckDB SecretManager.
 void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state);

@@ -11,6 +11,7 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/main/settings.hpp"
@@ -608,7 +609,8 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 	REQUIRE_FALSE(AuthorizeMeshPeerQuery(*db.instance, "sid-inv",
 	                                     "SELECT * FROM mesh_exec(" + SqlQuote(pair_hello_wire) + ")"));
 
-	// Host-managed flat-discovery oauth mode with empty cluster_token must NOT capture Bearer JWTs as peer links.
+	// Host-managed flat-discovery oauth mode with empty cluster_token must reject anonymous open sessions
+	// (no Bearer JWT capture, no empty token, no sentinel "dns-mesh").
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
 		state.host_managed_listener = true;
@@ -617,10 +619,16 @@ TEST_CASE("Peer-link auth helpers authenticate, confine to FROM mesh_exec('<lite
 		state.cluster_token.clear();
 	}
 	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-jwt", "Bearer eyJhbGci.eyJzdWIi.sig"));
-	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-empty", ""));
-	RemoveMeshPeerSession(*db.instance, "sid-empty");
-	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "s_dns", "dns-mesh"));
-	RemoveMeshPeerSession(*db.instance, "s_dns");
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-empty", ""));
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "s_dns", "dns-mesh"));
+	// Explicit cluster_token is still accepted in constant time.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.cluster_token = "explicit-cluster-secret";
+	}
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "s_bad_ct", "wrong-secret"));
+	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "s_ok_ct", "explicit-cluster-secret"));
+	RemoveMeshPeerSession(*db.instance, "s_ok_ct");
 
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
@@ -4542,5 +4550,659 @@ TEST_CASE("S4: Hardened DBConfig enable_external_access=false + default_database
 	CHECK(file_res->HasError());
 	CHECK((file_res->HasError() && file_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
 
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Node binding: oauth flat discovery rejects anonymous cluster tokens and unpinned TOFU pinning",
+          "[mesh_host][node_binding]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "auth_mode := 'quack_oauth', dns_domain := 'mesh.local', dns_trust := 'oauth', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+
+	auto authorizer = std::make_shared<RecordingAuthorizer>();
+	SetMeshAuthorizer(*db.instance, authorizer);
+
+	auto &state = GetMeshState(*db.instance);
+
+	// 1) Anonymous tokens must fail in dns_trust='oauth' without cluster_token.
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-open-empty", ""));
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-open-sentinel", "dns-mesh"));
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-open-jwt", "Bearer eyJ.eyJ.sig"));
+
+	// 2) Unpinned 1-hop origin with self-signed origin_pubkey MUST fail closed and NOT pin into links.
+	TestNodeKey newcomer;
+	quack_mesh::Envelope env;
+	env.v = quack_mesh::kEnvelopeVersion;
+	env.qid = GenerateQid();
+	env.kind = quack_mesh::EnvelopeKind::PING;
+	env.origin = "peer-new";
+	env.route = {"peer-new", "hub"};
+	env.hop = 1;
+	env.deadline_ms = NowEpochMs() + 30000;
+	env.principal = "tok-alice";
+	env.origin_pubkey = newcomer.pub;
+	std::string err;
+	REQUIRE(quack_mesh::SignEnvelope(env, newcomer.keys.private_key, err));
+	const std::string wire = quack_mesh::EncodeEnvelopeWire(env);
+
+	auto unpinned_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	REQUIRE(unpinned_res->HasError());
+	REQUIRE(unpinned_res->GetError().find("MESH_BAD_SIGNATURE") != std::string::npos);
+	REQUIRE(state.links.count("peer-new") == 0);
+	REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'peer-new'")
+	            ->Fetch()
+	            ->GetValue(0, 0)
+	            .GetValue<int64_t>() == 0);
+
+	// 3) Host peer-identity verifier rejecting origin fails closed.
+	SetMeshPeerIdentityVerifier(*db.instance, [](const quack_mesh::Envelope &) { return false; });
+	auto rej_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	REQUIRE(rej_res->HasError());
+	REQUIRE(rej_res->GetError().find("MESH_BAD_SIGNATURE") != std::string::npos);
+	REQUIRE(state.links.count("peer-new") == 0);
+
+	// 4) Host peer-identity verifier accepting (origin, origin_pubkey) allows ONLY with control policy,
+	//    and NEVER auto-pins the origin into state.links or _quack_mesh.links.
+	SetMeshPeerIdentityVerifier(*db.instance, [&](const quack_mesh::Envelope &e) {
+		return e.origin == "peer-new" && e.origin_pubkey == newcomer.pub;
+	});
+	// Without control policy checker, unpinned peer is still denied control RPCs.
+	auto no_pol_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	REQUIRE(no_pol_res->HasError());
+	INFO("no_pol_res error: " << no_pol_res->GetError());
+	REQUIRE(no_pol_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+	REQUIRE(state.links.count("peer-new") == 0);
+
+	SetMeshControlPolicyChecker(*db.instance, [](const quack_mesh::Envelope &, const MeshAuthResult &) {
+		return true;
+	});
+	auto ok_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(wire) + ")");
+	INFO("verified peer PING error: " << (ok_res->HasError() ? ok_res->GetError() : ""));
+	REQUIRE_FALSE(ok_res->HasError());
+	REQUIRE(state.links.count("peer-new") == 0);
+	REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'peer-new'")
+	            ->Fetch()
+	            ->GetValue(0, 0)
+	            .GetValue<int64_t>() == 0);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Node binding: dynamic peer link table is bounded in tofu mode", "[mesh_host][node_binding]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'hub', listen := '', advertise := 'quack:hub:9500', "
+	                         "auth_mode := 'mesh_key', host_managed_listener := true, "
+	                         "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.dns_domain.clear();
+		state.tunnel_secret.clear();
+		state.mdns_enabled = true;
+		state.dns_trust = "tofu";
+		state.cluster_token = "tok";
+		state.max_dynamic_links = 2;
+	}
+
+	auto send_ping = [&](const std::string &origin, const TestNodeKey &k) {
+		quack_mesh::Envelope env;
+		env.v = quack_mesh::kEnvelopeVersion;
+		env.qid = GenerateQid();
+		env.kind = quack_mesh::EnvelopeKind::PING;
+		env.origin = origin;
+		env.route = {origin, "hub"};
+		env.hop = 1;
+		env.deadline_ms = NowEpochMs() + 30000;
+		env.origin_pubkey = k.pub;
+		std::string err;
+		REQUIRE(quack_mesh::SignEnvelope(env, k.keys.private_key, err));
+		return conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(quack_mesh::EncodeEnvelopeWire(env)) + ")");
+	};
+
+	TestNodeKey k1, k2, k3;
+	REQUIRE_FALSE(send_ping("dyn1", k1)->HasError());
+	REQUIRE_FALSE(send_ping("dyn2", k2)->HasError());
+	auto over = send_ping("dyn3", k3);
+	REQUIRE(over->HasError());
+	REQUIRE(over->GetError().find("MESH_OVERLOADED") != std::string::npos);
+	REQUIRE(state.links.count("dyn3") == 0);
+
+	// Clear mdns flag before mesh_down so it doesn't touch stopped mdns_service.
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state.mdns_enabled = false;
+	}
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Node binding: startup migration quarantines all non-paired links regardless of dns_trust",
+          "[mesh_host][node_binding][migration]") {
+	TempDbPath tmp("quarantine_mig");
+	TestNodeKey paired_k, dns_k, tunnel_k, mdns_k, srv_k;
+
+	// Phase 1: create persisted state DB with paired + dns/tunnel/mdns/srv rows under dns_txt mode.
+	{
+		DBConfig cfg;
+		cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB db(tmp.path.string(), &cfg);
+		db.LoadStaticExtension<CoreFunctionsExtension>();
+		db.LoadStaticExtension<QuackMeshExtension>();
+		Connection conn(db);
+
+		REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'mig_hub', listen := '', advertise := 'quack:mig_hub:9500', "
+		                         "dns_domain := 'mesh.local', dns_trust := 'dns_txt', "
+		                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+		                  ->HasError());
+		REQUIRE_FALSE(
+		    conn.Query("CALL mesh_link_add('good_paired', 'quack:good:9500', " + SqlQuote(paired_k.pub) + ")")
+		        ->HasError());
+
+		// Simulate pre-upgrade persisted rows from dns, tunnel, mdns, srv, empty, and NULL source,
+		// plus a leftover unvouched LSA for p_dns AND a self LSA referencing p_dns (must NOT vouch!).
+		REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, source) "
+		                         "VALUES ('p_dns', 'quack:d:9500', " + SqlQuote(dns_k.pub) + ", 's1', 'UP', 'dns'), "
+		                         "('p_tun', 'quack:t:9500', " + SqlQuote(tunnel_k.pub) + ", 's2', 'UP', 'tunnel'), "
+		                         "('p_mdns', 'quack:m:9500', " + SqlQuote(mdns_k.pub) + ", 's3', 'UP', 'mdns'), "
+		                         "('p_srv', 'quack:s:9500', " + SqlQuote(srv_k.pub) + ", 's4', 'UP', 'srv'), "
+		                         "('p_empty', 'quack:e:9500', " + SqlQuote(srv_k.pub) + ", 's5', 'UP', '')")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("ALTER TABLE _quack_mesh.links ALTER COLUMN source DROP NOT NULL")->HasError());
+		REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, source) "
+		                         "VALUES ('p_null', 'quack:n:9500', " + SqlQuote(srv_k.pub) + ", 's_null', 'UP', NULL)")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.lsa (node_id, epoch, seq, links_json, catalog_digest, "
+		                         "stats_digest, pubkey, received_at, rx_seq) "
+		                         "VALUES ('p_dns', 1, 1, '[]', '', '', " + SqlQuote(dns_k.pub) +
+		                         ", TIMESTAMP '2026-01-01 00:00:00', 100)")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("UPDATE _quack_mesh.lsa SET links_json = " +
+		                         SqlQuote(R"([{"peer_id":"p_dns","pubkey":")" + dns_k.pub + R"("}])") +
+		                         " WHERE node_id = 'mig_hub'")
+		                  ->HasError());
+		// Remove migration marker to simulate upgrading from an older version.
+		REQUIRE_FALSE(conn.Query("DELETE FROM _quack_mesh.migrations WHERE migration_id = 'quarantine_unpaired_links_v1'")
+		                  ->HasError());
+		REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+	}
+
+	// Phase 2: restart the DB under dns_txt (NOT oauth) — all non-paired rows AND unvouched LSAs MUST be quarantined.
+	{
+		DBConfig cfg;
+		cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+		DuckDB db(tmp.path.string(), &cfg);
+		db.LoadStaticExtension<CoreFunctionsExtension>();
+		db.LoadStaticExtension<QuackMeshExtension>();
+		Connection conn(db);
+
+		auto &state = GetMeshState(*db.instance);
+		state.state_catalog = DatabaseManager::GetDefaultDatabase(*conn.context).GetIdentifierName();
+		auto quarantined = QuarantineUnpairedLinksMigration(*db.instance, state, /*only_if_unapplied=*/true);
+		REQUIRE(quarantined.size() == 6);
+		REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.lsa WHERE node_id = 'p_dns'")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 0);
+
+		auto rem = conn.Query("SELECT peer_id, source FROM _quack_mesh.links ORDER BY peer_id");
+		REQUIRE_FALSE(rem->HasError());
+		auto rc = rem->Fetch();
+		REQUIRE(rc);
+		REQUIRE(rc->size() == 1);
+		REQUIRE(rc->GetValue(0, 0).ToString() == "good_paired");
+		REQUIRE(rc->GetValue(1, 0).ToString() == "paired");
+
+		auto qcnt = conn.Query("SELECT count(*) FROM _quack_mesh.links_quarantine");
+		REQUIRE_FALSE(qcnt->HasError());
+		REQUIRE(qcnt->Fetch()->GetValue(0, 0).GetValue<int64_t>() == 6);
+
+		// One-time migration: inserting a post-upgrade dynamic link and re-running with only_if_unapplied=true keeps it.
+		REQUIRE_FALSE(conn.Query("INSERT INTO _quack_mesh.links (peer_id, uri, pubkey, secret_name, state, source) "
+		                         "VALUES ('post_upgrade_dns', 'quack:pu:9500', " + SqlQuote(dns_k.pub) +
+		                         ", 's6', 'UP', 'dns')")
+		                  ->HasError());
+		auto second = QuarantineUnpairedLinksMigration(*db.instance, state, /*only_if_unapplied=*/true);
+		REQUIRE(second.empty());
+		REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'post_upgrade_dns'")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+
+		// Explicit manual helper mesh_purge_unpaired_links() purges DB rows as QUARANTINED
+		// and reports memory-only links honestly as EVICTED_MEMORY.
+		state.initialized = true;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			MeshPeerLink mem_only;
+			mem_only.peer_id = "mem_only_dns";
+			mem_only.source = "dns";
+			mem_only.uri = "quack:mem:9500";
+			mem_only.pubkey = dns_k.pub;
+			state.links[mem_only.peer_id] = mem_only;
+		}
+		auto purge_res = conn.Query("SELECT peer_id, source, status FROM mesh_purge_unpaired_links() ORDER BY peer_id");
+		INFO("purge error: " << (purge_res->HasError() ? purge_res->GetError() : ""));
+		REQUIRE_FALSE(purge_res->HasError());
+		auto pc = purge_res->Fetch();
+		REQUIRE(pc);
+		REQUIRE(pc->size() == 2);
+		REQUIRE(pc->GetValue(0, 0).ToString() == "mem_only_dns");
+		REQUIRE(pc->GetValue(2, 0).ToString() == "EVICTED_MEMORY");
+		REQUIRE(pc->GetValue(0, 1).ToString() == "post_upgrade_dns");
+		REQUIRE(pc->GetValue(2, 1).ToString() == "QUARANTINED");
+		REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.links")
+		            ->Fetch()
+		            ->GetValue(0, 0)
+		            .GetValue<int64_t>() == 1);
+		state.initialized = false;
+	}
+}
+
+TEST_CASE("Node binding: control RPCs require auth/policy, filter CATALOG/STATS, and audit PAIR/TX_ROLLBACK",
+          "[mesh_host][node_binding][control]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'ctrl_hub', listen := '', advertise := 'quack:ctrl_hub:9500', "
+	                         "auth_mode := 'quack_oauth', host_managed_listener := true, "
+	                         "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.allowed_t (id INTEGER)")->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO main.allowed_t VALUES (1)")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.secret_t (id INTEGER)")->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO main.secret_t VALUES (2)")->HasError());
+
+	TestNodeKey peer_k;
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('p1', 'quack:p1:9500', " + SqlQuote(peer_k.pub) + ")")->HasError());
+
+	auto authorizer = std::make_shared<RecordingAuthorizer>();
+	SetMeshAuthorizer(*db.instance, authorizer);
+
+	struct AuditEntry {
+		std::string event;
+		std::string principal_seen;
+		std::string sql_seen;
+		bool allowed;
+		std::string reason;
+	};
+	std::mutex audit_mu;
+	std::vector<AuditEntry> audits;
+	SetMeshControlAuditCallback(*db.instance, [&](const string &ev, const quack_mesh::Envelope &aenv,
+	                                              const MeshAuthResult &, bool allowed, const string &reason) {
+		std::lock_guard<std::mutex> guard(audit_mu);
+		audits.push_back({ev, aenv.principal, aenv.sql, allowed, reason});
+	});
+
+	auto &state = GetMeshState(*db.instance);
+	auto exec = [&](quack_mesh::EnvelopeKind kind, const std::string &sql, const std::string &principal,
+	                const std::string &tx_id = "") {
+		return conn.Query("SELECT * FROM mesh_exec(" +
+		                  SqlQuote(MakeSignedWire(state, kind, sql, principal, "p1", {"p1", "ctrl_hub"}, &peer_k.keys,
+		                                          "", tx_id)) +
+		                  ")");
+	};
+
+	// 1) Paired peer with flat discovery OFF must still invoke authorizer on PING/LSDB_DELTA/TRACE.
+	authorizer->allow = false;
+	for (auto kind : {quack_mesh::EnvelopeKind::PING, quack_mesh::EnvelopeKind::LSDB_DELTA,
+	                  quack_mesh::EnvelopeKind::TRACE}) {
+		const int before = authorizer->calls.load();
+		auto r = exec(kind, kind == quack_mesh::EnvelopeKind::TRACE ? "q-1" : "", "bad-tok");
+		REQUIRE(r->HasError());
+		REQUIRE(authorizer->calls.load() == before + 1);
+	}
+	authorizer->allow = true;
+
+	// 2) Control policy checker denies control RPCs when returning false.
+	SetMeshControlPolicyChecker(*db.instance, [](const quack_mesh::Envelope &, const MeshAuthResult &) {
+		return false;
+	});
+	auto denied_ping = exec(quack_mesh::EnvelopeKind::PING, "", "tok-alice");
+	REQUIRE(denied_ping->HasError());
+	REQUIRE(denied_ping->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+
+	SetMeshControlPolicyChecker(*db.instance, [](const quack_mesh::Envelope &, const MeshAuthResult &) {
+		return true;
+	});
+
+	// 3) CATALOG/STATS default-deny non-self callers when no metadata filter is installed.
+	auto cat_nofilter = exec(quack_mesh::EnvelopeKind::CATALOG, "", "tok-alice");
+	REQUIRE_FALSE(cat_nofilter->HasError());
+	auto cat_nf_json = nlohmann::json::parse(cat_nofilter->Fetch()->GetValue(0, 0).ToString());
+	REQUIRE(cat_nf_json["schemas"].empty());
+
+	auto stats_nofilter = exec(quack_mesh::EnvelopeKind::STATS, "", "tok-alice");
+	REQUIRE_FALSE(stats_nofilter->HasError());
+	auto stats_nf_json = nlohmann::json::parse(stats_nofilter->Fetch()->GetValue(0, 0).ToString());
+	REQUIRE(stats_nf_json["schemas"].empty());
+
+	// 4) Metadata filter exposes ONLY granted tables.
+	SetMeshMetadataFilter(*db.instance, [](const MeshAuthResult &, const string &schema, const string &table) {
+		return schema == "main" && table == "allowed_t";
+	});
+	auto cat_filt = exec(quack_mesh::EnvelopeKind::CATALOG, "", "tok-alice");
+	REQUIRE_FALSE(cat_filt->HasError());
+	auto cat_f_json = nlohmann::json::parse(cat_filt->Fetch()->GetValue(0, 0).ToString());
+	REQUIRE(cat_f_json["schemas"]["main"].contains("allowed_t"));
+	REQUIRE_FALSE(cat_f_json["schemas"]["main"].contains("secret_t"));
+
+	auto stats_filt = exec(quack_mesh::EnvelopeKind::STATS, "", "tok-alice");
+	REQUIRE_FALSE(stats_filt->HasError());
+	auto stats_f_json = nlohmann::json::parse(stats_filt->Fetch()->GetValue(0, 0).ToString());
+	REQUIRE(stats_f_json["schemas"]["main"].contains("allowed_t"));
+	REQUIRE_FALSE(stats_f_json["schemas"]["main"].contains("secret_t"));
+
+	// 5) SetMeshControlRpcsDisabled(true) blocks all control/metadata/pairing RPCs on BOTH owner and relay paths.
+	SetMeshControlRpcsDisabled(*db.instance, true);
+	REQUIRE(IsMeshControlRpcsDisabled(*db.instance));
+	for (auto kind : {quack_mesh::EnvelopeKind::PING, quack_mesh::EnvelopeKind::LSDB_DELTA,
+	                  quack_mesh::EnvelopeKind::TRACE, quack_mesh::EnvelopeKind::CATALOG,
+	                  quack_mesh::EnvelopeKind::STATS}) {
+		auto r = exec(kind, kind == quack_mesh::EnvelopeKind::TRACE ? "q-1" : "", "tok-alice");
+		REQUIRE(r->HasError());
+		REQUIRE(r->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+	}
+	// Relay hop carrying PING must also be rejected when control RPCs are disabled.
+	auto relay_ping = conn.Query("SELECT * FROM mesh_exec(" +
+	                             SqlQuote(MakeSignedWire(state, quack_mesh::EnvelopeKind::PING, "", "tok-alice", "p1",
+	                                                     {"p1", "ctrl_hub", "p_next"}, &peer_k.keys)) +
+	                             ")");
+	REQUIRE(relay_ping->HasError());
+	REQUIRE(relay_ping->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+	auto ph_dis = exec(quack_mesh::EnvelopeKind::PAIR_HELLO, "{}", "");
+	REQUIRE(ph_dis->HasError());
+	REQUIRE(ph_dis->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos);
+	SetMeshControlRpcsDisabled(*db.instance, false);
+
+	// 5b) Malformed PAIR_HELLO triggers an audited failure event.
+	auto ph_bad = exec(quack_mesh::EnvelopeKind::PAIR_HELLO, "not-json", "");
+	REQUIRE(ph_bad->HasError());
+
+	// 6) PAIR_HELLO and PAIR_STATUS emit audit events (including failures) with env.sql redacted.
+	std::string captured_pair_nonce;
+	{
+		auto inv_res = conn.Query("SELECT token FROM mesh_invite()");
+		REQUIRE_FALSE(inv_res->HasError());
+		const std::string inv_tok = inv_res->Fetch()->GetValue(0, 0).ToString();
+		quack_mesh::InviteToken parsed_inv;
+		std::string err;
+		REQUIRE(quack_mesh::ParseAndVerifyInviteToken(inv_tok, NowEpochMs(), parsed_inv, err));
+		captured_pair_nonce = parsed_inv.secret_nonce;
+		TestNodeKey joiner_k;
+		nlohmann::json ph_payload = {
+		    {"node_id", "j1"},
+		    {"pubkey", joiner_k.pub},
+		    {"advertise_uri", "quack:j1:9500"},
+		    {"token_id", parsed_inv.token_id},
+		    {"secret_nonce", parsed_inv.secret_nonce},
+		    {"reverse_link_token", "rev-secret-123"},
+		};
+		auto ph_wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::PAIR_HELLO, ph_payload.dump(), "", "j1",
+		                              {"j1", "ctrl_hub"}, &joiner_k.keys);
+		auto ph_ok = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(ph_wire) + ")");
+		REQUIRE_FALSE(ph_ok->HasError());
+
+		nlohmann::json ps_payload = {
+		    {"node_id", "j1"},
+		    {"token_id", parsed_inv.token_id},
+		    {"secret_nonce", parsed_inv.secret_nonce},
+		};
+		auto ps_wire = MakeSignedWire(state, quack_mesh::EnvelopeKind::PAIR_STATUS, ps_payload.dump(), "", "j1",
+		                              {"j1", "ctrl_hub"}, &joiner_k.keys);
+		auto ps_ok = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(ps_wire) + ")");
+		REQUIRE_FALSE(ps_ok->HasError());
+	}
+
+	// 7) TX_ROLLBACK is rejected and audited when remote writes are disabled; audited on success when enabled.
+	SetMeshRemoteWritesDisabled(*db.instance, true);
+	auto rb_dis = exec(quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "tok-expired", "tx-1");
+	REQUIRE(rb_dis->HasError());
+	REQUIRE(rb_dis->GetError().find("MESH_WRITE_DENIED") != std::string::npos);
+	SetMeshRemoteWritesDisabled(*db.instance, false);
+	auto rb_ok = exec(quack_mesh::EnvelopeKind::TX_ROLLBACK, "", "tok-expired", "tx-1");
+	REQUIRE_FALSE(rb_ok->HasError());
+
+	// Verify audit trail saw all event kinds AND never leaked raw bearer tokens.
+	{
+		std::lock_guard<std::mutex> guard(audit_mu);
+		auto has_event = [&](const std::string &ev, bool allowed) {
+			return std::any_of(audits.begin(), audits.end(),
+			                   [&](const AuditEntry &a) { return a.event == ev && a.allowed == allowed; });
+		};
+		CHECK(has_event("mesh.control_denied", false));
+		CHECK(has_event("mesh.control_ok", true));
+		CHECK(has_event("mesh.pair_hello", false));
+		CHECK(has_event("mesh.pair_hello", true));
+		CHECK(has_event("mesh.pair_status", true));
+		CHECK(has_event("mesh.tx_denied", false));
+		CHECK(has_event("mesh.tx_rollback", true));
+		for (const auto &a : audits) {
+			CHECK(a.principal_seen != "tok-alice");
+			CHECK(a.principal_seen != "bad-tok");
+			CHECK(a.principal_seen != "tok-expired");
+			if (a.event == "mesh.pair_hello" || a.event == "mesh.pair_status") {
+				CHECK(a.sql_seen == "<redacted>");
+				CHECK(a.sql_seen.find(captured_pair_nonce) == std::string::npos);
+				CHECK(a.sql_seen.find("rev-secret-123") == std::string::npos);
+			}
+		}
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Node binding: two real paired nodes ping and sync LSDB without user JWT under quack_oauth",
+          "[mesh_host][node_binding][gossip]") {
+	DuckDB db_a(nullptr);
+	DuckDB db_b(nullptr);
+	db_a.LoadStaticExtension<CoreFunctionsExtension>();
+	db_a.LoadStaticExtension<QuackMeshExtension>();
+	db_b.LoadStaticExtension<CoreFunctionsExtension>();
+	db_b.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn_a(db_a);
+	Connection conn_b(db_b);
+
+	REQUIRE_FALSE(conn_a.Query("CALL mesh_up(node_id := 'node_a', listen := '', advertise := 'quack:node_a:9501', "
+	                           "auth_mode := 'quack_oauth', host_managed_listener := true, "
+	                           "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn_b.Query("CALL mesh_up(node_id := 'node_b', listen := '', advertise := 'quack:node_b:9502', "
+	                           "auth_mode := 'quack_oauth', host_managed_listener := true, "
+	                           "pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+
+	auto &state_a = GetMeshState(*db_a.instance);
+	auto &state_b = GetMeshState(*db_b.instance);
+	REQUIRE_FALSE(conn_a.Query("CALL mesh_link_add('node_b', 'quack:node_b:9502', " +
+	                           SqlQuote(state_b.identity_pubkey_b64) + ", token := 'pair-tok-ab')")
+	                  ->HasError());
+	REQUIRE_FALSE(conn_b.Query("CALL mesh_link_add('node_a', 'quack:node_a:9501', " +
+	                           SqlQuote(state_a.identity_pubkey_b64) + ", token := 'pair-tok-ab')")
+	                  ->HasError());
+
+	// Even with a deny-all user OAuth authorizer, signed paired-peer PING and LSDB_DELTA (empty env.principal)
+	// succeed through the explicit peer path!
+	auto deny_oauth = std::make_shared<RecordingAuthorizer>();
+	deny_oauth->allow = false;
+	SetMeshAuthorizer(*db_b.instance, deny_oauth);
+
+	const string ping_wire =
+	    MakeSignedWire(state_a, quack_mesh::EnvelopeKind::PING, "", "", "node_a", {"node_a", "node_b"});
+	auto ping_res = conn_b.Query("SELECT responder FROM mesh_exec(" + SqlQuote(ping_wire) + ")");
+	INFO("paired PING without JWT error: " << (ping_res->HasError() ? ping_res->GetError() : ""));
+	REQUIRE_FALSE(ping_res->HasError());
+	REQUIRE(ping_res->Fetch()->GetValue(0, 0).ToString() == "node_b");
+	REQUIRE(deny_oauth->calls.load() == 0);
+
+	const string lsdb_wire =
+	    MakeSignedWire(state_a, quack_mesh::EnvelopeKind::LSDB_DELTA, "0", "", "node_a", {"node_a", "node_b"});
+	auto lsdb_res = conn_b.Query("SELECT lsdb_sync_json FROM mesh_exec(" + SqlQuote(lsdb_wire) + ")");
+	INFO("paired LSDB_DELTA without JWT error: " << (lsdb_res->HasError() ? lsdb_res->GetError() : ""));
+	REQUIRE_FALSE(lsdb_res->HasError());
+	const string sync_json = lsdb_res->Fetch()->GetValue(0, 0).ToString();
+	REQUIRE(deny_oauth->calls.load() == 0);
+	MergeLsdbSyncJson(*db_a.instance, state_a, sync_json);
+	REQUIRE(state_a.lsdb.count("node_b") == 1);
+
+	// TRACE without JWT is NOT exempt from user OAuth authorization.
+	const string trace_wire =
+	    MakeSignedWire(state_a, quack_mesh::EnvelopeKind::TRACE, "q-1", "", "node_a", {"node_a", "node_b"});
+	auto trace_res = conn_b.Query("SELECT * FROM mesh_exec(" + SqlQuote(trace_wire) + ")");
+	REQUIRE(trace_res->HasError());
+	REQUIRE(deny_oauth->calls.load() == 1);
+
+	// Host control policy checker can still restrict paired-peer PING/LSDB_DELTA.
+	SetMeshControlPolicyChecker(*db_b.instance, [](const quack_mesh::Envelope &, const MeshAuthResult &) {
+		return false;
+	});
+	REQUIRE(conn_b.Query("SELECT * FROM mesh_exec(" + SqlQuote(ping_wire) + ")")->HasError());
+
+	// Explicit checker-approved signed-peer path also allows verified unpaired peers for PING/LSDB_DELTA without JWT.
+	TestNodeKey ext_k;
+	SetMeshPeerIdentityVerifier(*db_b.instance, [&](const quack_mesh::Envelope &e) {
+		return e.origin == "ext-peer" && e.origin_pubkey == ext_k.pub;
+	});
+	{
+		std::lock_guard<std::mutex> guard(state_b.mu);
+		state_b.dns_domain = "mesh.local";
+		state_b.dns_trust = "oauth";
+	}
+	quack_mesh::Envelope ext_ping;
+	ext_ping.v = quack_mesh::kEnvelopeVersion;
+	ext_ping.qid = GenerateQid();
+	ext_ping.kind = quack_mesh::EnvelopeKind::PING;
+	ext_ping.origin = "ext-peer";
+	ext_ping.route = {"ext-peer", "node_b"};
+	ext_ping.hop = 1;
+	ext_ping.deadline_ms = NowEpochMs() + 30000;
+	ext_ping.origin_pubkey = ext_k.pub;
+	std::string ext_err;
+	REQUIRE(quack_mesh::SignEnvelope(ext_ping, ext_k.keys.private_key, ext_err));
+	const string ext_wire = quack_mesh::EncodeEnvelopeWire(ext_ping);
+	// Denied when checker returns false or is absent.
+	REQUIRE(conn_b.Query("SELECT * FROM mesh_exec(" + SqlQuote(ext_wire) + ")")->HasError());
+	SetMeshControlPolicyChecker(*db_b.instance, nullptr);
+	REQUIRE(conn_b.Query("SELECT * FROM mesh_exec(" + SqlQuote(ext_wire) + ")")->HasError());
+	// Allowed when checker explicitly approves the verified peer.
+	SetMeshControlPolicyChecker(*db_b.instance, [](const quack_mesh::Envelope &, const MeshAuthResult &a) {
+		return a.principal == "unpaired:ext-peer";
+	});
+	auto ext_ok = conn_b.Query("SELECT responder FROM mesh_exec(" + SqlQuote(ext_wire) + ")");
+	INFO("ext peer PING error: " << (ext_ok->HasError() ? ext_ok->GetError() : ""));
+	REQUIRE_FALSE(ext_ok->HasError());
+	REQUIRE(ext_ok->Fetch()->GetValue(0, 0).ToString() == "node_b");
+	REQUIRE(deny_oauth->calls.load() == 1);
+
+	REQUIRE_FALSE(conn_a.Query("CALL mesh_down()")->HasError());
+	REQUIRE_FALSE(conn_b.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Node binding: old-against-new interoperability for paired peers and rejection of legacy unpinned callers",
+          "[mesh_host][node_binding][compat]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'patched', listen := '', advertise := 'quack:patched:9500', "
+	                         "auth_mode := 'quack_oauth', dns_domain := 'mesh.local', dns_trust := 'oauth', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.shared_data (id INTEGER, label VARCHAR)")->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO main.shared_data VALUES (7, 'ok')")->HasError());
+
+	TestNodeKey paired_peer_k, legacy_unpinned_k;
+	const std::string paired_tok = "paired-link-token-v1";
+	REQUIRE_FALSE(conn.Query("CALL mesh_link_add('paired_old', 'quack:paired_old:9500', " +
+	                         SqlQuote(paired_peer_k.pub) + ", inbound_token := " + SqlQuote(paired_tok) +
+	                         ", outbound_token := 'out-tok')")
+	                  ->HasError());
+
+	auto authorizer = std::make_shared<RecordingAuthorizer>();
+	SetMeshAuthorizer(*db.instance, authorizer);
+	SetMeshMetadataFilter(*db.instance, [](const MeshAuthResult &, const string &schema, const string &table) {
+		return schema == "main" && table == "shared_data";
+	});
+
+	auto &state = GetMeshState(*db.instance);
+
+	// 1) Properly paired legacy peer still authenticates and interoperates across control, metadata, and QUERY.
+	REQUIRE(AuthenticateMeshPeerToken(*db.instance, "sid-paired", paired_tok));
+	const std::string paired_ping = MakeSignedWire(state, quack_mesh::EnvelopeKind::PING, "", "tok-alice",
+	                                               "paired_old", {"paired_old", "patched"}, &paired_peer_k.keys);
+	REQUIRE(AuthorizeMeshPeerQuery(*db.instance, "sid-paired", "SELECT * FROM mesh_exec(" + SqlQuote(paired_ping) + ")"));
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(paired_ping) + ")")->HasError());
+
+	const std::string paired_lsdb = MakeSignedWire(state, quack_mesh::EnvelopeKind::LSDB_DELTA, "", "tok-alice",
+	                                               "paired_old", {"paired_old", "patched"}, &paired_peer_k.keys);
+	REQUIRE_FALSE(conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(paired_lsdb) + ")")->HasError());
+
+	const std::string paired_cat = MakeSignedWire(state, quack_mesh::EnvelopeKind::CATALOG, "", "tok-alice",
+	                                              "paired_old", {"paired_old", "patched"}, &paired_peer_k.keys);
+	auto cat_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(paired_cat) + ")");
+	REQUIRE_FALSE(cat_res->HasError());
+	auto cat_json = nlohmann::json::parse(cat_res->Fetch()->GetValue(0, 0).ToString());
+	REQUIRE(cat_json["schemas"]["main"].contains("shared_data"));
+
+	const std::string paired_query =
+	    MakeSignedWire(state, quack_mesh::EnvelopeKind::QUERY, "SELECT id, label FROM main.shared_data", "tok-alice",
+	                   "paired_old", {"paired_old", "patched"}, &paired_peer_k.keys);
+	auto q_res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(paired_query) + ")");
+	REQUIRE_FALSE(q_res->HasError());
+	auto q_chunk = q_res->Fetch();
+	REQUIRE(q_chunk);
+	REQUIRE(q_chunk->size() == 1);
+	REQUIRE(q_chunk->GetValue(0, 0).GetValue<int32_t>() == 7);
+	REQUIRE(q_chunk->GetValue(1, 0).ToString() == "ok");
+
+	// 2) Unpinned legacy node attempting open listener admission or control/catalog/stats/pinning is rejected.
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-legacy-open", "dns-mesh"));
+	REQUIRE_FALSE(AuthenticateMeshPeerToken(*db.instance, "sid-legacy-empty", ""));
+
+	for (auto kind : {quack_mesh::EnvelopeKind::PING, quack_mesh::EnvelopeKind::LSDB_DELTA,
+	                  quack_mesh::EnvelopeKind::TRACE, quack_mesh::EnvelopeKind::CATALOG,
+	                  quack_mesh::EnvelopeKind::STATS, quack_mesh::EnvelopeKind::QUERY}) {
+		quack_mesh::Envelope env;
+		env.v = quack_mesh::kEnvelopeVersion;
+		env.qid = GenerateQid();
+		env.kind = kind;
+		env.origin = "planned_peer";
+		env.route = {"planned_peer", "patched"};
+		env.hop = 1;
+		env.deadline_ms = NowEpochMs() + 30000;
+		env.principal = "tok-alice";
+		env.origin_pubkey = legacy_unpinned_k.pub;
+		if (kind == quack_mesh::EnvelopeKind::TRACE) {
+			env.sql = "q-known";
+		} else if (kind == quack_mesh::EnvelopeKind::QUERY) {
+			env.sql = "SELECT * FROM main.shared_data";
+		}
+		std::string err;
+		REQUIRE(quack_mesh::SignEnvelope(env, legacy_unpinned_k.keys.private_key, err));
+		auto res = conn.Query("SELECT * FROM mesh_exec(" + SqlQuote(quack_mesh::EncodeEnvelopeWire(env)) + ")");
+		REQUIRE(res->HasError());
+		INFO("legacy unpinned kind=" << quack_mesh::EnvelopeKindToString(kind) << " err=" << res->GetError());
+		REQUIRE(res->GetError().find("MESH_BAD_SIGNATURE") != std::string::npos);
+	}
+	REQUIRE(state.links.count("planned_peer") == 0);
+	REQUIRE(conn.Query("SELECT count(*) FROM _quack_mesh.links WHERE peer_id = 'planned_peer'")
+	            ->Fetch()
+	            ->GetValue(0, 0)
+	            .GetValue<int64_t>() == 0);
+
+	RemoveMeshPeerSession(*db.instance, "sid-paired");
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
