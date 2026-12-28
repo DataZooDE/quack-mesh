@@ -29,6 +29,35 @@ void SetMeshHostConnectionMarker(DatabaseInstance &db, MeshHostConnectionMarker 
 	state.host_connection_marker = std::move(marker);
 }
 
+void SetMeshTransport(DatabaseInstance &db, std::shared_ptr<IMeshTransport> transport) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.host_transport = std::move(transport);
+}
+
+std::shared_ptr<IMeshTransport> GetMeshTransport(DatabaseInstance &db) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	return state.host_transport;
+}
+
+unique_ptr<MeshTransportStream> OpenMeshTransportStream(DatabaseInstance &db, const MeshTransportRequest &req) {
+	auto transport = GetMeshTransport(db);
+	if (!transport) {
+		throw InvalidInputException("MESH_NOT_READY: no host IMeshTransport is installed");
+	}
+	if (req.cancel_token && req.cancel_token->load(std::memory_order_acquire)) {
+		throw InvalidInputException("MESH_STREAM_ABORTED: request cancelled before dispatch");
+	}
+	return transport->OpenStream(req);
+}
+
+void SetMeshPackMacroChecker(DatabaseInstance &db, MeshPackMacroChecker checker) {
+	auto &state = GetMeshState(db);
+	std::lock_guard<std::mutex> guard(state.mu);
+	state.pack_macro_checker = std::move(checker);
+}
+
 void SetMeshRemoteWritesDisabled(DatabaseInstance &db, bool disabled) {
 	auto &state = GetMeshState(db);
 	state.remote_writes_disabled.store(disabled, std::memory_order_release);
@@ -74,6 +103,20 @@ void InvokeMeshHostConnectionMarker(MeshInstanceState &state, Connection &conn) 
 	if (marker) {
 		marker(conn);
 	}
+}
+
+bool InvokeMeshPackMacroChecker(MeshInstanceState &state, const string &catalog, const string &schema,
+                                const string &name, bool &has_checker_out) {
+	MeshPackMacroChecker checker;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		checker = state.pack_macro_checker;
+	}
+	has_checker_out = static_cast<bool>(checker);
+	if (!checker) {
+		return false;
+	}
+	return checker(catalog, schema, name);
 }
 
 MeshAuthResult QuackOAuthAuthorizer::Authorize(DatabaseInstance &db, MeshInstanceState &state,

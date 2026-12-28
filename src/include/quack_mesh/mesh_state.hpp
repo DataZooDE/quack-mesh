@@ -37,6 +37,7 @@ namespace duckdb {
 class ColumnDataCollection;
 class Connection;
 class IMeshAuthorizer;
+class IMeshTransport;
 class QueryResult;
 struct MeshAuthResult;
 
@@ -390,8 +391,10 @@ struct MeshInstanceState : public ObjectCacheEntry {
 
 	// Host-injectable C++ hooks (never SQL-writable)
 	std::shared_ptr<IMeshAuthorizer> host_authorizer;
+	std::shared_ptr<IMeshTransport> host_transport;
 	std::function<void(Connection &, const quack_mesh::Envelope &, const MeshAuthResult &)> host_execution_binder;
 	std::function<void(Connection &)> host_connection_marker;
+	std::function<bool(const string &, const string &, const string &)> pack_macro_checker;
 	std::atomic<bool> remote_writes_disabled{false};
 
 	// Test-only lifecycle hook for deterministic fault/timing injection (guarded by mu; empty in production).

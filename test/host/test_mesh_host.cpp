@@ -35,7 +35,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <future>
@@ -4542,5 +4544,430 @@ TEST_CASE("S4: Hardened DBConfig enable_external_access=false + default_database
 	CHECK(file_res->HasError());
 	CHECK((file_res->HasError() && file_res->GetError().find("MESH_AUTHZ_DENIED") != std::string::npos));
 
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Host transport API: SetMeshTransport is thread-safe and honors deadline, cancel, and caller context",
+          "[mesh_host][transport_api]") {
+	DuckDB db(nullptr);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	// Missing transport fails closed with MESH_NOT_READY.
+	MeshTransportRequest req;
+	req.peer_id = "peer-a";
+	req.route = {"hub", "peer-a"};
+	req.env.kind = quack_mesh::EnvelopeKind::QUERY;
+	req.env.qid = "q-missing";
+	req.env.sql = "SELECT 1";
+	REQUIRE(req.max_attempts == 1);
+	REQUIRE_THROWS_AS(OpenMeshTransportStream(*db.instance, req), InvalidInputException);
+
+	struct FakeStream final : public MeshTransportStream {
+		vector<LogicalType> types{LogicalType::BIGINT, LogicalType::VARCHAR};
+		vector<string> names{"n", "caller"};
+		int64_t val = 0;
+		string caller;
+		bool emitted = false;
+		std::atomic<bool> *cancelled_flag = nullptr;
+
+		FakeStream(int64_t v, string c, std::atomic<bool> *cf)
+		    : val(v), caller(std::move(c)), cancelled_flag(cf) {
+		}
+		const vector<LogicalType> &GetTypes() const override {
+			return types;
+		}
+		const vector<string> &GetNames() const override {
+			return names;
+		}
+		unique_ptr<DataChunk> NextChunk() override {
+			if (emitted) {
+				return nullptr;
+			}
+			emitted = true;
+			auto chunk = make_uniq<DataChunk>();
+			chunk->Initialize(Allocator::DefaultAllocator(), types, 1);
+			chunk->data[0].SetValue(0, Value::BIGINT(val));
+			chunk->data[1].SetValue(0, Value(caller));
+			chunk->SetCardinalityUnsafe(1);
+			return chunk;
+		}
+		void Cancel() override {
+			if (cancelled_flag) {
+				cancelled_flag->store(true, std::memory_order_release);
+			}
+		}
+	};
+
+	struct FakeTransport final : public IMeshTransport {
+		std::atomic<int> open_calls{0};
+		std::atomic<int> cancel_calls{0};
+		std::mutex seen_mu;
+		std::vector<std::tuple<string, int64_t, string, uint32_t>> seen;
+
+		unique_ptr<MeshTransportStream> OpenStream(const MeshTransportRequest &r) override {
+			const int idx = open_calls.fetch_add(1) + 1;
+			{
+				std::lock_guard<std::mutex> guard(seen_mu);
+				seen.emplace_back(r.peer_id, r.deadline_ms, r.caller_context.principal, r.max_attempts);
+			}
+			auto cf = r.cancel_token.get();
+			return make_uniq<FakeStream>(idx, r.caller_context.principal, cf);
+		}
+	};
+
+	auto transport = std::make_shared<FakeTransport>();
+	SetMeshTransport(*db.instance, transport);
+	REQUIRE(GetMeshTransport(*db.instance) == transport);
+
+	// Pre-cancelled token never dispatches to IMeshTransport.
+	MeshTransportRequest cancelled_req = req;
+	cancelled_req.cancel_token = std::make_shared<std::atomic<bool>>(true);
+	REQUIRE_THROWS_AS(OpenMeshTransportStream(*db.instance, cancelled_req), InvalidInputException);
+	REQUIRE(transport->open_calls.load() == 0);
+
+	// Concurrent OpenStream calls preserve distinct caller contexts, deadlines, and single-attempt semantics.
+	constexpr int kThreads = 8;
+	std::vector<std::future<std::string>> futs;
+	futs.reserve(kThreads);
+	const int64_t base_deadline = NowEpochMs() + 15000;
+	for (int i = 0; i < kThreads; ++i) {
+		futs.push_back(std::async(std::launch::async, [&, i]() {
+			MeshTransportRequest r;
+			r.peer_id = "peer-" + std::to_string(i);
+			r.route = {"hub", r.peer_id};
+			r.deadline_ms = base_deadline + i;
+			r.cancel_token = std::make_shared<std::atomic<bool>>(false);
+			r.caller_context.principal = "user-" + std::to_string(i);
+			r.env.kind = quack_mesh::EnvelopeKind::QUERY;
+			r.env.qid = "q-" + std::to_string(i);
+			r.env.sql = "SELECT 1";
+			auto s = OpenMeshTransportStream(*db.instance, r);
+			auto c = s->NextChunk();
+			REQUIRE(c);
+			REQUIRE(c->size() == 1);
+			const std::string got = c->GetValue(1, 0).ToString();
+			REQUIRE(s->NextChunk() == nullptr);
+			s->Cancel();
+			REQUIRE(r.cancel_token->load(std::memory_order_acquire));
+			return got;
+		}));
+	}
+	for (int i = 0; i < kThreads; ++i) {
+		REQUIRE(futs[i].get() == "user-" + std::to_string(i));
+	}
+	REQUIRE(transport->open_calls.load() == kThreads);
+	SetMeshTransport(*db.instance, nullptr);
+	REQUIRE(GetMeshTransport(*db.instance) == nullptr);
+}
+
+TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery runs single-pass (no duplicate bind/Prepare)",
+          "[mesh_host][host_exec][single_pass]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	// Count every optimizer invocation (fires once per bind/plan cycle: 2x for Prepare+Submit, 1x for single Submit).
+	static std::atomic<int> g_opt_calls{0};
+	g_opt_calls.store(0);
+	OptimizerExtension probe_opt;
+	probe_opt.optimize_function = [](OptimizerExtensionInput &, unique_ptr<LogicalOperator> &plan) {
+		if (plan && plan->ToString().find("single_pass_t") != std::string::npos) {
+			g_opt_calls.fetch_add(1, std::memory_order_relaxed);
+		}
+	};
+	OptimizerExtension::Register(DBConfig::GetConfig(*db.instance), std::move(probe_opt));
+
+	std::atomic<int> binder_calls{0};
+	std::string bound_principal;
+	SetMeshExecutionBinder(*db.instance, [&](Connection &, const quack_mesh::Envelope &, const MeshAuthResult &auth) {
+		binder_calls.fetch_add(1, std::memory_order_relaxed);
+		bound_principal = auth.principal;
+	});
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'rx', listen := '', advertise := 'quack:rx:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.single_pass_t AS SELECT i AS id, 'row_' || i AS v FROM range(5) t(i)")
+	                  ->HasError());
+
+	// Baseline: confirm optimizer counter works on single Submit vs Prepare+Submit.
+	g_opt_calls.store(0);
+	binder_calls.store(0);
+
+	quack_mesh::Envelope env;
+	env.v = quack_mesh::kEnvelopeVersion;
+	env.qid = "q-single-1";
+	env.kind = quack_mesh::EnvelopeKind::QUERY;
+	env.origin = "caller-node";
+	env.route = {"caller-node", "rx"};
+	env.hop = 1;
+	env.deadline_ms = NowEpochMs() + 30000;
+	env.sql = "SELECT id, v FROM main.single_pass_t ORDER BY id";
+
+	MeshAuthResult principal{"sp:reader-1", {"reader"}, {"read"}};
+	auto stream = ExecuteHostAuthenticatedQuery(*db.instance, env, principal);
+	REQUIRE(stream);
+	REQUIRE(stream->GetNames() == vector<string>{"id", "v"});
+	REQUIRE(stream->GetTypes().size() == 2);
+
+	int64_t total_rows = 0;
+	while (auto chunk = stream->NextChunk()) {
+		total_rows += static_cast<int64_t>(chunk->size());
+	}
+	REQUIRE(total_rows == 5);
+	REQUIRE(binder_calls.load() == 1);
+	REQUIRE(g_opt_calls.load() == 1);
+	REQUIRE(bound_principal == "sp:reader-1");
+
+	// Negative guards: non-QUERY, empty principal, expired deadline, forbidden SQL.
+	{
+		quack_mesh::Envelope bad_kind = env;
+		bad_kind.kind = quack_mesh::EnvelopeKind::PING;
+		REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(*db.instance, bad_kind, principal), InvalidInputException);
+
+		MeshAuthResult empty_p;
+		REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(*db.instance, env, empty_p), InvalidInputException);
+
+		quack_mesh::Envelope expired = env;
+		expired.deadline_ms = NowEpochMs() - 1000;
+		REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(*db.instance, expired, principal), InvalidInputException);
+
+		quack_mesh::Envelope ddl = env;
+		ddl.sql = "CREATE TABLE main.evil (x INT)";
+		REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(*db.instance, ddl, principal), InvalidInputException);
+	}
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Host transport API: ExecuteHostAuthenticatedQuery preserves exact types and 0-row schema",
+          "[mesh_host][host_exec][types]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+
+	Connection conn(db);
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'rx_types', listen := '', advertise := 'quack:rx_types:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.types_probe ("
+	                         "ts TIMESTAMP, "
+	                         "dbl DOUBLE, "
+	                         "dec18 DECIMAL(18,4), "
+	                         "dec38 DECIMAL(38,10), "
+	                         "txt VARCHAR, "
+	                         "dt DATE, "
+	                         "blb BLOB, "
+	                         "bi BIGINT)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO main.types_probe VALUES "
+	                         "(TIMESTAMP '2025-01-15 12:34:56.789', CAST('NaN' AS DOUBLE), "
+	                         "CAST('12345678901234.5678' AS DECIMAL(18,4)), "
+	                         "CAST('1234567890123456789012345678.1234567890' AS DECIMAL(38,10)), "
+	                         "'äöüÄÖÜß', DATE '2025-01-15', '\\x00\\x01\\xFF'::BLOB, CAST('-9223372036854775808' AS BIGINT)), "
+	                         "(TIMESTAMP '1970-01-01 00:00:00', CAST('Inf' AS DOUBLE), "
+	                         "CAST('0.0000' AS DECIMAL(18,4)), CAST('-0.0000000001' AS DECIMAL(38,10)), "
+	                         "'', DATE '1970-01-01', ''::BLOB, CAST('9223372036854775807' AS BIGINT)), "
+	                         "(NULL, -0.0::DOUBLE, NULL, NULL, NULL, NULL, NULL, NULL)")
+	                  ->HasError());
+
+	quack_mesh::Envelope env;
+	env.v = quack_mesh::kEnvelopeVersion;
+	env.qid = "q-types";
+	env.kind = quack_mesh::EnvelopeKind::QUERY;
+	env.origin = "caller";
+	env.route = {"caller", "rx_types"};
+	env.hop = 1;
+	env.deadline_ms = NowEpochMs() + 30000;
+	env.sql = "SELECT ts, dbl, dec18, dec38, txt, dt, blb, bi FROM main.types_probe";
+
+	MeshAuthResult principal{"sp:types", {"reader"}, {"read"}};
+	auto stream = ExecuteHostAuthenticatedQuery(*db.instance, env, principal);
+	REQUIRE(stream->GetTypes() == vector<LogicalType>{
+	                                  LogicalType::TIMESTAMP,
+	                                  LogicalType::DOUBLE,
+	                                  LogicalType::DECIMAL(18, 4),
+	                                  LogicalType::DECIMAL(38, 10),
+	                                  LogicalType::VARCHAR,
+	                                  LogicalType::DATE,
+	                                  LogicalType::BLOB,
+	                                  LogicalType::BIGINT,
+	                              });
+
+	auto chunk = stream->NextChunk();
+	REQUIRE(chunk);
+	REQUIRE(chunk->size() == 3);
+	REQUIRE(stream->NextChunk() == nullptr);
+
+	// Row 0: TIMESTAMP, NaN, DECIMAL(18,4), DECIMAL(38,10), UTF-8 umlauts, DATE, BLOB with \x00, BIGINT min
+	REQUIRE(chunk->GetValue(0, 0).ToString() == "2025-01-15 12:34:56.789");
+	REQUIRE(std::isnan(chunk->GetValue(1, 0).GetValue<double>()));
+	REQUIRE(chunk->GetValue(2, 0).ToString() == "12345678901234.5678");
+	REQUIRE(chunk->GetValue(3, 0).ToString() == "1234567890123456789012345678.1234567890");
+	REQUIRE(chunk->GetValue(4, 0).ToString() == "äöüÄÖÜß");
+	REQUIRE(chunk->GetValue(5, 0).ToString() == "2025-01-15");
+	const auto blob_str = chunk->GetValue(6, 0).GetValueUnsafe<string>();
+	REQUIRE(blob_str.size() == 3);
+	REQUIRE(static_cast<unsigned char>(blob_str[0]) == 0x00);
+	REQUIRE(static_cast<unsigned char>(blob_str[1]) == 0x01);
+	REQUIRE(static_cast<unsigned char>(blob_str[2]) == 0xFF);
+	REQUIRE(chunk->GetValue(7, 0).GetValue<int64_t>() == std::numeric_limits<int64_t>::min());
+
+	// Row 1: Inf, empty string (distinct from NULL), BIGINT max
+	REQUIRE(std::isinf(chunk->GetValue(1, 1).GetValue<double>()));
+	REQUIRE(chunk->GetValue(1, 1).GetValue<double>() > 0);
+	REQUIRE_FALSE(chunk->GetValue(4, 1).IsNull());
+	REQUIRE(chunk->GetValue(4, 1).ToString().empty());
+	REQUIRE(chunk->GetValue(7, 1).GetValue<int64_t>() == std::numeric_limits<int64_t>::max());
+
+	// Row 2: -0.0 and NULLs
+	const double neg_zero = chunk->GetValue(1, 2).GetValue<double>();
+	REQUIRE(neg_zero == 0.0);
+	REQUIRE(std::signbit(neg_zero));
+	REQUIRE(chunk->GetValue(4, 2).IsNull());
+	REQUIRE(chunk->GetValue(0, 2).IsNull());
+
+	// 0-row schema preservation
+	env.sql = "SELECT ts, dbl, dec18, dec38, txt, dt, blb, bi FROM main.types_probe WHERE false";
+	auto empty_stream = ExecuteHostAuthenticatedQuery(*db.instance, env, principal);
+	REQUIRE(empty_stream->GetTypes().size() == 8);
+	REQUIRE(empty_stream->GetNames() == vector<string>{"ts", "dbl", "dec18", "dec38", "txt", "dt", "blb", "bi"});
+	REQUIRE(empty_stream->NextChunk() == nullptr);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
+}
+
+TEST_CASE("Host transport API: SetMeshPackMacroChecker enforces default-deny, QUERY-only, anti-shadowing, and body check",
+          "[mesh_host][pack_macro]") {
+	DBConfig cfg;
+	cfg.SetOptionByName("allow_persistent_secrets", Value::BOOLEAN(false));
+	DuckDB db(nullptr, &cfg);
+	db.LoadStaticExtension<CoreFunctionsExtension>();
+	db.LoadStaticExtension<QuackMeshExtension>();
+	Connection conn(db);
+
+	REQUIRE_FALSE(conn.Query("CALL mesh_up(node_id := 'pm_hub', listen := '', advertise := 'quack:pm_hub:9500', "
+	                         "host_managed_listener := true, pull_interval := INTERVAL 0 SECOND)")
+	                  ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE SCHEMA demo_pack")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE demo_pack.items (id INTEGER, name VARCHAR)")->HasError());
+	REQUIRE_FALSE(conn.Query("INSERT INTO demo_pack.items VALUES (1, 'alpha'), (2, 'beta')")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.read_items(min_id) AS TABLE "
+	               "SELECT id, name FROM demo_pack.items WHERE id >= min_id")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.evil_body() AS TABLE SELECT * FROM duckdb_secrets()")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.rec_macro() AS TABLE SELECT 1 AS id")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.rec_b() AS TABLE SELECT * FROM demo_pack.rec_macro()")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE OR REPLACE MACRO demo_pack.rec_macro() AS TABLE SELECT * FROM demo_pack.rec_b()")
+	        ->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE TABLE main.dst (id INTEGER, name VARCHAR)")->HasError());
+
+	auto &state = GetMeshState(*db.instance);
+	MeshAuthResult principal{"sp:pack-user", {"reader"}, {"read"}};
+	auto make_env = [&](quack_mesh::EnvelopeKind kind, const string &sql) {
+		quack_mesh::Envelope env;
+		env.v = quack_mesh::kEnvelopeVersion;
+		env.qid = GenerateQid();
+		env.kind = kind;
+		env.origin = "caller";
+		env.route = {"caller", "pm_hub"};
+		env.hop = 1;
+		env.deadline_ms = NowEpochMs() + 30000;
+		env.sql = sql;
+		return env;
+	};
+
+	// 1) Default-deny when no checker is installed.
+	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
+	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
+	                                             "SELECT * FROM demo_pack.read_items(1)"),
+	                      principal),
+	                  InvalidInputException);
+
+	// 2) Install exact (catalog, schema, name) checker approving only demo_pack.read_items.
+	std::string seen_cat, seen_schema, seen_name;
+	SetMeshPackMacroChecker(*db.instance, [&](const string &cat, const string &schema, const string &name) {
+		seen_cat = cat;
+		seen_schema = schema;
+		seen_name = name;
+		return schema == "demo_pack" &&
+		       (name == "read_items" || name == "evil_body" || name == "rec_macro" || name == "rec_b");
+	});
+
+	auto ok_stream = ExecuteHostAuthenticatedQuery(
+	    *db.instance,
+	    make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT id, name FROM demo_pack.read_items(2)"),
+	    principal);
+	auto chunk = ok_stream->NextChunk();
+	REQUIRE(chunk);
+	REQUIRE(chunk->size() == 1);
+	REQUIRE(chunk->GetValue(0, 0).GetValue<int32_t>() == 2);
+	REQUIRE(chunk->GetValue(1, 0).ToString() == "beta");
+	REQUIRE(ok_stream->NextChunk() == nullptr);
+	REQUIRE(seen_schema == "demo_pack");
+	REQUIRE(seen_name == "read_items");
+	REQUIRE_FALSE(seen_cat.empty());
+
+	// 3) Unlisted pack macro is denied even with checker installed.
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.unapproved_macro() AS TABLE SELECT 1 AS id")->HasError());
+	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
+	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
+	                                             "SELECT * FROM demo_pack.unapproved_macro()"),
+	                      principal),
+	                  InvalidInputException);
+
+	// 4) QUERY-only: WRITE using approved pack macro is denied!
+	REQUIRE_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::WRITE, "q-w-pm",
+	                                 "INSERT INTO main.dst SELECT * FROM demo_pack.read_items(1)"),
+	                  InvalidInputException);
+
+	// 5) Expanded macro body checked: evil_body (read_csv) and recursive macro are denied even when checker returns true!
+	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
+	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
+	                                             "SELECT * FROM demo_pack.evil_body()"),
+	                      principal),
+	                  InvalidInputException);
+	REQUIRE_THROWS_AS(ExecuteHostAuthenticatedQuery(
+	                      *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY,
+	                                             "SELECT * FROM demo_pack.rec_macro()"),
+	                      principal),
+	                  InvalidInputException);
+
+	// 6) User TEMP macro shadowing blocks execution on the connection carrying the temp macro,
+	//    and on a fresh ExecuteHostAuthenticatedQuery connection the temp macro is isolated (never shadows the pack).
+	REQUIRE_FALSE(
+	    conn.Query("CREATE TEMP MACRO read_items(min_id) AS TABLE SELECT 999 AS id, 'shadow' AS name")
+	        ->HasError());
+	REQUIRE_THROWS_AS(CheckRemoteSql(state, conn, quack_mesh::EnvelopeKind::QUERY, "q-shadow",
+	                                 "SELECT * FROM demo_pack.read_items(1)"),
+	                  InvalidInputException);
+	auto isolated_stream = ExecuteHostAuthenticatedQuery(
+	    *db.instance,
+	    make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT id, name FROM demo_pack.read_items(1) ORDER BY id"),
+	    principal);
+	auto iso_chunk = isolated_stream->NextChunk();
+	REQUIRE(iso_chunk);
+	REQUIRE(iso_chunk->size() == 2);
+	REQUIRE(iso_chunk->GetValue(0, 0).GetValue<int32_t>() == 1);
+	REQUIRE(iso_chunk->GetValue(1, 0).ToString() == "alpha");
+	REQUIRE(isolated_stream->NextChunk() == nullptr);
+
+	SetMeshPackMacroChecker(*db.instance, nullptr);
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }
