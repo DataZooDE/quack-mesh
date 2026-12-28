@@ -5942,6 +5942,109 @@ TEST_CASE("Host transport API: SetMeshPackMacroChecker enforces default-deny, QU
 	REQUIRE(iso_chunk->GetValue(1, 0).ToString() == "alpha");
 	REQUIRE(isolated_stream->NextChunk() == nullptr);
 
+	// 7) Trampoline checker: internal system table function allowed only as sole body of approved pack macro;
+	//    shadowing via a non-default schema on active_search_path (view or SET search_path) and missing
+	//    (non-internal) trampoline entries are rejected.
+	{
+		struct TrampolineScan : public GlobalTableFunctionState {
+			bool done = false;
+		};
+		ExtensionLoader loader(*db.instance, "test_host_trampoline");
+		auto bind_fn = [](ClientContext &, TableFunctionBindInput &, vector<LogicalType> &types,
+		                  vector<Identifier> &names) -> unique_ptr<FunctionData> {
+			types = {LogicalType::INTEGER};
+			names = {Identifier("val")};
+			return nullptr;
+		};
+		auto init_fn = [](ClientContext &, TableFunctionInitInput &) -> unique_ptr<GlobalTableFunctionState> {
+			return make_uniq<TrampolineScan>();
+		};
+		auto scan_fn = [](ClientContext &, TableFunctionInput &data, DataChunk &output) {
+			auto &scan = data.global_state->Cast<TrampolineScan>();
+			if (!scan.done) {
+				output.data[0].SetValue(0, Value::INTEGER(42));
+			}
+			output.SetCardinalityUnsafe(scan.done ? 0 : 1);
+			scan.done = true;
+		};
+		loader.RegisterFunction(
+		    TableFunction("host_trampoline", {LogicalType::VARCHAR, LogicalType::VARCHAR}, scan_fn, bind_fn, init_fn));
+	}
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.via_trampoline() AS TABLE FROM host_trampoline('demo_pack', 'tool_a')")
+	        ->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO main.missing_trampoline(a, b) AS TABLE SELECT 1 AS val")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO demo_pack.via_missing() AS TABLE FROM missing_trampoline('demo_pack', 'tool_a')")
+	        ->HasError());
+	REQUIRE_FALSE(conn.Query("DROP MACRO main.missing_trampoline")->HasError());
+	REQUIRE_FALSE(conn.Query("CREATE SCHEMA alt_schema")->HasError());
+	REQUIRE_FALSE(
+	    conn.Query("CREATE VIEW alt_schema.v_ok AS SELECT val FROM demo_pack.via_trampoline()")->HasError());
+
+	SetMeshPackMacroChecker(*db.instance, [](const string &, const string &schema, const string &name) {
+		return schema == "demo_pack" && (name == "via_trampoline" || name == "via_missing");
+	});
+	SetMeshPackMacroTrampolineChecker(
+	    *db.instance, [](const string &, const string &schema, const string &name, const string &fn_name,
+	                     const string &arg0, const string &arg1) {
+		    return schema == "demo_pack" && arg0 == "demo_pack" && arg1 == "tool_a" &&
+		           ((name == "via_trampoline" && fn_name == "host_trampoline") ||
+		            (name == "via_missing" && fn_name == "missing_trampoline"));
+	    });
+
+	// Direct top-level call to trampoline function remains denied.
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT * FROM host_trampoline('demo_pack', 'tool_a')"),
+		        principal);
+	    },
+	    "direct_trampoline_denied");
+
+	// Missing (non-system/non-internal) trampoline entry is denied even if checker approves the name.
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance,
+		        make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT val FROM demo_pack.via_missing()"), principal);
+	    },
+	    "missing_trampoline_denied");
+
+	// Unshadowed view in non-default schema succeeds and returns 42.
+	{
+		auto tr_stream = ExecuteHostAuthenticatedQuery(
+		    *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT val FROM alt_schema.v_ok"), principal);
+		auto tr_chunk = tr_stream->NextChunk();
+		REQUIRE(tr_chunk);
+		REQUIRE(tr_chunk->size() == 1);
+		REQUIRE(tr_chunk->GetValue(0, 0).GetValue<int32_t>() == 42);
+		REQUIRE(tr_stream->NextChunk() == nullptr);
+	}
+
+	// User TABLE_MACRO_ENTRY in non-default schema on active_search_path shadows host_trampoline -> denied.
+	REQUIRE_FALSE(
+	    conn.Query("CREATE MACRO alt_schema.host_trampoline(a, b) AS TABLE SELECT 999 AS val")->HasError());
+	expect_denied(
+	    [&]() {
+		    (void)ExecuteHostAuthenticatedQuery(
+		        *db.instance, make_env(quack_mesh::EnvelopeKind::QUERY, "SELECT val FROM alt_schema.v_ok"), principal);
+	    },
+	    "alt_schema_view_search_path_shadow");
+
+	// Also denied when connection search_path directly includes alt_schema.
+	Connection sp_conn(db);
+	REQUIRE_FALSE(sp_conn.Query("SET search_path = 'alt_schema'")->HasError());
+	expect_denied(
+	    [&]() {
+		    CheckRemoteSql(state, sp_conn, quack_mesh::EnvelopeKind::QUERY, "q-sp-shadow",
+		                   "SELECT val FROM demo_pack.via_trampoline()");
+	    },
+	    "conn_search_path_shadow");
+
+	SetMeshPackMacroTrampolineChecker(*db.instance, nullptr);
 	SetMeshPackMacroChecker(*db.instance, nullptr);
 	REQUIRE_FALSE(conn.Query("CALL mesh_down()")->HasError());
 }

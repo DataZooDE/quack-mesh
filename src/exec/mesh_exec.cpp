@@ -544,11 +544,19 @@ struct RemoteSqlGuard {
 		    !has_checker) {
 			return false;
 		}
-		// Reject TEMP or user-defined table-macro shadowing of the trampoline function itself.
+		// Reject TEMP or user-defined table-macro / function shadowing of the trampoline function itself,
+		// following both fixed high-priority schemas and the active search path, and require the resolved
+		// TABLE_FUNCTION_ENTRY to be an internal system entry.
 		bool shadowed = false;
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
 			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
+			auto is_forbidden_entry = [](CatalogEntry &entry) -> bool {
+				const string res_cat = StringUtil::Lower(entry.ParentCatalog().GetName().GetIdentifierName());
+				const bool is_macro =
+				    entry.type == CatalogType::MACRO_ENTRY || entry.type == CatalogType::TABLE_MACRO_ENTRY;
+				return res_cat != "system" || !entry.internal || is_macro;
+			};
 			auto probe = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
 				EntryLookupInfo lookup(CatalogType::TABLE_MACRO_ENTRY,
 				                       QualifiedName(cat_id, schema_id, Identifier(fn_name)));
@@ -562,6 +570,42 @@ struct RemoteSqlGuard {
 			    (!state_catalog.empty() && Identifier(state_catalog) != default_db &&
 			     (probe(Identifier(state_catalog), Identifier(DEFAULT_SCHEMA)) ||
 			      probe(Identifier(state_catalog), Identifier(resolved_schema))))) {
+				shadowed = true;
+				return;
+			}
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+				for (const auto &sp : active_search_path) {
+					if (sp.GetSchema() == INVALID_SCHEMA) {
+						continue;
+					}
+					EntryLookupInfo m_lookup(CatalogType::TABLE_MACRO_ENTRY,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(fn_name)));
+					auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
+					if (m_entry && is_forbidden_entry(*m_entry)) {
+						shadowed = true;
+						return;
+					}
+					EntryLookupInfo f_lookup(CatalogType::TABLE_FUNCTION_ENTRY,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(fn_name)));
+					auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
+					if (f_entry && is_forbidden_entry(*f_entry)) {
+						shadowed = true;
+						return;
+					}
+				}
+			}
+			EntryLookupInfo sp_macro_lookup(CatalogType::TABLE_MACRO_ENTRY,
+			                                QualifiedName(Identifier(), Identifier(), Identifier(fn_name)));
+			auto sp_macro = retriever.GetEntry(sp_macro_lookup, OnEntryNotFound::RETURN_NULL);
+			if (sp_macro && is_forbidden_entry(*sp_macro)) {
+				shadowed = true;
+				return;
+			}
+			EntryLookupInfo fn_lookup(CatalogType::TABLE_FUNCTION_ENTRY,
+			                          QualifiedName(Identifier(), Identifier(), Identifier(fn_name)));
+			auto fn_entry = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
+			if (!fn_entry || fn_entry->type != CatalogType::TABLE_FUNCTION_ENTRY || is_forbidden_entry(*fn_entry)) {
 				shadowed = true;
 			}
 		});
