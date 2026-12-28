@@ -13,26 +13,44 @@ namespace duckdb {
 
 void SetMeshAuthorizer(DatabaseInstance &db, std::shared_ptr<IMeshAuthorizer> authorizer) {
 	auto &state = GetMeshState(db);
-	std::lock_guard<std::mutex> guard(state.mu);
-	state.host_authorizer = std::move(authorizer);
+	std::shared_ptr<IMeshAuthorizer> old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.host_authorizer);
+		state.host_authorizer = std::move(authorizer);
+	}
+	old.reset();
 }
 
 void SetMeshExecutionBinder(DatabaseInstance &db, MeshExecutionBinder binder) {
 	auto &state = GetMeshState(db);
-	std::lock_guard<std::mutex> guard(state.mu);
-	state.host_execution_binder = std::move(binder);
+	MeshExecutionBinder old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.host_execution_binder);
+		state.host_execution_binder = std::move(binder);
+	}
 }
 
 void SetMeshHostConnectionMarker(DatabaseInstance &db, MeshHostConnectionMarker marker) {
 	auto &state = GetMeshState(db);
-	std::lock_guard<std::mutex> guard(state.mu);
-	state.host_connection_marker = std::move(marker);
+	MeshHostConnectionMarker old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.host_connection_marker);
+		state.host_connection_marker = std::move(marker);
+	}
 }
 
 void SetMeshTransport(DatabaseInstance &db, std::shared_ptr<IMeshTransport> transport) {
 	auto &state = GetMeshState(db);
-	std::lock_guard<std::mutex> guard(state.mu);
-	state.host_transport = std::move(transport);
+	std::shared_ptr<IMeshTransport> old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.host_transport);
+		state.host_transport = std::move(transport);
+	}
+	old.reset();
 }
 
 std::shared_ptr<IMeshTransport> GetMeshTransport(DatabaseInstance &db) {
@@ -41,21 +59,71 @@ std::shared_ptr<IMeshTransport> GetMeshTransport(DatabaseInstance &db) {
 	return state.host_transport;
 }
 
+namespace {
+
+/// Keeps the owning `IMeshTransport` alive for the full lifetime of the returned stream.
+class OwnedMeshTransportStream final : public MeshTransportStream {
+public:
+	OwnedMeshTransportStream(std::shared_ptr<IMeshTransport> owner, unique_ptr<MeshTransportStream> inner)
+	    : owner_(std::move(owner)), inner_(std::move(inner)) {
+	}
+	~OwnedMeshTransportStream() override {
+		inner_.reset();
+		owner_.reset();
+	}
+	const vector<LogicalType> &GetTypes() const override {
+		return inner_->GetTypes();
+	}
+	const vector<string> &GetNames() const override {
+		return inner_->GetNames();
+	}
+	unique_ptr<DataChunk> NextChunk() override {
+		return inner_->NextChunk();
+	}
+	void Cancel() override {
+		inner_->Cancel();
+	}
+
+private:
+	std::shared_ptr<IMeshTransport> owner_;
+	unique_ptr<MeshTransportStream> inner_;
+};
+
+} // namespace
+
 unique_ptr<MeshTransportStream> OpenMeshTransportStream(DatabaseInstance &db, const MeshTransportRequest &req) {
 	auto transport = GetMeshTransport(db);
 	if (!transport) {
 		throw InvalidInputException("MESH_NOT_READY: no host IMeshTransport is installed");
 	}
+	if (req.max_attempts != 1) {
+		throw InvalidInputException("MESH_MALFORMED: host transport requires max_attempts == 1");
+	}
 	if (req.cancel_token && req.cancel_token->load(std::memory_order_acquire)) {
 		throw InvalidInputException("MESH_STREAM_ABORTED: request cancelled before dispatch");
 	}
-	return transport->OpenStream(req);
+	const int64_t now_ms = NowEpochMs();
+	const int64_t eff_deadline =
+	    (req.deadline_ms > 0 && req.env.deadline_ms > 0) ? std::min(req.deadline_ms, req.env.deadline_ms)
+	    : (req.deadline_ms > 0 ? req.deadline_ms : req.env.deadline_ms);
+	if (eff_deadline > 0 && now_ms >= eff_deadline) {
+		throw InvalidInputException("MESH_DEADLINE: request deadline exceeded before dispatch");
+	}
+	auto inner = transport->OpenStream(req);
+	if (!inner) {
+		throw InvalidInputException("MESH_STREAM_ABORTED: host transport returned null stream");
+	}
+	return make_uniq<OwnedMeshTransportStream>(std::move(transport), std::move(inner));
 }
 
 void SetMeshPackMacroChecker(DatabaseInstance &db, MeshPackMacroChecker checker) {
 	auto &state = GetMeshState(db);
-	std::lock_guard<std::mutex> guard(state.mu);
-	state.pack_macro_checker = std::move(checker);
+	MeshPackMacroChecker old;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		old = std::move(state.pack_macro_checker);
+		state.pack_macro_checker = std::move(checker);
+	}
 }
 
 void SetMeshRemoteWritesDisabled(DatabaseInstance &db, bool disabled) {
@@ -103,6 +171,11 @@ void InvokeMeshHostConnectionMarker(MeshInstanceState &state, Connection &conn) 
 	if (marker) {
 		marker(conn);
 	}
+}
+
+bool HasMeshPackMacroChecker(MeshInstanceState &state) {
+	std::lock_guard<std::mutex> guard(state.mu);
+	return static_cast<bool>(state.pack_macro_checker);
 }
 
 bool InvokeMeshPackMacroChecker(MeshInstanceState &state, const string &catalog, const string &schema,

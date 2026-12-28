@@ -391,9 +391,7 @@ struct RemoteSqlGuard {
 			return false;
 		}
 
-		bool checker_present = false;
-		(void)InvokeMeshPackMacroChecker(state, "", "", "", checker_present);
-		if (!checker_present) {
+		if (!HasMeshPackMacroChecker(state)) {
 			return false;
 		}
 
@@ -403,7 +401,7 @@ struct RemoteSqlGuard {
 		string resolved_schema;
 		string resolved_name;
 		vector<unique_ptr<QueryNode>> body_copies;
-		vector<CatalogSearchEntry> macro_search_path;
+		vector<unique_ptr<ParsedExpression>> default_param_copies;
 
 		conn.context->RunFunctionInTransaction([&]() {
 			CatalogEntryRetriever retriever(*conn.context);
@@ -437,15 +435,6 @@ struct RemoteSqlGuard {
 			if (macro_entry.macros.empty()) {
 				return;
 			}
-			const auto mschema_path = entry->ParentSchema().GetSchemaPath();
-			if (!mschema_path.empty()) {
-				macro_search_path.push_back(CatalogSearchEntry::FromSchemaPath(Identifier(e_cat), mschema_path));
-			}
-			auto mdef = entry->ParentCatalog().GetDefaultSchema();
-			if (mdef && mschema_path.empty() && !mdef->empty()) {
-				macro_search_path.emplace_back(Identifier(e_cat), *mdef);
-			}
-			macro_search_path.emplace_back(Identifier(e_cat), INVALID_SCHEMA, true);
 			for (const auto &mf : macro_entry.macros) {
 				if (!mf || mf->type != MacroType::TABLE_MACRO) {
 					return;
@@ -455,6 +444,11 @@ struct RemoteSqlGuard {
 					return;
 				}
 				body_copies.push_back(tmf.query_node->Copy());
+				for (const auto &dp : mf->default_parameters) {
+					if (dp.second) {
+						default_param_copies.push_back(dp.second->Copy());
+					}
+				}
 			}
 			resolved = true;
 		});
@@ -475,7 +469,11 @@ struct RemoteSqlGuard {
 			Deny("recursive table macro '" + qn.ToString() + "'");
 		}
 		try {
-			ScopedSearchPath scoped_sp(*this, std::move(macro_search_path), "pm:" + macro_key);
+			// Mirror DuckDB's table-macro binder (bind_table_function.cpp:432-447): inherit the
+			// caller's active search path rather than switching to the macro's schema.
+			for (auto &dp_expr : default_param_copies) {
+				CheckExpression(*dp_expr, {});
+			}
 			for (auto &body : body_copies) {
 				CheckQuery(*body, {});
 			}
@@ -5703,11 +5701,17 @@ unique_ptr<DataChunk> MeshHostStream::NextChunk() {
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
 	}
 	auto chunk = stream_->Fetch();
+	// Recheck terminal cancellation and deadline after Fetch() before interpreting error, chunk, or EOF.
+	if (cancelled_.load(std::memory_order_acquire)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_STREAM_ABORTED: query cancelled");
+	}
+	if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
 	if (stream_->HasError()) {
 		finished_ = true;
-		if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
-			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
-		}
 		throw InvalidInputException("MESH_QUERY_ERROR: %s", stream_->GetError());
 	}
 	if (!chunk || chunk->size() == 0) {
@@ -5735,19 +5739,30 @@ unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, c
 
 	auto &state = GetMeshState(db);
 	auto conn = make_uniq<Connection>(db);
+	const int64_t eff_deadline_ms =
+	    (env.deadline_ms > 0) ? env.deadline_ms
+	                          : (now_ms + std::max<int64_t>(50, GetMeshQueryTimeoutMs(*conn->context)));
 	ApplyPerConnectionTimeZone(*conn, env.tz);
+
+	// Arm watchdog BEFORE CheckRemoteSql, host binder, schema verification, and Submit so every phase is bounded.
+	ScopedDeadlineWatchdog submit_wd(state, conn.get(), eff_deadline_ms);
 	// Single-pass: InvokeMeshExecutionBinder locks down conn, runs CheckRemoteSql ONCE,
 	// and invokes the host MeshExecutionBinder ONCE with verified_principal.
 	InvokeMeshExecutionBinder(state, *conn, env, verified_principal);
+	if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
 	if (!env.schema_hash.empty()) {
-		VerifySchemaHash(*conn, state, env.schema_hash);
+		// Never run a separate conn.Prepare() for views inside ExecuteHostAuthenticatedQuery.
+		VerifySchemaHash(*conn, state, env.schema_hash, /*allow_view_prepare=*/false);
+		if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+		}
 	}
 
-	ScopedDeadlineWatchdog submit_wd(state, conn.get(), env.deadline_ms);
 	// Execute ONCE on this single connection (zero separate Prepare / second bind).
 	auto res = conn->Submit(env.sql);
-	const bool hit_deadline =
-	    submit_wd.Triggered() || (env.deadline_ms > 0 && NowEpochMs() >= env.deadline_ms);
+	const bool hit_deadline = submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms;
 	submit_wd.Reset();
 	if (hit_deadline) {
 		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
@@ -5755,7 +5770,7 @@ unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, c
 	if (!res || res->HasError()) {
 		throw InvalidInputException("MESH_QUERY_ERROR: %s", res ? res->GetError() : "submit failed");
 	}
-	return make_uniq<MeshHostStream>(state, std::move(conn), std::move(res), env.deadline_ms);
+	return make_uniq<MeshHostStream>(state, std::move(conn), std::move(res), eff_deadline_ms);
 }
 
 } // namespace duckdb

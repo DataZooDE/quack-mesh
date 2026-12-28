@@ -243,7 +243,8 @@ string ComputeLocalCatalogDigest(DatabaseInstance &db, MeshInstanceState &state)
 	return ComputeCatalogInternal(conn, state, /*allow_prepare_unbound_views=*/false, /*build_json=*/false).digest;
 }
 
-void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec) {
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec,
+                      bool allow_view_prepare) {
 	Json spec = Json::parse(schema_hash_spec, nullptr, false);
 	if (spec.is_discarded() || !spec.is_object()) {
 		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
@@ -276,7 +277,21 @@ void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &
 				return;
 			}
 			if (entry->type == CatalogType::VIEW_ENTRY) {
-				is_view = true;
+				if (!allow_view_prepare) {
+					auto &view = entry->Cast<ViewCatalogEntry>();
+					auto col_info = view.GetColumnInfo();
+					if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+						for (size_t i = 0; i < col_info->names.size(); ++i) {
+							cols.emplace_back(col_info->names[i].GetIdentifierName(), col_info->types[i].ToString());
+						}
+					} else {
+						throw InvalidInputException(
+						    "MESH_SCHEMA_CHANGED: view '%s.%s' has no cached column info on '%s'", sname, tname,
+						    state.node_id);
+					}
+				} else {
+					is_view = true;
+				}
 			} else if (entry->type == CatalogType::TABLE_ENTRY) {
 				for (const auto &col : entry->Cast<TableCatalogEntry>().GetColumns().Physical()) {
 					cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());

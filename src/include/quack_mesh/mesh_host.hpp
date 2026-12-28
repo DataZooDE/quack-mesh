@@ -50,7 +50,8 @@ public:
 	virtual void Cancel() = 0;
 };
 
-/// Host-supplied transport hook replacing default URI dialing on the sender side.
+/// Host-supplied transport hook for host-driven sender-side stream dispatch via
+/// `OpenMeshTransportStream` (does not alter default URI dialing inside `mesh_exec`).
 /// Implementations must be thread-safe and honor `deadline_ms` and `cancel_token`.
 class IMeshTransport {
 public:
@@ -103,7 +104,8 @@ void SetMeshExecutionBinder(DatabaseInstance &db, MeshExecutionBinder binder);
 /// Installs (or clears when empty) a marker invoked on internal control/transport connections.
 void SetMeshHostConnectionMarker(DatabaseInstance &db, MeshHostConnectionMarker marker);
 
-/// Installs (or clears when null) a thread-safe host transport used for sender-side stream dispatch.
+/// Installs (or clears when null) a thread-safe host transport for `OpenMeshTransportStream`.
+/// Returned streams retain a `shared_ptr` to the transport until destroyed.
 void SetMeshTransport(DatabaseInstance &db, std::shared_ptr<IMeshTransport> transport);
 std::shared_ptr<IMeshTransport> GetMeshTransport(DatabaseInstance &db);
 unique_ptr<MeshTransportStream> OpenMeshTransportStream(DatabaseInstance &db, const MeshTransportRequest &req);
@@ -129,6 +131,7 @@ bool IsMeshRemoteWritesDisabled(DatabaseInstance &db);
 void InvokeMeshExecutionBinder(MeshInstanceState &state, Connection &conn, const quack_mesh::Envelope &env,
                                const MeshAuthResult &auth);
 void InvokeMeshHostConnectionMarker(MeshInstanceState &state, Connection &conn);
+bool HasMeshPackMacroChecker(MeshInstanceState &state);
 bool InvokeMeshPackMacroChecker(MeshInstanceState &state, const string &catalog, const string &schema,
                                 const string &name, bool &has_checker_out);
 
