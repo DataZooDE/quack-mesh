@@ -4101,7 +4101,8 @@ void RegisterMeshControlFunctions(ExtensionLoader &loader) {
 				throw InvalidInputException(
 				    "MESH_NOT_READY: mesh_purge_unpaired_links: node is not initialized; run CALL mesh_up(...) first");
 			}
-			auto quarantined = QuarantineUnpairedLinksMigration(*context.db, state, /*only_if_unapplied=*/false);
+			auto quarantined = QuarantineUnpairedLinksMigration(*context.db, state, /*only_if_unapplied=*/false,
+			                                                   "manual_purge_unpaired_links");
 			vector<QuarantinedLinkInfo> memory_only;
 			vector<string> evicted_ids;
 			vector<int64_t> tunnels_to_close;

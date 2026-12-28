@@ -12,6 +12,10 @@
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/prepared_statement.hpp"
 #include "duckdb/parser/constraints/not_null_constraint.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/statistics/base_statistics.hpp"
 #include "duckdb/storage/statistics/numeric_stats.hpp"
@@ -243,7 +247,86 @@ string ComputeLocalCatalogDigest(DatabaseInstance &db, MeshInstanceState &state)
 	return ComputeCatalogInternal(conn, state, /*allow_prepare_unbound_views=*/false, /*build_json=*/false).digest;
 }
 
-void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec) {
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec,
+                      bool allow_view_prepare) {
+	Json spec = Json::parse(schema_hash_spec, nullptr, false);
+	if (spec.is_discarded() || !spec.is_object()) {
+		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
+	}
+	string state_catalog;
+	{
+		std::lock_guard<std::mutex> guard(state.mu);
+		state_catalog = state.state_catalog;
+	}
+	for (auto it = spec.begin(); it != spec.end(); ++it) {
+		if (!it.value().is_string()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: malformed schema_hash value");
+		}
+		const string &qualified = it.key();
+		const auto dot_pos = qualified.find('.');
+		if (dot_pos == string::npos) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid qualified table '%s'", qualified);
+		}
+		const string sname = qualified.substr(0, dot_pos);
+		const string tname = qualified.substr(dot_pos + 1);
+		const string expected = it.value().get<string>();
+
+		vector<std::pair<string, string>> cols;
+		bool is_view = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			auto entry = Catalog::GetCatalog(*conn.context, Identifier(state_catalog))
+			                 .GetEntry(*conn.context, CatalogType::TABLE_ENTRY, Identifier(sname), Identifier(tname),
+			                           OnEntryNotFound::RETURN_NULL);
+			if (!entry || entry->internal || IsInternalMeshSchema(sname)) {
+				return;
+			}
+			if (entry->type == CatalogType::VIEW_ENTRY) {
+				if (!allow_view_prepare) {
+					auto &view = entry->Cast<ViewCatalogEntry>();
+					auto col_info = view.GetColumnInfo();
+					if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+						for (size_t i = 0; i < col_info->names.size(); ++i) {
+							cols.emplace_back(col_info->names[i].GetIdentifierName(), col_info->types[i].ToString());
+						}
+					} else {
+						throw InvalidInputException(
+						    "MESH_SCHEMA_CHANGED: view '%s.%s' has no cached column info on '%s'", sname, tname,
+						    state.node_id);
+					}
+				} else {
+					is_view = true;
+				}
+			} else if (entry->type == CatalogType::TABLE_ENTRY) {
+				for (const auto &col : entry->Cast<TableCatalogEntry>().GetColumns().Physical()) {
+					cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
+				}
+			}
+		});
+		if (is_view) {
+			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
+			                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
+			auto prep = conn.Prepare(q);
+			if (!prep->HasError()) {
+				const auto &vnames = prep->GetNames();
+				const auto &vtypes = prep->GetTypes();
+				for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
+					cols.emplace_back(vnames[i], vtypes[i].ToString());
+				}
+			}
+		}
+		if (cols.empty()) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
+			                            state.node_id);
+		}
+		const string live_hash = ComputeTableSchemaHash(sname, tname, cols);
+		if (live_hash != expected) {
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: schema mismatch for '%s.%s' on '%s' (expected %s, got %s)",
+			                            sname, tname, state.node_id, expected, live_hash);
+		}
+	}
+}
+
+void VerifySchemaHashNoPrepare(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec) {
 	Json spec = Json::parse(schema_hash_spec, nullptr, false);
 	if (spec.is_discarded() || !spec.is_object()) {
 		throw InvalidInputException("MESH_SCHEMA_CHANGED: invalid schema_hash specification");
@@ -277,27 +360,26 @@ void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &
 			}
 			if (entry->type == CatalogType::VIEW_ENTRY) {
 				is_view = true;
+				auto &view = entry->Cast<ViewCatalogEntry>();
+				auto col_info = view.GetColumnInfo();
+				if (col_info && !col_info->names.empty() && col_info->names.size() == col_info->types.size()) {
+					for (size_t i = 0; i < col_info->names.size(); ++i) {
+						cols.emplace_back(col_info->names[i].GetIdentifierName(), col_info->types[i].ToString());
+					}
+				} else {
+					throw InvalidInputException(
+					    "MESH_SCHEMA_CHANGED: view '%s.%s' has no cached column info on '%s'", sname, tname,
+					    state.node_id);
+				}
 			} else if (entry->type == CatalogType::TABLE_ENTRY) {
 				for (const auto &col : entry->Cast<TableCatalogEntry>().GetColumns().Physical()) {
 					cols.emplace_back(col.Name().GetIdentifierName(), col.Type().ToString());
 				}
 			}
 		});
-		if (is_view) {
-			const string q = "SELECT * FROM " + QuoteMeshSqlIdentifier(state_catalog) + "." +
-			                 QuoteMeshSqlIdentifier(sname) + "." + QuoteMeshSqlIdentifier(tname) + " LIMIT 0";
-			auto prep = conn.Prepare(q);
-			if (!prep->HasError()) {
-				const auto &vnames = prep->GetNames();
-				const auto &vtypes = prep->GetTypes();
-				for (size_t i = 0; i < vnames.size() && i < vtypes.size(); ++i) {
-					cols.emplace_back(vnames[i], vtypes[i].ToString());
-				}
-			}
-		}
 		if (cols.empty()) {
-			throw InvalidInputException("MESH_SCHEMA_CHANGED: table '%s.%s' no longer exists on '%s'", sname, tname,
-			                            state.node_id);
+			throw InvalidInputException("MESH_SCHEMA_CHANGED: %s '%s.%s' no longer exists on '%s'",
+			                            is_view ? "view" : "table", sname, tname, state.node_id);
 		}
 		const string live_hash = ComputeTableSchemaHash(sname, tname, cols);
 		if (live_hash != expected) {

@@ -18,6 +18,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
@@ -30,6 +31,7 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -93,6 +95,7 @@ using Json = nlohmann::json;
 /// Every table name must resolve to a CTE in scope or to a user table or view of this node: the binder would try an
 /// unresolved name as a file path or URL (replacement scan).
 struct RemoteSqlGuard {
+	MeshInstanceState &state;
 	Connection &conn;
 	const quack_mesh::EnvelopeKind kind;
 	const string state_catalog;
@@ -104,6 +107,7 @@ struct RemoteSqlGuard {
 	std::unordered_set<string> verified_safe_functions;
 	std::unordered_set<string> verified_safe_tables;
 	std::unordered_set<string> active_views;
+	std::unordered_set<string> active_pack_macros;
 
 	struct ScopedSearchPath {
 		RemoteSqlGuard &guard;
@@ -368,6 +372,119 @@ struct RemoteSqlGuard {
 		}
 	}
 
+	bool TryCheckApprovedPackTableMacro(const QualifiedName &qn) {
+		if (kind != quack_mesh::EnvelopeKind::QUERY) {
+			return false;
+		}
+		const string &name = qn.Name().GetIdentifierName();
+		const string &schema = qn.Schema().GetIdentifierName();
+		const string &cat = qn.Catalog().GetIdentifierName();
+		if (schema.empty()) {
+			return false;
+		}
+		const string lower_cat = StringUtil::Lower(cat);
+		const string lower_schema = StringUtil::Lower(schema);
+		if (lower_cat == "temp" || lower_cat == "system") {
+			return false;
+		}
+		if (!lower_cat.empty() && !IsServedCatalog(qn.Catalog())) {
+			return false;
+		}
+
+		if (!HasMeshPackMacroChecker(state)) {
+			return false;
+		}
+
+		bool shadowed = false;
+		bool resolved = false;
+		string resolved_cat;
+		string resolved_schema;
+		string resolved_name;
+		vector<unique_ptr<QueryNode>> body_copies;
+		vector<unique_ptr<ParsedExpression>> default_param_copies;
+
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+			}
+			// Block TEMP macro shadowing (both temp.main.<name> and temp.<schema>.<name>).
+			auto probe_temp = [&](const Identifier &temp_schema) -> bool {
+				EntryLookupInfo t_lookup(CatalogType::TABLE_MACRO_ENTRY,
+				                         QualifiedName(Identifier(TEMP_CATALOG), temp_schema, Identifier(name)));
+				auto t_entry = retriever.GetEntry(t_lookup, OnEntryNotFound::RETURN_NULL);
+				return t_entry && !t_entry->internal;
+			};
+			if (probe_temp(Identifier(DEFAULT_SCHEMA)) || probe_temp(Identifier(schema))) {
+				shadowed = true;
+				return;
+			}
+			EntryLookupInfo lookup(CatalogType::TABLE_MACRO_ENTRY, qn);
+			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			if (!entry || entry->type != CatalogType::TABLE_MACRO_ENTRY || entry->internal) {
+				return;
+			}
+			const string e_cat = entry->ParentCatalog().GetName().GetIdentifierName();
+			if (StringUtil::Lower(e_cat) == "temp" || !IsServedCatalog(entry->ParentCatalog().GetName())) {
+				return;
+			}
+			resolved_cat = e_cat;
+			resolved_schema = entry->ParentSchema().name.GetIdentifierName();
+			resolved_name = entry->name.GetIdentifierName();
+			auto &macro_entry = entry->Cast<TableMacroCatalogEntry>();
+			if (macro_entry.macros.empty()) {
+				return;
+			}
+			for (const auto &mf : macro_entry.macros) {
+				if (!mf || mf->type != MacroType::TABLE_MACRO) {
+					return;
+				}
+				auto &tmf = mf->Cast<TableMacroFunction>();
+				if (!tmf.query_node) {
+					return;
+				}
+				body_copies.push_back(tmf.query_node->Copy());
+				for (const auto &dp : mf->default_parameters) {
+					if (dp.second) {
+						default_param_copies.push_back(dp.second->Copy());
+					}
+				}
+			}
+			resolved = true;
+		});
+
+		if (shadowed) {
+			Deny("shadowed table macro '" + qn.ToString() + "'");
+		}
+		if (!resolved) {
+			return false;
+		}
+		bool has_checker = false;
+		if (!InvokeMeshPackMacroChecker(state, resolved_cat, resolved_schema, resolved_name, has_checker) ||
+		    !has_checker) {
+			return false;
+		}
+		const string macro_key = StringUtil::Lower(resolved_cat + "." + resolved_schema + "." + resolved_name);
+		if (!active_pack_macros.insert(macro_key).second) {
+			Deny("recursive table macro '" + qn.ToString() + "'");
+		}
+		try {
+			// Mirror DuckDB's table-macro binder (bind_table_function.cpp:432-447): inherit the
+			// caller's active search path rather than switching to the macro's schema.
+			for (auto &dp_expr : default_param_copies) {
+				CheckExpression(*dp_expr, {});
+			}
+			for (auto &body : body_copies) {
+				CheckQuery(*body, {});
+			}
+		} catch (...) {
+			active_pack_macros.erase(macro_key);
+			throw;
+		}
+		active_pack_macros.erase(macro_key);
+		return true;
+	}
+
 	void CheckTableRef(TableRef &ref, const identifier_set_t &ctes) {
 		Nesting nesting(depth);
 		switch (ref.type) {
@@ -410,7 +527,14 @@ struct RemoteSqlGuard {
 			}
 			const auto &function = *tf_ref.function;
 			const auto &fn_expr = function.Cast<FunctionExpression>();
-			CheckFunctionNameAndMacroShadow(fn_expr.GetQualifiedName(), CatalogType::TABLE_MACRO_ENTRY, true);
+			const auto &qn = fn_expr.GetQualifiedName();
+			const string lower_cat = StringUtil::Lower(qn.Catalog().GetIdentifierName());
+			const string lower_schema = StringUtil::Lower(qn.Schema().GetIdentifierName());
+			const bool is_qualified_pack_candidate =
+			    (!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main");
+			if (!(is_qualified_pack_candidate && TryCheckApprovedPackTableMacro(qn))) {
+				CheckFunctionNameAndMacroShadow(qn, CatalogType::TABLE_MACRO_ENTRY, true);
+			}
 			// Enumerate only the table function's argument expressions (do not re-check the table function name
 			// against the scalar allowlist, which previously rejected json_each/json_tree).
 			ParsedExpressionIterator::EnumerateChildren(
@@ -4571,7 +4695,7 @@ void CheckRemoteSqlStatements(MeshInstanceState &state, Connection &conn, quack_
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
 	}
-	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
+	RemoteSqlGuard {state, conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
 	    .CheckStatements(statements);
 }
 
@@ -5715,6 +5839,133 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 		TableFunction fn("mesh_exec_cache_stats", {}, scan_fn, bind_fn, init_fn);
 		loader.RegisterFunction(fn);
 	}
+}
+
+MeshHostStream::MeshHostStream(MeshInstanceState &state, unique_ptr<Connection> conn, unique_ptr<QueryResult> res,
+                               int64_t deadline_ms)
+    : state_(&state), conn_(std::move(conn)), deadline_ms_(deadline_ms) {
+	if (res) {
+		types_ = res->GetTypes();
+		const auto &rnames = res->GetNames();
+		names_.reserve(rnames.size());
+		for (const auto &n : rnames) {
+			names_.emplace_back(n);
+		}
+		stream_ = make_uniq<QueryResultStream<ChunkFormat>>(std::move(res));
+	}
+	if (conn_ && deadline_ms_ > 0) {
+		watchdog_.Arm(state, conn_.get(), deadline_ms_);
+	}
+}
+
+MeshHostStream::~MeshHostStream() {
+	// Strict destruction order: disarm watchdog and drop stream before destroying conn_.
+	watchdog_.Reset();
+	if (stream_) {
+		try {
+			stream_->Close();
+		} catch (...) {
+		}
+		stream_.reset();
+	}
+	conn_.reset();
+}
+
+void MeshHostStream::Cancel() {
+	cancelled_.store(true, std::memory_order_release);
+	if (conn_) {
+		conn_->Interrupt();
+	}
+}
+
+unique_ptr<DataChunk> MeshHostStream::NextChunk() {
+	if (finished_ || !stream_) {
+		return nullptr;
+	}
+	if (cancelled_.load(std::memory_order_acquire)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_STREAM_ABORTED: query cancelled");
+	}
+	if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	auto chunk = stream_->Fetch();
+	// Recheck terminal cancellation and deadline after Fetch() before interpreting error, chunk, or EOF.
+	if (cancelled_.load(std::memory_order_acquire)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_STREAM_ABORTED: query cancelled");
+	}
+	if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	if (stream_->HasError()) {
+		finished_ = true;
+		throw InvalidInputException("MESH_QUERY_ERROR: %s", stream_->GetError());
+	}
+	if (!chunk || chunk->size() == 0) {
+		finished_ = true;
+		return nullptr;
+	}
+	return chunk;
+}
+
+unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, const quack_mesh::Envelope &env,
+                                                         const MeshAuthResult &verified_principal) {
+	if (env.kind != quack_mesh::EnvelopeKind::QUERY) {
+		throw InvalidInputException("MESH_UNSUPPORTED_KIND: ExecuteHostAuthenticatedQuery accepts QUERY only");
+	}
+	if (verified_principal.principal.empty()) {
+		throw InvalidInputException("MESH_AUTHN_FAILED: verified_principal must not be empty");
+	}
+	if (env.sql.empty()) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: empty SQL statement");
+	}
+	const int64_t now_ms = NowEpochMs();
+	if (env.deadline_ms > 0 && now_ms >= env.deadline_ms) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+
+	auto &state = GetMeshState(db);
+	auto conn = make_uniq<Connection>(db);
+	const int64_t eff_deadline_ms =
+	    (env.deadline_ms > 0) ? env.deadline_ms
+	                          : (now_ms + std::max<int64_t>(50, GetMeshQueryTimeoutMs(*conn->context)));
+	ApplyPerConnectionTimeZone(*conn, env.tz);
+
+	// Arm watchdog BEFORE CheckRemoteSql, host binder, Submit, and schema verification so every phase is bounded.
+	ScopedDeadlineWatchdog submit_wd(state, conn.get(), eff_deadline_ms);
+	// Single-pass: InvokeMeshExecutionBinder locks down conn, runs CheckRemoteSql ONCE,
+	// and invokes the host MeshExecutionBinder ONCE with verified_principal.
+	InvokeMeshExecutionBinder(state, *conn, env, verified_principal);
+	if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+
+	// Execute ONCE on this single connection (zero separate Prepare / second bind).
+	auto res = conn->Submit(env.sql);
+	const bool hit_deadline = submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms;
+	submit_wd.Reset();
+	if (hit_deadline) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	if (!res || res->HasError()) {
+		// If Submit() failed with a schema_hash present (e.g. dropped/renamed column), check
+		// schema_hash first so callers receive MESH_SCHEMA_CHANGED to invalidate cached schemas.
+		if (!env.schema_hash.empty()) {
+			VerifySchemaHashNoPrepare(*conn, state, env.schema_hash);
+		}
+		throw InvalidInputException("MESH_QUERY_ERROR: %s", res ? res->GetError() : "submit failed");
+	}
+	if (!env.schema_hash.empty()) {
+		// Validate schema_hash AFTER Submit() using refreshed catalog metadata (no extra Prepare()).
+		VerifySchemaHashNoPrepare(*conn, state, env.schema_hash);
+		if (NowEpochMs() >= eff_deadline_ms) {
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+		}
+	}
+	return make_uniq<MeshHostStream>(state, std::move(conn), std::move(res), eff_deadline_ms);
 }
 
 } // namespace duckdb

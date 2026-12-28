@@ -127,7 +127,12 @@ private:
 
 /// Verifies a JSON object of `"schema.table": "hash"` pairs against the local catalog as seen by `conn` (or by a new
 /// connection); throws MESH_SCHEMA_CHANGED on mismatch.
-void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec);
+void VerifySchemaHash(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec,
+                      bool allow_view_prepare = true);
+/// Verifies schema_hash entries without issuing a separate `Prepare()`. Base tables are checked
+/// via catalog metadata; views are checked via `ViewCatalogEntry::GetColumnInfo()` (refreshed
+/// after `Submit()` without re-binding).
+void VerifySchemaHashNoPrepare(Connection &conn, MeshInstanceState &state, const string &schema_hash_spec);
 void VerifySchemaHashOnOwner(DatabaseInstance &db, MeshInstanceState &state, const string &schema_hash_spec);
 
 /// Clears the owner-side QUERY bind schema LRU cache and verified schema-hash set (W3).

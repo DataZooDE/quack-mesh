@@ -37,6 +37,7 @@ namespace duckdb {
 class ColumnDataCollection;
 class Connection;
 class IMeshAuthorizer;
+class IMeshTransport;
 class QueryResult;
 struct MeshAuthResult;
 
@@ -392,6 +393,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 
 	// Host-injectable C++ hooks (never SQL-writable)
 	std::shared_ptr<IMeshAuthorizer> host_authorizer;
+	std::shared_ptr<IMeshTransport> host_transport;
 	std::function<void(Connection &, const quack_mesh::Envelope &, const MeshAuthResult &)> host_execution_binder;
 	std::function<void(Connection &)> host_connection_marker;
 	std::function<bool(const quack_mesh::Envelope &)> peer_identity_verifier;
@@ -399,6 +401,7 @@ struct MeshInstanceState : public ObjectCacheEntry {
 	std::function<bool(const MeshAuthResult &, const string &, const string &)> metadata_filter;
 	std::function<void(const string &, const quack_mesh::Envelope &, const MeshAuthResult &, bool, const string &)>
 	    control_audit_callback;
+	std::function<bool(const string &, const string &, const string &)> pack_macro_checker;
 	std::atomic<bool> remote_writes_disabled{false};
 	std::atomic<bool> control_rpcs_disabled{false};
 	size_t max_dynamic_links = kMaxDynamicLinks;
@@ -459,11 +462,12 @@ struct QuarantinedLinkInfo {
 	string uri;
 };
 
-/// Moves every `_quack_mesh.links` row whose `source != 'paired'` into `_quack_mesh.links_quarantine`
-/// and deletes it from `_quack_mesh.links` (regardless of current `dns_trust`).
-/// When `only_if_unapplied` is true, records completion in `_quack_mesh.migrations` so it runs once on upgrade.
+/// Moves every `_quack_mesh.links` row whose `source` is NULL or not `'paired'` into
+/// `_quack_mesh.links_quarantine` and deletes it from `_quack_mesh.links` (regardless of current
+/// `dns_trust`). When `only_if_unapplied` is true, records completion in `_quack_mesh.migrations`.
 vector<QuarantinedLinkInfo> QuarantineUnpairedLinksMigration(DatabaseInstance &db, MeshInstanceState &state,
-                                                             bool only_if_unapplied);
+                                                             bool only_if_unapplied,
+                                                             const string &reason = "startup_quarantine");
 
 /// Secrets persistence via DuckDB SecretManager.
 void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state);

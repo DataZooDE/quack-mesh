@@ -1305,7 +1305,7 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 }
 
 vector<QuarantinedLinkInfo> QuarantineUnpairedLinksMigration(DatabaseInstance &db, MeshInstanceState &state,
-                                                             bool only_if_unapplied) {
+                                                             bool only_if_unapplied, const string &reason) {
 	static constexpr const char *kMigrationId = "quarantine_unpaired_links_v1";
 	vector<QuarantinedLinkInfo> quarantined;
 
@@ -1452,14 +1452,14 @@ vector<QuarantinedLinkInfo> QuarantineUnpairedLinksMigration(DatabaseInstance &d
 			}
 		}
 
-		const string reason = only_if_unapplied ? "startup_quarantine" : "manual_purge_unpaired_links";
+		const string eff_reason = reason.empty() ? (only_if_unapplied ? "startup_quarantine" : "manual_purge_unpaired_links") : reason;
 		const string select_cols =
 		    string("peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, COALESCE(source, ''), ") +
 		    (has_via ? "COALESCE(via_tunnel, '')" : "''") + ", " +
 		    (has_remote ? "COALESCE(remote_uri, '')" : "''") + ", " +
 		    (has_dis_ssl ? "COALESCE(disable_ssl, false)" : "false") + ", " +
 		    (has_dis_ovr ? "COALESCE(has_disable_ssl_override, false)" : "false") + ", " +
-		    (has_rot ? "COALESCE(rotated_at_ms, 0)" : "0") + ", " + now_sql + ", " + SqlQuote(reason);
+		    (has_rot ? "COALESCE(rotated_at_ms, 0)" : "0") + ", " + now_sql + ", " + SqlQuote(eff_reason);
 
 		string tx_sql = "BEGIN TRANSACTION; ";
 		if (!quarantined.empty()) {
@@ -1962,7 +1962,7 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 	// Unconditionally quarantine any pre-existing non-paired link rows (regardless of dns_trust)
 	// before loading `_quack_mesh.links` into memory. Under dns_trust='oauth', always re-run so
 	// rows created during a downgrade cannot survive a subsequent upgrade.
-	QuarantineUnpairedLinksMigration(db, state, /*only_if_unapplied=*/(l_dns_trust != "oauth"));
+	QuarantineUnpairedLinksMigration(db, state, /*only_if_unapplied=*/(l_dns_trust != "oauth"), "startup_quarantine");
 
 	std::unordered_map<string, MeshPeerLink> l_links;
 	const bool links_has_rotated_at = TableHasColumn(db, state.state_catalog, "links", "rotated_at_ms");
