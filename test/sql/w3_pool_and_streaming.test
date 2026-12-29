@@ -131,7 +131,7 @@ SELECT
     quack_mesh_check_token('sid_oauth_link', 'tok_peer_oauth', ''),
     quack_mesh_check_token('sid_oauth_cluster', 'dns-mesh', '');
 ----
-true	true
+true	false
 
 query TTTT
 SELECT

@@ -1223,6 +1223,18 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state, "ALTER TABLE " + links_tbl + " ADD COLUMN IF NOT EXISTS rotated_at_ms BIGINT DEFAULT 0");
 
 	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "migrations") +
+	                 " (migration_id VARCHAR PRIMARY KEY, applied_at TIMESTAMP NOT NULL)");
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "links_quarantine") +
+	                 " (peer_id VARCHAR, uri VARCHAR, pubkey VARCHAR, secret_name VARCHAR, state VARCHAR, "
+	                 "rtt_ms DOUBLE, mbps DOUBLE, failures INTEGER, last_ok TIMESTAMP, source VARCHAR, "
+	                 "via_tunnel VARCHAR, remote_uri VARCHAR, disable_ssl BOOLEAN, "
+	                 "has_disable_ssl_override BOOLEAN, rotated_at_ms BIGINT, "
+	                 "quarantined_at TIMESTAMP NOT NULL, quarantine_reason VARCHAR NOT NULL)");
+	QuarantineUnpairedLinksMigration(db, state, /*only_if_unapplied=*/true);
+
+	ExecWriteSql(db, state,
 	             "CREATE TABLE IF NOT EXISTS " + QualifiedMeshTable(state, "invites") +
 	                 " (token_id VARCHAR PRIMARY KEY, expires_at TIMESTAMP NOT NULL, reusable BOOLEAN NOT NULL, "
 	                 "remaining_uses INTEGER NOT NULL, ephemeral BOOLEAN NOT NULL, auto_approve BOOLEAN NOT NULL, "
@@ -1290,6 +1302,207 @@ void EnsureMeshSchema(DatabaseInstance &db, MeshInstanceState &state) {
 	ExecWriteSql(db, state,
 	             "CREATE OR REPLACE VIEW " + QualifiedMeshTable(state, "trace_local") +
 	                 " AS SELECT * FROM mesh_trace_local()");
+}
+
+vector<QuarantinedLinkInfo> QuarantineUnpairedLinksMigration(DatabaseInstance &db, MeshInstanceState &state,
+                                                             bool only_if_unapplied, const string &reason) {
+	static constexpr const char *kMigrationId = "quarantine_unpaired_links_v1";
+	vector<QuarantinedLinkInfo> quarantined;
+
+	const string mig_tbl = QualifiedMeshTable(state, "migrations");
+	const string quar_tbl = QualifiedMeshTable(state, "links_quarantine");
+	const string links_tbl = QualifiedMeshTable(state, "links");
+
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + mig_tbl +
+	                 " (migration_id VARCHAR PRIMARY KEY, applied_at TIMESTAMP NOT NULL)");
+	ExecWriteSql(db, state,
+	             "CREATE TABLE IF NOT EXISTS " + quar_tbl +
+	                 " (peer_id VARCHAR, uri VARCHAR, pubkey VARCHAR, secret_name VARCHAR, state VARCHAR, "
+	                 "rtt_ms DOUBLE, mbps DOUBLE, failures INTEGER, last_ok TIMESTAMP, source VARCHAR, "
+	                 "via_tunnel VARCHAR, remote_uri VARCHAR, disable_ssl BOOLEAN, "
+	                 "has_disable_ssl_override BOOLEAN, rotated_at_ms BIGINT, "
+	                 "quarantined_at TIMESTAMP NOT NULL, quarantine_reason VARCHAR NOT NULL)");
+
+	if (only_if_unapplied) {
+		auto applied_res = ExecReadSql(
+		    db, "SELECT count(*) FROM " + mig_tbl + " WHERE migration_id = " + SqlQuote(kMigrationId));
+		auto applied_chunk = applied_res->Fetch();
+		if (applied_chunk && applied_chunk->size() > 0 && applied_chunk->GetValue(0, 0).GetValue<int64_t>() > 0) {
+			return quarantined;
+		}
+	}
+
+	const bool has_links_tbl = [&]() {
+		auto chk = ExecReadSql(
+		    db, StringUtil::Format("SELECT count(*) FROM information_schema.tables "
+		                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' AND table_name = 'links'",
+		                           SqlQuote(state.state_catalog)));
+		auto c = chk->Fetch();
+		return c && c->size() > 0 && c->GetValue(0, 0).GetValue<int64_t>() > 0;
+	}();
+
+	const int64_t now_ms = NowEpochMs();
+	const string now_sql = "TIMESTAMP " + SqlQuote(FormatEpochMsUtc(now_ms));
+
+	if (has_links_tbl && TableHasColumn(db, state.state_catalog, "links", "source")) {
+		const bool has_via = TableHasColumn(db, state.state_catalog, "links", "via_tunnel");
+		const bool has_remote = TableHasColumn(db, state.state_catalog, "links", "remote_uri");
+		const bool has_dis_ssl = TableHasColumn(db, state.state_catalog, "links", "disable_ssl");
+		const bool has_dis_ovr = TableHasColumn(db, state.state_catalog, "links", "has_disable_ssl_override");
+		const bool has_rot = TableHasColumn(db, state.state_catalog, "links", "rotated_at_ms");
+
+		auto qres = ExecReadSql(
+		    db, "SELECT peer_id, COALESCE(source, '<null>'), pubkey, uri FROM " + links_tbl +
+		            " WHERE source IS NULL OR source <> 'paired'");
+		std::unordered_set<string> quarantined_ids;
+		while (auto chunk = qres->Fetch()) {
+			for (idx_t r = 0; r < chunk->size(); ++r) {
+				QuarantinedLinkInfo info;
+				info.peer_id = chunk->GetValue(0, r).IsNull() ? "" : chunk->GetValue(0, r).ToString();
+				info.source = chunk->GetValue(1, r).IsNull() ? "<null>" : chunk->GetValue(1, r).ToString();
+				info.pubkey = chunk->GetValue(2, r).IsNull() ? "" : chunk->GetValue(2, r).ToString();
+				info.uri = chunk->GetValue(3, r).IsNull() ? "" : chunk->GetValue(3, r).ToString();
+				if (!info.peer_id.empty()) {
+					quarantined_ids.insert(info.peer_id);
+				}
+				quarantined.push_back(std::move(info));
+			}
+		}
+
+		// Collect peer_ids already in links_quarantine too, so leftover LSAs from earlier runs are cleaned.
+		{
+			auto prev_q = ExecReadSql(db, "SELECT DISTINCT peer_id FROM " + quar_tbl);
+			while (auto chunk = prev_q->Fetch()) {
+				for (idx_t r = 0; r < chunk->size(); ++r) {
+					if (!chunk->GetValue(0, r).IsNull()) {
+						const string pid = chunk->GetValue(0, r).ToString();
+						if (!pid.empty()) {
+							quarantined_ids.insert(pid);
+						}
+					}
+				}
+			}
+		}
+
+		// Resolve self node_id so self LSAs never vouch for quarantined peers.
+		string self_node_id;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			self_node_id = state.node_id;
+		}
+		if (self_node_id.empty()) {
+			auto has_cfg = ExecReadSql(
+			    db, StringUtil::Format("SELECT count(*) FROM information_schema.tables "
+			                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' AND table_name = 'config'",
+			                           SqlQuote(state.state_catalog)));
+			auto hc = has_cfg->Fetch();
+			if (hc && hc->size() > 0 && hc->GetValue(0, 0).GetValue<int64_t>() > 0) {
+				auto cfg_r = ExecReadSql(db, "SELECT node_id FROM " + QualifiedMeshTable(state, "config") + " LIMIT 1");
+				auto cc = cfg_r->Fetch();
+				if (cc && cc->size() > 0 && !cc->GetValue(0, 0).IsNull()) {
+					self_node_id = cc->GetValue(0, 0).ToString();
+				}
+			}
+		}
+
+		// Collect peer_ids vouched for by remaining paired links or non-self/non-quarantined LSAs so
+		// unvouched persisted LSAs of quarantined peers are also removed (preventing origin-check fallback).
+		vector<string> lsas_to_purge;
+		if (!quarantined_ids.empty()) {
+			std::unordered_set<string> vouched_ids;
+			auto paired_res = ExecReadSql(
+			    db, "SELECT peer_id FROM " + links_tbl + " WHERE source = 'paired'");
+			while (auto chunk = paired_res->Fetch()) {
+				for (idx_t r = 0; r < chunk->size(); ++r) {
+					vouched_ids.insert(chunk->GetValue(0, r).ToString());
+				}
+			}
+			const bool has_lsa_tbl = [&]() {
+				auto chk = ExecReadSql(
+				    db, StringUtil::Format("SELECT count(*) FROM information_schema.tables "
+				                           "WHERE table_catalog = %s AND table_schema = '_quack_mesh' AND table_name = 'lsa'",
+				                           SqlQuote(state.state_catalog)));
+				auto c = chk->Fetch();
+				return c && c->size() > 0 && c->GetValue(0, 0).GetValue<int64_t>() > 0;
+			}();
+			if (has_lsa_tbl) {
+				auto lsa_res = ExecReadSql(
+				    db, "SELECT node_id, links_json FROM " + QualifiedMeshTable(state, "lsa"));
+				while (auto chunk = lsa_res->Fetch()) {
+					for (idx_t r = 0; r < chunk->size(); ++r) {
+						const string nid = chunk->GetValue(0, r).ToString();
+						if (nid == self_node_id || quarantined_ids.count(nid) > 0) {
+							continue; // self and quarantined peers cannot vouch for quarantined entries
+						}
+						const string lj = chunk->GetValue(1, r).ToString();
+						std::unordered_map<string, string> refs;
+						if (DecodeLsaAdjacencyRefs(lj, refs)) {
+							for (const auto &kv : refs) {
+								vouched_ids.insert(kv.first);
+							}
+						}
+					}
+				}
+				for (const auto &qid : quarantined_ids) {
+					if (vouched_ids.count(qid) == 0) {
+						lsas_to_purge.push_back(qid);
+					}
+				}
+			}
+		}
+
+		const string eff_reason = reason.empty() ? (only_if_unapplied ? "startup_quarantine" : "manual_purge_unpaired_links") : reason;
+		const string select_cols =
+		    string("peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, COALESCE(source, ''), ") +
+		    (has_via ? "COALESCE(via_tunnel, '')" : "''") + ", " +
+		    (has_remote ? "COALESCE(remote_uri, '')" : "''") + ", " +
+		    (has_dis_ssl ? "COALESCE(disable_ssl, false)" : "false") + ", " +
+		    (has_dis_ovr ? "COALESCE(has_disable_ssl_override, false)" : "false") + ", " +
+		    (has_rot ? "COALESCE(rotated_at_ms, 0)" : "0") + ", " + now_sql + ", " + SqlQuote(eff_reason);
+
+		string tx_sql = "BEGIN TRANSACTION; ";
+		if (!quarantined.empty()) {
+			tx_sql += "INSERT INTO " + quar_tbl +
+			          " (peer_id, uri, pubkey, secret_name, state, rtt_ms, mbps, failures, last_ok, source, "
+			          "via_tunnel, remote_uri, disable_ssl, has_disable_ssl_override, rotated_at_ms, "
+			          "quarantined_at, quarantine_reason) SELECT " +
+			          select_cols + " FROM " + links_tbl + " WHERE source IS NULL OR source <> 'paired'; ";
+			tx_sql += "DELETE FROM " + links_tbl + " WHERE source IS NULL OR source <> 'paired'; ";
+		}
+		if (!lsas_to_purge.empty()) {
+			const string lsa_tbl = QualifiedMeshTable(state, "lsa");
+			for (const auto &lid : lsas_to_purge) {
+				tx_sql += "DELETE FROM " + lsa_tbl + " WHERE node_id = " + SqlQuote(lid) + "; ";
+			}
+		}
+		if (only_if_unapplied) {
+			tx_sql += "INSERT OR IGNORE INTO " + mig_tbl + " (migration_id, applied_at) VALUES (" +
+			          SqlQuote(kMigrationId) + ", " + now_sql + "); ";
+		}
+		tx_sql += "COMMIT;";
+		ExecWriteSql(db, state, tx_sql);
+
+		if (!quarantined.empty()) {
+			string peer_list;
+			for (size_t i = 0; i < quarantined.size(); ++i) {
+				if (i > 0) {
+					peer_list += ", ";
+				}
+				peer_list += quarantined[i].peer_id + " (source=" + quarantined[i].source + ")";
+			}
+			fprintf(stderr,
+			        "quack_mesh WARNING: quarantined %llu non-paired link(s) from _quack_mesh.links into "
+			        "_quack_mesh.links_quarantine (and removed %llu unvouched LSA(s)): %s\n",
+			        static_cast<unsigned long long>(quarantined.size()),
+			        static_cast<unsigned long long>(lsas_to_purge.size()), peer_list.c_str());
+		}
+	} else if (only_if_unapplied) {
+		ExecWriteSql(db, state,
+		             "INSERT OR IGNORE INTO " + mig_tbl + " (migration_id, applied_at) VALUES (" +
+		                 SqlQuote(kMigrationId) + ", " + now_sql + ")");
+	}
+	return quarantined;
 }
 
 void PersistIdentitySecret(ClientContext &context, MeshInstanceState &state) {
@@ -1745,6 +1958,11 @@ bool LoadStateFromSql(ClientContext &context, MeshInstanceState &state) {
 		    l_node_id);
 	}
 	string l_fingerprint = quack_mesh::KeyFingerprintSha256(loaded_keys->public_key);
+
+	// Unconditionally quarantine any pre-existing non-paired link rows (regardless of dns_trust)
+	// before loading `_quack_mesh.links` into memory. Under dns_trust='oauth', always re-run so
+	// rows created during a downgrade cannot survive a subsequent upgrade.
+	QuarantineUnpairedLinksMigration(db, state, /*only_if_unapplied=*/(l_dns_trust != "oauth"), "startup_quarantine");
 
 	std::unordered_map<string, MeshPeerLink> l_links;
 	const bool links_has_rotated_at = TableHasColumn(db, state.state_catalog, "links", "rotated_at_ms");

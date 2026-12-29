@@ -18,6 +18,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_macro_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
@@ -30,6 +31,7 @@
 #include "duckdb/function/function_set.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/main/appender.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
@@ -93,6 +95,7 @@ using Json = nlohmann::json;
 /// Every table name must resolve to a CTE in scope or to a user table or view of this node: the binder would try an
 /// unresolved name as a file path or URL (replacement scan).
 struct RemoteSqlGuard {
+	MeshInstanceState &state;
 	Connection &conn;
 	const quack_mesh::EnvelopeKind kind;
 	const string state_catalog;
@@ -104,6 +107,7 @@ struct RemoteSqlGuard {
 	std::unordered_set<string> verified_safe_functions;
 	std::unordered_set<string> verified_safe_tables;
 	std::unordered_set<string> active_views;
+	std::unordered_set<string> active_pack_macros;
 
 	struct ScopedSearchPath {
 		RemoteSqlGuard &guard;
@@ -368,6 +372,253 @@ struct RemoteSqlGuard {
 		}
 	}
 
+	bool TryCheckApprovedPackTableMacro(const QualifiedName &qn) {
+		if (kind != quack_mesh::EnvelopeKind::QUERY) {
+			return false;
+		}
+		const string &name = qn.Name().GetIdentifierName();
+		const string &schema = qn.Schema().GetIdentifierName();
+		const string &cat = qn.Catalog().GetIdentifierName();
+		if (schema.empty()) {
+			return false;
+		}
+		const string lower_cat = StringUtil::Lower(cat);
+		const string lower_schema = StringUtil::Lower(schema);
+		if (lower_cat == "temp" || lower_cat == "system") {
+			return false;
+		}
+		if (!lower_cat.empty() && !IsServedCatalog(qn.Catalog())) {
+			return false;
+		}
+
+		if (!HasMeshPackMacroChecker(state)) {
+			return false;
+		}
+
+		bool shadowed = false;
+		bool resolved = false;
+		string resolved_cat;
+		string resolved_schema;
+		string resolved_name;
+		vector<unique_ptr<QueryNode>> body_copies;
+		vector<unique_ptr<ParsedExpression>> default_param_copies;
+
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+			}
+			// Block TEMP macro shadowing (both temp.main.<name> and temp.<schema>.<name>).
+			auto probe_temp = [&](const Identifier &temp_schema) -> bool {
+				EntryLookupInfo t_lookup(CatalogType::TABLE_MACRO_ENTRY,
+				                         QualifiedName(Identifier(TEMP_CATALOG), temp_schema, Identifier(name)));
+				auto t_entry = retriever.GetEntry(t_lookup, OnEntryNotFound::RETURN_NULL);
+				return t_entry && !t_entry->internal;
+			};
+			if (probe_temp(Identifier(DEFAULT_SCHEMA)) || probe_temp(Identifier(schema))) {
+				shadowed = true;
+				return;
+			}
+			EntryLookupInfo lookup(CatalogType::TABLE_MACRO_ENTRY, qn);
+			auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+			if (!entry || entry->type != CatalogType::TABLE_MACRO_ENTRY || entry->internal) {
+				return;
+			}
+			const string e_cat = entry->ParentCatalog().GetName().GetIdentifierName();
+			if (StringUtil::Lower(e_cat) == "temp" || !IsServedCatalog(entry->ParentCatalog().GetName())) {
+				return;
+			}
+			resolved_cat = e_cat;
+			resolved_schema = entry->ParentSchema().name.GetIdentifierName();
+			resolved_name = entry->name.GetIdentifierName();
+			auto &macro_entry = entry->Cast<TableMacroCatalogEntry>();
+			if (macro_entry.macros.empty()) {
+				return;
+			}
+			for (const auto &mf : macro_entry.macros) {
+				if (!mf || mf->type != MacroType::TABLE_MACRO) {
+					return;
+				}
+				auto &tmf = mf->Cast<TableMacroFunction>();
+				if (!tmf.query_node) {
+					return;
+				}
+				body_copies.push_back(tmf.query_node->Copy());
+				for (const auto &dp : mf->default_parameters) {
+					if (dp.second) {
+						default_param_copies.push_back(dp.second->Copy());
+					}
+				}
+			}
+			resolved = true;
+		});
+
+		if (shadowed) {
+			Deny("shadowed table macro '" + qn.ToString() + "'");
+		}
+		if (!resolved) {
+			return false;
+		}
+		bool has_checker = false;
+		if (!InvokeMeshPackMacroChecker(state, resolved_cat, resolved_schema, resolved_name, has_checker) ||
+		    !has_checker) {
+			return false;
+		}
+		const string macro_key = StringUtil::Lower(resolved_cat + "." + resolved_schema + "." + resolved_name);
+		if (!active_pack_macros.insert(macro_key).second) {
+			Deny("recursive table macro '" + qn.ToString() + "'");
+		}
+		try {
+			// Mirror DuckDB's table-macro binder (bind_table_function.cpp:432-447): inherit the
+			// caller's active search path rather than switching to the macro's schema.
+			for (auto &dp_expr : default_param_copies) {
+				CheckExpression(*dp_expr, {});
+			}
+			for (auto &body : body_copies) {
+				if (TryApprovePackTrampolineBody(*body, resolved_cat, resolved_schema, resolved_name)) {
+					continue;
+				}
+				CheckQuery(*body, {});
+			}
+		} catch (...) {
+			active_pack_macros.erase(macro_key);
+			throw;
+		}
+		active_pack_macros.erase(macro_key);
+		return true;
+	}
+
+	bool TryApprovePackTrampolineBody(QueryNode &body, const string &resolved_cat, const string &resolved_schema,
+	                                  const string &resolved_name) {
+		if (!HasMeshPackMacroTrampolineChecker(state)) {
+			return false;
+		}
+		if (body.type != QueryNodeType::SELECT_NODE || !body.cte_map.map.empty() || !body.modifiers.empty()) {
+			return false;
+		}
+		auto &select = body.Cast<SelectNode>();
+		if (select.where_clause || !select.groups.group_expressions.empty() || select.having || select.qualify ||
+		    select.sample) {
+			return false;
+		}
+		if (select.select_list.size() != 1 || !select.select_list[0] ||
+		    select.select_list[0]->GetExpressionClass() != ExpressionClass::STAR) {
+			return false;
+		}
+		if (!select.from_table || select.from_table->type != TableReferenceType::TABLE_FUNCTION) {
+			return false;
+		}
+		const auto &tf_ref = select.from_table->Cast<TableFunctionRef>();
+		if (tf_ref.subquery || !tf_ref.function ||
+		    tf_ref.function->GetExpressionClass() != ExpressionClass::FUNCTION) {
+			return false;
+		}
+		const auto &fn_expr = tf_ref.function->Cast<FunctionExpression>();
+		const auto &fn_qn = fn_expr.GetQualifiedName();
+		if (!fn_qn.Catalog().empty() || !fn_qn.Schema().empty()) {
+			return false;
+		}
+		const string &fn_name = fn_qn.Name().GetIdentifierName();
+		vector<const ParsedExpression *> args;
+		for (const auto &c : fn_expr.Children()) {
+			args.push_back(&c);
+		}
+		if (args.size() != 2 && args.size() != 3) {
+			return false;
+		}
+		if (args[0]->GetExpressionClass() != ExpressionClass::CONSTANT ||
+		    args[1]->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			return false;
+		}
+		const Value v0 = args[0]->Cast<ConstantExpression>().GetLiteral().ToValue();
+		const Value v1 = args[1]->Cast<ConstantExpression>().GetLiteral().ToValue();
+		if (v0.IsNull() || v1.IsNull() || v0.type().id() != LogicalTypeId::VARCHAR ||
+		    v1.type().id() != LogicalTypeId::VARCHAR) {
+			return false;
+		}
+		const string arg0 = v0.ToString();
+		const string arg1 = v1.ToString();
+		bool has_checker = false;
+		if (!InvokeMeshPackMacroTrampolineChecker(state, resolved_cat, resolved_schema, resolved_name, fn_name, arg0,
+		                                          arg1, has_checker) ||
+		    !has_checker) {
+			return false;
+		}
+		// Reject TEMP or user-defined table-macro / function shadowing of the trampoline function itself,
+		// following both fixed high-priority schemas and the active search path, and require the resolved
+		// TABLE_FUNCTION_ENTRY to be an internal system entry.
+		bool shadowed = false;
+		conn.context->RunFunctionInTransaction([&]() {
+			CatalogEntryRetriever retriever(*conn.context);
+			const Identifier default_db = DatabaseManager::GetDefaultDatabase(*conn.context);
+			auto is_forbidden_entry = [](CatalogEntry &entry) -> bool {
+				const string res_cat = StringUtil::Lower(entry.ParentCatalog().GetName().GetIdentifierName());
+				const bool is_macro =
+				    entry.type == CatalogType::MACRO_ENTRY || entry.type == CatalogType::TABLE_MACRO_ENTRY;
+				return res_cat != "system" || !entry.internal || is_macro;
+			};
+			auto probe = [&](const Identifier &cat_id, const Identifier &schema_id) -> bool {
+				EntryLookupInfo lookup(CatalogType::TABLE_MACRO_ENTRY,
+				                       QualifiedName(cat_id, schema_id, Identifier(fn_name)));
+				auto entry = retriever.GetEntry(lookup, OnEntryNotFound::RETURN_NULL);
+				return entry && !entry->internal;
+			};
+			if (probe(Identifier(TEMP_CATALOG), Identifier(DEFAULT_SCHEMA)) ||
+			    probe(Identifier(TEMP_CATALOG), Identifier(resolved_schema)) ||
+			    probe(default_db, Identifier(DEFAULT_SCHEMA)) ||
+			    probe(default_db, Identifier(resolved_schema)) ||
+			    (!state_catalog.empty() && Identifier(state_catalog) != default_db &&
+			     (probe(Identifier(state_catalog), Identifier(DEFAULT_SCHEMA)) ||
+			      probe(Identifier(state_catalog), Identifier(resolved_schema))))) {
+				shadowed = true;
+				return;
+			}
+			if (!active_search_path.empty()) {
+				retriever.SetSearchPath(active_search_path);
+				for (const auto &sp : active_search_path) {
+					if (sp.GetSchema() == INVALID_SCHEMA) {
+						continue;
+					}
+					EntryLookupInfo m_lookup(CatalogType::TABLE_MACRO_ENTRY,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(fn_name)));
+					auto m_entry = retriever.GetEntry(m_lookup, OnEntryNotFound::RETURN_NULL);
+					if (m_entry && is_forbidden_entry(*m_entry)) {
+						shadowed = true;
+						return;
+					}
+					EntryLookupInfo f_lookup(CatalogType::TABLE_FUNCTION_ENTRY,
+					                         QualifiedName(sp.GetCatalog(), sp.GetSchema(), Identifier(fn_name)));
+					auto f_entry = retriever.GetEntry(f_lookup, OnEntryNotFound::RETURN_NULL);
+					if (f_entry && is_forbidden_entry(*f_entry)) {
+						shadowed = true;
+						return;
+					}
+				}
+			}
+			EntryLookupInfo sp_macro_lookup(CatalogType::TABLE_MACRO_ENTRY,
+			                                QualifiedName(Identifier(), Identifier(), Identifier(fn_name)));
+			auto sp_macro = retriever.GetEntry(sp_macro_lookup, OnEntryNotFound::RETURN_NULL);
+			if (sp_macro && is_forbidden_entry(*sp_macro)) {
+				shadowed = true;
+				return;
+			}
+			EntryLookupInfo fn_lookup(CatalogType::TABLE_FUNCTION_ENTRY,
+			                          QualifiedName(Identifier(), Identifier(), Identifier(fn_name)));
+			auto fn_entry = retriever.GetEntry(fn_lookup, OnEntryNotFound::RETURN_NULL);
+			if (!fn_entry || fn_entry->type != CatalogType::TABLE_FUNCTION_ENTRY || is_forbidden_entry(*fn_entry)) {
+				shadowed = true;
+			}
+		});
+		if (shadowed) {
+			Deny("shadowed trampoline table function '" + fn_name + "'");
+		}
+		CheckExpression(*select.select_list[0], {});
+		if (args.size() == 3) {
+			CheckExpression(*args[2], {});
+		}
+		return true;
+	}
+
 	void CheckTableRef(TableRef &ref, const identifier_set_t &ctes) {
 		Nesting nesting(depth);
 		switch (ref.type) {
@@ -410,7 +661,14 @@ struct RemoteSqlGuard {
 			}
 			const auto &function = *tf_ref.function;
 			const auto &fn_expr = function.Cast<FunctionExpression>();
-			CheckFunctionNameAndMacroShadow(fn_expr.GetQualifiedName(), CatalogType::TABLE_MACRO_ENTRY, true);
+			const auto &qn = fn_expr.GetQualifiedName();
+			const string lower_cat = StringUtil::Lower(qn.Catalog().GetIdentifierName());
+			const string lower_schema = StringUtil::Lower(qn.Schema().GetIdentifierName());
+			const bool is_qualified_pack_candidate =
+			    (!lower_cat.empty() && lower_cat != "system") || (!lower_schema.empty() && lower_schema != "main");
+			if (!(is_qualified_pack_candidate && TryCheckApprovedPackTableMacro(qn))) {
+				CheckFunctionNameAndMacroShadow(qn, CatalogType::TABLE_MACRO_ENTRY, true);
+			}
 			// Enumerate only the table function's argument expressions (do not re-check the table function name
 			// against the scalar allowlist, which previously rejected json_each/json_tree).
 			ParsedExpressionIterator::EnumerateChildren(
@@ -1727,14 +1985,77 @@ struct MeshExecGlobalState : public GlobalTableFunctionState {
 	bool trace_recorded = false;
 };
 
+string HexEncodeDigest(const std::array<uint8_t, quack_mesh::kSha256DigestBytes> &digest) {
+	static constexpr char kHex[] = "0123456789abcdef";
+	string out;
+	out.reserve(digest.size() * 2);
+	for (uint8_t b : digest) {
+		out.push_back(kHex[(b >> 4) & 0x0F]);
+		out.push_back(kHex[b & 0x0F]);
+	}
+	return out;
+}
+
+string FilterMetadataJsonForCaller(MeshInstanceState &state, const MeshAuthResult &auth, const string &raw_json,
+                                   const char *digest_key, bool is_self_origin) {
+	Json root = Json::parse(raw_json, nullptr, false);
+	if (root.is_discarded() || !root.is_object() || !root.contains("schemas") || !root["schemas"].is_object()) {
+		// Fail closed: never return unfiltered metadata on parse failure or unexpected shape.
+		Json empty_root = Json::object();
+		empty_root["schemas"] = Json::object();
+		const string canonical = "{}";
+		std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+		quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
+		empty_root[digest_key] = HexEncodeDigest(digest);
+		return empty_root.dump();
+	}
+	bool has_filter = false;
+	// Probe once whether a metadata filter is installed.
+	(void)InvokeMeshMetadataFilter(state, auth, "", "", has_filter);
+	if (!has_filter && is_self_origin) {
+		return raw_json;
+	}
+	Json filtered_schemas = Json::object();
+	if (has_filter) {
+		for (auto sit = root["schemas"].begin(); sit != root["schemas"].end(); ++sit) {
+			if (!sit.value().is_object()) {
+				continue;
+			}
+			const string &sname = sit.key();
+			Json filtered_tables = Json::object();
+			for (auto tit = sit.value().begin(); tit != sit.value().end(); ++tit) {
+				bool probe_has_filter = false;
+				if (InvokeMeshMetadataFilter(state, auth, sname, tit.key(), probe_has_filter)) {
+					filtered_tables[tit.key()] = tit.value();
+				}
+			}
+			if (!filtered_tables.empty()) {
+				filtered_schemas[sname] = std::move(filtered_tables);
+			}
+		}
+	}
+	root["schemas"] = std::move(filtered_schemas);
+	const string canonical = root["schemas"].dump();
+	std::array<uint8_t, quack_mesh::kSha256DigestBytes> digest{};
+	quack_mesh::Sha256(reinterpret_cast<const uint8_t *>(canonical.data()), canonical.size(), digest);
+	root[digest_key] = HexEncodeDigest(digest);
+	return root.dump();
+}
+
 void PinFlatDnsOriginLink(DatabaseInstance &db, MeshInstanceState &state, const string &origin,
                           const string &pubkey_b64, const string &source, const string &fqdn_hint,
                           string &effective_pinned_pub_out) {
 	effective_pinned_pub_out.clear();
+	if (source == "oauth") {
+		throw InvalidInputException("MESH_BAD_SIGNATURE: dynamic pinning is disabled under dns_trust='oauth'");
+	}
 	MeshPeerLink to_persist;
 	bool should_persist = false;
 	{
 		std::lock_guard<std::mutex> guard(state.mu);
+		if (state.dns_trust == "oauth") {
+			throw InvalidInputException("MESH_BAD_SIGNATURE: dynamic pinning is disabled under dns_trust='oauth'");
+		}
 		auto it = state.links.find(origin);
 		if (it != state.links.end() && !it->second.pubkey.empty()) {
 			effective_pinned_pub_out = it->second.pubkey;
@@ -1750,6 +2071,16 @@ void PinFlatDnsOriginLink(DatabaseInstance &db, MeshInstanceState &state, const 
 			to_persist = it->second;
 			should_persist = true;
 		} else {
+			size_t dynamic_count = 0;
+			for (const auto &kv : state.links) {
+				if (kv.second.source != "paired") {
+					++dynamic_count;
+				}
+			}
+			if (dynamic_count >= state.max_dynamic_links) {
+				throw InvalidInputException("MESH_OVERLOADED: dynamic peer link limit (%llu) reached",
+				                            static_cast<unsigned long long>(state.max_dynamic_links));
+			}
 			MeshPeerLink link;
 			link.peer_id = origin;
 			link.uri = fqdn_hint.empty() ? "" : quack_mesh::BuildDnsPeerUri(fqdn_hint, state.dns_port);
@@ -1851,11 +2182,7 @@ void VerifyDnsTxtOrigin(MeshInstanceState &state, const quack_mesh::Envelope &en
 	}
 }
 
-bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env,
-                             bool &needs_oauth_pin_out, string &oauth_pin_fqdn_out) {
-	needs_oauth_pin_out = false;
-	oauth_pin_fqdn_out.clear();
-
+bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, const quack_mesh::Envelope &env) {
 	string dns_domain;
 	string dns_trust;
 	string tunnel_secret;
@@ -1951,12 +2278,22 @@ bool VerifyOriginForMeshExec(DatabaseInstance &db, MeshInstanceState &state, con
 			return true;
 		}
 		if (dns_trust == "oauth") {
-			// Verify signature integrity now, but defer TOFU pinning until AFTER JWT authentication succeeds.
+			// Under dns_trust='oauth', unpinned 1-hop origins fail closed unless a host peer-identity
+			// verifier explicitly binds (origin, origin_pubkey) to transport or enrollment provenance.
+			// Never auto-pin into state.links / _quack_mesh.links.
+			bool has_verifier = false;
+			const bool verified = InvokeMeshPeerIdentityVerifier(state, env, has_verifier);
+			if (!has_verifier) {
+				throw InvalidInputException(
+				    "MESH_BAD_SIGNATURE: unpinned origin '%s' rejected under dns_trust='oauth'", env.origin);
+			}
 			if (!quack_mesh::VerifyEnvelopeSignature(env, env.origin_pubkey)) {
 				throw InvalidInputException("MESH_BAD_SIGNATURE: invalid Ed25519 signature from '%s'", env.origin);
 			}
-			needs_oauth_pin_out = true;
-			oauth_pin_fqdn_out = origin_fqdn;
+			if (!verified) {
+				throw InvalidInputException(
+				    "MESH_BAD_SIGNATURE: peer identity verifier rejected origin '%s'", env.origin);
+			}
 			return true;
 		}
 	}
@@ -2020,10 +2357,22 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	bind_data->is_relay = (env.hop + 1 < env.route.size());
 
 	if (bind_data->is_relay) {
+		const bool is_control_or_pair =
+		    env.kind == quack_mesh::EnvelopeKind::PING || env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA ||
+		    env.kind == quack_mesh::EnvelopeKind::TRACE || env.kind == quack_mesh::EnvelopeKind::CATALOG ||
+		    env.kind == quack_mesh::EnvelopeKind::STATS || env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO ||
+		    env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS;
+		if (is_control_or_pair && IsMeshControlRpcsDisabled(*context.db)) {
+			InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, "control_rpcs_disabled");
+			throw InvalidInputException("MESH_AUTHZ_DENIED: control RPC is disabled on this instance");
+		}
 		// Relay path: verify non-pairing envelopes and forward with hop + 1.
-		bool unused_oauth_pin = false;
-		string unused_oauth_fqdn;
-		VerifyOriginForMeshExec(*context.db, state, env, unused_oauth_pin, unused_oauth_fqdn);
+		try {
+			VerifyOriginForMeshExec(*context.db, state, env);
+		} catch (const std::exception &ex) {
+			InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, ex.what());
+			throw;
+		}
 
 		bind_data->next_hop_id = env.route[env.hop + 1];
 		MeshPeerLink next_link;
@@ -2143,6 +2492,14 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 
 	// Owner path
 	if (env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO) {
+		if (IsMeshControlRpcsDisabled(*context.db)) {
+			InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, "control_rpcs_disabled");
+			throw InvalidInputException("MESH_AUTHZ_DENIED: pairing RPC is disabled on this channel");
+		}
+		auto fail_ph = [&](const string &msg) -> void {
+			InvokeMeshControlAuditCallback(state, "mesh.pair_hello", env, {}, false, msg);
+			throw InvalidInputException("%s", msg);
+		};
 		Json payload = Json::parse(env.sql, nullptr, false);
 		if (payload.is_discarded() || !payload.is_object() || !payload.contains("node_id") ||
 		    !payload["node_id"].is_string() || !payload.contains("pubkey") || !payload["pubkey"].is_string() ||
@@ -2150,23 +2507,23 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		    !payload.contains("token_id") || !payload["token_id"].is_string() || !payload.contains("secret_nonce") ||
 		    !payload["secret_nonce"].is_string() ||
 		    (payload.contains("reverse_link_token") && !payload["reverse_link_token"].is_string())) {
-			throw InvalidInputException("MESH_MALFORMED: invalid PAIR_HELLO payload");
+			fail_ph("MESH_MALFORMED: invalid PAIR_HELLO payload");
 		}
 		const string joiner_id = payload["node_id"].get<string>();
 		const string joiner_pub = payload["pubkey"].get<string>();
 		const string adv_uri = payload["advertise_uri"].get<string>();
 		if (joiner_id == state.node_id) {
-			throw InvalidInputException("MESH_PAIR_CONFLICT: joiner_id '%s' cannot match inviter node_id", joiner_id);
+			fail_ph("MESH_PAIR_CONFLICT: joiner_id '" + joiner_id + "' cannot match inviter node_id");
 		}
 		const bool valid_scheme = (adv_uri.rfind("quack:", 0) == 0 || adv_uri.rfind("quacks:", 0) == 0);
 		if (!valid_scheme || adv_uri.find(' ') != string::npos || adv_uri.find('\'') != string::npos) {
-			throw InvalidInputException("MESH_MALFORMED: invalid PAIR_HELLO advertise_uri");
+			fail_ph("MESH_MALFORMED: invalid PAIR_HELLO advertise_uri");
 		}
 		if (joiner_id != env.origin || joiner_pub.empty()) {
-			throw InvalidInputException("MESH_BAD_SIGNATURE: PAIR_HELLO node_id/pubkey mismatch");
+			fail_ph("MESH_BAD_SIGNATURE: PAIR_HELLO node_id/pubkey mismatch");
 		}
 		if (!quack_mesh::VerifyEnvelopeSignature(env, joiner_pub)) {
-			throw InvalidInputException("MESH_BAD_SIGNATURE: invalid PAIR_HELLO signature");
+			fail_ph("MESH_BAD_SIGNATURE: invalid PAIR_HELLO signature");
 		}
 		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -2175,15 +2532,23 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS) {
+		if (IsMeshControlRpcsDisabled(*context.db)) {
+			InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, "control_rpcs_disabled");
+			throw InvalidInputException("MESH_AUTHZ_DENIED: pairing RPC is disabled on this channel");
+		}
+		auto fail_ps = [&](const string &msg) -> void {
+			InvokeMeshControlAuditCallback(state, "mesh.pair_status", env, {}, false, msg);
+			throw InvalidInputException("%s", msg);
+		};
 		Json payload = Json::parse(env.sql, nullptr, false);
 		if (payload.is_discarded() || !payload.is_object() || !payload.contains("node_id") ||
 		    !payload["node_id"].is_string() || !payload.contains("token_id") || !payload["token_id"].is_string() ||
 		    !payload.contains("secret_nonce") || !payload["secret_nonce"].is_string()) {
-			throw InvalidInputException("MESH_MALFORMED: invalid PAIR_STATUS payload");
+			fail_ps("MESH_MALFORMED: invalid PAIR_STATUS payload");
 		}
 		const string joiner_id = payload["node_id"].get<string>();
 		if (joiner_id != env.origin) {
-			throw InvalidInputException("MESH_BAD_SIGNATURE: PAIR_STATUS node_id mismatch");
+			fail_ps("MESH_BAD_SIGNATURE: PAIR_STATUS node_id mismatch");
 		}
 		string joiner_pub;
 		{
@@ -2199,7 +2564,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 			}
 		}
 		if (joiner_pub.empty() || !quack_mesh::VerifyEnvelopeSignature(env, joiner_pub)) {
-			throw InvalidInputException("MESH_BAD_SIGNATURE: invalid PAIR_STATUS signature");
+			fail_ps("MESH_BAD_SIGNATURE: invalid PAIR_STATUS signature");
 		}
 		return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
@@ -2207,49 +2572,95 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		return std::move(bind_data);
 	}
 
-	bool needs_oauth_pin = false;
-	string oauth_pin_fqdn;
-	VerifyOriginForMeshExec(*context.db, state, env, needs_oauth_pin, oauth_pin_fqdn);
-
-	auto maybe_pin_after_oauth = [&]() {
-		if (needs_oauth_pin && !env.origin_pubkey.empty()) {
-			string effective_pub;
-			string src;
-			{
-				std::lock_guard<std::mutex> guard(state.mu);
-				src = !state.dns_domain.empty() ? "dns" : (!state.tunnel_secret.empty() ? "tunnel" : "mdns");
-			}
-			PinFlatDnsOriginLink(*context.db, state, env.origin, env.origin_pubkey, src, oauth_pin_fqdn,
-			                     effective_pub);
-		}
-	};
-
-	bool require_oauth_for_control = needs_oauth_pin;
-	if (!require_oauth_for_control) {
-		std::lock_guard<std::mutex> guard(state.mu);
-		auto lit = state.links.find(env.origin);
-		const bool is_paired_origin = (lit != state.links.end() && lit->second.source == "paired");
-		require_oauth_for_control =
-		    (state.auth_mode == "quack_oauth" &&
-		     (!state.dns_domain.empty() || !state.tunnel_secret.empty() || state.mdns_enabled) &&
-		     state.dns_trust == "oauth" && !is_paired_origin);
+	try {
+		VerifyOriginForMeshExec(*context.db, state, env);
+	} catch (const std::exception &ex) {
+		InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, ex.what());
+		throw;
 	}
 
-	if (env.kind == quack_mesh::EnvelopeKind::PING) {
-		if (require_oauth_for_control) {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			maybe_pin_after_oauth();
+	auto authorize_control_rpc = [&](const char *kind_label) {
+		if (IsMeshControlRpcsDisabled(*context.db)) {
+			InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, "control_rpcs_disabled");
+			throw InvalidInputException("MESH_AUTHZ_DENIED: %s RPC is disabled on this channel", kind_label);
 		}
+		bool is_paired_origin = false;
+		bool is_self_origin = false;
+		string auth_mode_snap;
+		{
+			std::lock_guard<std::mutex> guard(state.mu);
+			auth_mode_snap = state.auth_mode;
+			is_self_origin = (env.origin == state.node_id);
+			auto lit = state.links.find(env.origin);
+			is_paired_origin = (lit != state.links.end() && lit->second.source == "paired");
+		}
+		// Signed peer PING and LSDB_DELTA use an explicit peer authorization path without
+		// requiring a user JWT: paired/self peers are allowed by default (unless denied by the
+		// control policy checker), and other verified-origin peers are allowed only when a host
+		// control policy checker explicitly approves them.
+		const bool is_peer_control_kind =
+		    env.kind == quack_mesh::EnvelopeKind::PING || env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA;
+		const bool peer_no_jwt_mode =
+		    is_peer_control_kind && auth_mode_snap == "quack_oauth" && env.principal.empty();
+		MeshAuthResult auth_res;
+		bool has_checker = false;
+		bool checker_ok = false;
+		if (peer_no_jwt_mode) {
+			auth_res.principal =
+			    (is_paired_origin || is_self_origin) ? ("peer:" + env.origin) : ("unpaired:" + env.origin);
+			checker_ok = InvokeMeshControlPolicyChecker(state, env, auth_res, has_checker);
+			if (has_checker) {
+				if (!checker_ok) {
+					InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, auth_res, false,
+					                               "control_policy_denied");
+					throw InvalidInputException("MESH_AUTHZ_DENIED: %s RPC denied by host control policy",
+					                            kind_label);
+				}
+			} else if (!is_paired_origin && !is_self_origin) {
+				InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, auth_res, false,
+				                               "unpinned_peer_without_control_policy");
+				throw InvalidInputException(
+				    "MESH_AUTHZ_DENIED: %s RPC requires a paired peer or host control policy", kind_label);
+			}
+		} else {
+			if (auth_mode_snap == "quack_oauth") {
+				try {
+					auth_res = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
+				} catch (const std::exception &ex) {
+					InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, {}, false, ex.what());
+					throw;
+				}
+			}
+			checker_ok = InvokeMeshControlPolicyChecker(state, env, auth_res, has_checker);
+			if (has_checker) {
+				if (!checker_ok) {
+					InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, auth_res, false,
+					                               "control_policy_denied");
+					throw InvalidInputException("MESH_AUTHZ_DENIED: %s RPC denied by host control policy",
+					                            kind_label);
+				}
+			} else if (auth_mode_snap == "quack_oauth" && !is_paired_origin && !is_self_origin) {
+				InvokeMeshControlAuditCallback(state, "mesh.control_denied", env, auth_res, false,
+				                               "unpinned_peer_without_control_policy");
+				throw InvalidInputException(
+				    "MESH_AUTHZ_DENIED: %s RPC requires a paired peer or host control policy", kind_label);
+			}
+		}
+		bind_data->auth_result = std::move(auth_res);
+		bind_data->has_auth_result = (auth_mode_snap == "quack_oauth" && !peer_no_jwt_mode);
+		InvokeMeshControlAuditCallback(state, "mesh.control_ok", env, bind_data->auth_result, true,
+		                               peer_no_jwt_mode ? "peer" : "ok");
+	};
+
+	if (env.kind == quack_mesh::EnvelopeKind::PING) {
+		authorize_control_rpc("PING");
 		return_types = {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT};
 		names = {"responder", "hop", "ts_ms"};
 		return std::move(bind_data);
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::LSDB_DELTA) {
-		if (require_oauth_for_control) {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			maybe_pin_after_oauth();
-		}
+		authorize_control_rpc("LSDB_DELTA");
 		return_types = {LogicalType::VARCHAR};
 		names = {"lsdb_sync_json"};
 		return std::move(bind_data);
@@ -2259,10 +2670,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (env.sql.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: TRACE envelope missing qid");
 		}
-		if (require_oauth_for_control) {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			maybe_pin_after_oauth();
-		}
+		authorize_control_rpc("TRACE");
 		return_types = {LogicalType::VARCHAR, LogicalType::INTEGER, LogicalType::INTEGER, LogicalType::VARCHAR,
 		                LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BIGINT,
 		                LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,  LogicalType::BIGINT,
@@ -2273,11 +2681,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::CATALOG) {
-		if (state.auth_mode == "quack_oauth") {
-			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			bind_data->has_auth_result = true;
-			maybe_pin_after_oauth();
-		}
+		authorize_control_rpc("CATALOG");
 		if (!env.tx_id.empty()) {
 			const string pkey = ComputeTxPrincipalKey(state, env, bind_data->auth_result);
 			ScopedTxInFlightGuard bind_guard;
@@ -2289,10 +2693,7 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 	}
 
 	if (env.kind == quack_mesh::EnvelopeKind::STATS) {
-		if (state.auth_mode == "quack_oauth") {
-			VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
-			maybe_pin_after_oauth();
-		}
+		authorize_control_rpc("STATS");
 		return_types = {LogicalType::VARCHAR};
 		names = {"stats_json"};
 		return std::move(bind_data);
@@ -2303,6 +2704,11 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (env.tx_id.empty()) {
 			throw InvalidInputException("MESH_MALFORMED: %s envelope missing tx_id",
 			                            quack_mesh::EnvelopeKindToString(env.kind));
+		}
+		if (env.kind == quack_mesh::EnvelopeKind::TX_ROLLBACK && IsMeshRemoteWritesDisabled(*context.db)) {
+			InvokeMeshControlAuditCallback(state, "mesh.tx_denied", env, {}, false, "remote_writes_disabled");
+			throw InvalidInputException("MESH_WRITE_DENIED(%s): remote writes are disabled by host policy",
+			                            state.node_id);
 		}
 		if (env.kind != quack_mesh::EnvelopeKind::TX_ROLLBACK) {
 			if (IsMeshRemoteWritesDisabled(*context.db)) {
@@ -2338,7 +2744,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 					bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, false);
 				}
 				bind_data->has_auth_result = true;
-				maybe_pin_after_oauth();
 			} else {
 				Value aw_val;
 				bool allow_writes = false;
@@ -2365,7 +2770,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (state.auth_mode == "quack_oauth") {
 			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 			bind_data->has_auth_result = true;
-			maybe_pin_after_oauth();
 		}
 
 		// Wave 3 Feature C: Execute QUERY inside the owner's leased explicit DuckDB transaction
@@ -2555,7 +2959,6 @@ unique_ptr<FunctionData> MeshExecBind(ClientContext &context, TableFunctionBindI
 		if (state.auth_mode == "quack_oauth") {
 			bind_data->auth_result = VerifyAndAuthorizeOAuthEnvelope(*context.db, state, env, true);
 			bind_data->has_auth_result = true;
-			maybe_pin_after_oauth();
 		} else {
 			Value aw_val;
 			bool allow_writes = false;
@@ -2776,11 +3179,27 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 
 	if (!bind.is_relay) {
 		if (bind.env.kind == quack_mesh::EnvelopeKind::PAIR_HELLO) {
-			HandlePairHello(context, state, bind.env, *gs);
+			try {
+				HandlePairHello(context, state, bind.env, *gs);
+				const string outcome =
+				    gs->static_rows.empty() ? "UNKNOWN" : gs->static_rows[0][0].ToString();
+				InvokeMeshControlAuditCallback(state, "mesh.pair_hello", bind.env, {}, true, outcome);
+			} catch (const std::exception &ex) {
+				InvokeMeshControlAuditCallback(state, "mesh.pair_hello", bind.env, {}, false, ex.what());
+				throw;
+			}
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::PAIR_STATUS) {
-			HandlePairStatus(state, bind.env, *gs);
+			try {
+				HandlePairStatus(state, bind.env, *gs);
+				const string outcome =
+				    gs->static_rows.empty() ? "UNKNOWN" : gs->static_rows[0][0].ToString();
+				InvokeMeshControlAuditCallback(state, "mesh.pair_status", bind.env, {}, true, outcome);
+			} catch (const std::exception &ex) {
+				InvokeMeshControlAuditCallback(state, "mesh.pair_status", bind.env, {}, false, ex.what());
+				throw;
+			}
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::PING) {
@@ -2822,6 +3241,13 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::CATALOG) {
+			bool is_oauth = false;
+			bool is_self = false;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				is_oauth = (state.auth_mode == "quack_oauth");
+				is_self = (bind.env.origin == state.node_id);
+			}
 			if (!bind.env.tx_id.empty()) {
 				const string pkey = ComputeTxPrincipalKey(state, bind.env, bind.auth_result);
 				ScopedTxInFlightGuard in_flight_guard;
@@ -2838,14 +3264,32 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					}
 					cat_json = ComputeCatalogJson(*sess->tx_conn, state);
 				}
+				if (is_oauth) {
+					cat_json = FilterMetadataJsonForCaller(state, bind.auth_result, cat_json, "catalog_digest", is_self);
+				}
 				gs->static_rows.push_back({Value(std::move(cat_json))});
 				return std::move(gs);
 			}
-			gs->static_rows.push_back({Value(ComputeCatalogJsonAndDigest(*context.db, state))});
+			string cat_json = ComputeCatalogJsonAndDigest(*context.db, state);
+			if (is_oauth) {
+				cat_json = FilterMetadataJsonForCaller(state, bind.auth_result, cat_json, "catalog_digest", is_self);
+			}
+			gs->static_rows.push_back({Value(std::move(cat_json))});
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::STATS) {
-			gs->static_rows.push_back({Value(ComputeStatsJsonAndDigest(*context.db, state))});
+			bool is_oauth = false;
+			bool is_self = false;
+			{
+				std::lock_guard<std::mutex> guard(state.mu);
+				is_oauth = (state.auth_mode == "quack_oauth");
+				is_self = (bind.env.origin == state.node_id);
+			}
+			string stats_json = ComputeStatsJsonAndDigest(*context.db, state);
+			if (is_oauth) {
+				stats_json = FilterMetadataJsonForCaller(state, bind.auth_result, stats_json, "stats_digest", is_self);
+			}
+			gs->static_rows.push_back({Value(std::move(stats_json))});
 			return std::move(gs);
 		}
 		if (bind.env.kind == quack_mesh::EnvelopeKind::TX_BEGIN) {
@@ -3405,6 +3849,8 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 					// L4: Verify origin ownership (Ed25519 verified); do not require OAuth JWT principal match
 					// so expired JWTs can still roll back cleanly.
 					if (it->second->origin != bind.env.origin) {
+						InvokeMeshControlAuditCallback(state, "mesh.tx_denied", bind.env, {}, false,
+						                               "origin_mismatch");
 						throw InvalidInputException("MESH_AUTHZ_DENIED: transaction '%s' does not belong to caller '%s'",
 						                            bind.env.tx_id, bind.env.origin);
 					}
@@ -3465,9 +3911,11 @@ unique_ptr<GlobalTableFunctionState> MeshExecInitGlobal(ClientContext &context, 
 				}
 			}
 			if (already_committed) {
+				InvokeMeshControlAuditCallback(state, "mesh.tx_denied", bind.env, {}, false, "already_committed");
 				throw InvalidInputException("MESH_WRITE_ERROR: transaction '%s' already committed on '%s'",
 				                            bind.env.tx_id, state.node_id);
 			}
+			InvokeMeshControlAuditCallback(state, "mesh.tx_rollback", bind.env, {}, true, "ok");
 			if (sess) {
 				InterruptAndRollbackTxSession(sess, "MESH_TX_ABORTED: transaction rolled back");
 			}
@@ -4381,7 +4829,7 @@ void CheckRemoteSqlStatements(MeshInstanceState &state, Connection &conn, quack_
 		std::lock_guard<std::mutex> guard(state.mu);
 		state_catalog = state.state_catalog;
 	}
-	RemoteSqlGuard {conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
+	RemoteSqlGuard {state, conn, kind, state_catalog, StringUtil::Lower("q_" + SanitizeIdentifierSuffix(qid))}
 	    .CheckStatements(statements);
 }
 
@@ -5525,6 +5973,133 @@ void RegisterMeshExecFunctions(ExtensionLoader &loader) {
 		TableFunction fn("mesh_exec_cache_stats", {}, scan_fn, bind_fn, init_fn);
 		loader.RegisterFunction(fn);
 	}
+}
+
+MeshHostStream::MeshHostStream(MeshInstanceState &state, unique_ptr<Connection> conn, unique_ptr<QueryResult> res,
+                               int64_t deadline_ms)
+    : state_(&state), conn_(std::move(conn)), deadline_ms_(deadline_ms) {
+	if (res) {
+		types_ = res->GetTypes();
+		const auto &rnames = res->GetNames();
+		names_.reserve(rnames.size());
+		for (const auto &n : rnames) {
+			names_.emplace_back(n);
+		}
+		stream_ = make_uniq<QueryResultStream<ChunkFormat>>(std::move(res));
+	}
+	if (conn_ && deadline_ms_ > 0) {
+		watchdog_.Arm(state, conn_.get(), deadline_ms_);
+	}
+}
+
+MeshHostStream::~MeshHostStream() {
+	// Strict destruction order: disarm watchdog and drop stream before destroying conn_.
+	watchdog_.Reset();
+	if (stream_) {
+		try {
+			stream_->Close();
+		} catch (...) {
+		}
+		stream_.reset();
+	}
+	conn_.reset();
+}
+
+void MeshHostStream::Cancel() {
+	cancelled_.store(true, std::memory_order_release);
+	if (conn_) {
+		conn_->Interrupt();
+	}
+}
+
+unique_ptr<DataChunk> MeshHostStream::NextChunk() {
+	if (finished_ || !stream_) {
+		return nullptr;
+	}
+	if (cancelled_.load(std::memory_order_acquire)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_STREAM_ABORTED: query cancelled");
+	}
+	if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	auto chunk = stream_->Fetch();
+	// Recheck terminal cancellation and deadline after Fetch() before interpreting error, chunk, or EOF.
+	if (cancelled_.load(std::memory_order_acquire)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_STREAM_ABORTED: query cancelled");
+	}
+	if (watchdog_.Triggered() || (deadline_ms_ > 0 && NowEpochMs() >= deadline_ms_)) {
+		finished_ = true;
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	if (stream_->HasError()) {
+		finished_ = true;
+		throw InvalidInputException("MESH_QUERY_ERROR: %s", stream_->GetError());
+	}
+	if (!chunk || chunk->size() == 0) {
+		finished_ = true;
+		return nullptr;
+	}
+	return chunk;
+}
+
+unique_ptr<MeshHostStream> ExecuteHostAuthenticatedQuery(DatabaseInstance &db, const quack_mesh::Envelope &env,
+                                                         const MeshAuthResult &verified_principal) {
+	if (env.kind != quack_mesh::EnvelopeKind::QUERY) {
+		throw InvalidInputException("MESH_UNSUPPORTED_KIND: ExecuteHostAuthenticatedQuery accepts QUERY only");
+	}
+	if (verified_principal.principal.empty()) {
+		throw InvalidInputException("MESH_AUTHN_FAILED: verified_principal must not be empty");
+	}
+	if (env.sql.empty()) {
+		throw InvalidInputException("MESH_AUTHZ_DENIED: empty SQL statement");
+	}
+	const int64_t now_ms = NowEpochMs();
+	if (env.deadline_ms > 0 && now_ms >= env.deadline_ms) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+
+	auto &state = GetMeshState(db);
+	auto conn = make_uniq<Connection>(db);
+	const int64_t eff_deadline_ms =
+	    (env.deadline_ms > 0) ? env.deadline_ms
+	                          : (now_ms + std::max<int64_t>(50, GetMeshQueryTimeoutMs(*conn->context)));
+	ApplyPerConnectionTimeZone(*conn, env.tz);
+
+	// Arm watchdog BEFORE CheckRemoteSql, host binder, Submit, and schema verification so every phase is bounded.
+	ScopedDeadlineWatchdog submit_wd(state, conn.get(), eff_deadline_ms);
+	// Single-pass: InvokeMeshExecutionBinder locks down conn, runs CheckRemoteSql ONCE,
+	// and invokes the host MeshExecutionBinder ONCE with verified_principal.
+	InvokeMeshExecutionBinder(state, *conn, env, verified_principal);
+	if (submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+
+	// Execute ONCE on this single connection (zero separate Prepare / second bind).
+	auto res = conn->Submit(env.sql);
+	const bool hit_deadline = submit_wd.Triggered() || NowEpochMs() >= eff_deadline_ms;
+	submit_wd.Reset();
+	if (hit_deadline) {
+		throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+	}
+	if (!res || res->HasError()) {
+		// If Submit() failed with a schema_hash present (e.g. dropped/renamed column), check
+		// schema_hash first so callers receive MESH_SCHEMA_CHANGED to invalidate cached schemas.
+		if (!env.schema_hash.empty()) {
+			VerifySchemaHashNoPrepare(*conn, state, env.schema_hash);
+		}
+		throw InvalidInputException("MESH_QUERY_ERROR: %s", res ? res->GetError() : "submit failed");
+	}
+	if (!env.schema_hash.empty()) {
+		// Validate schema_hash AFTER Submit() using refreshed catalog metadata (no extra Prepare()).
+		VerifySchemaHashNoPrepare(*conn, state, env.schema_hash);
+		if (NowEpochMs() >= eff_deadline_ms) {
+			throw InvalidInputException("MESH_DEADLINE: query deadline exceeded");
+		}
+	}
+	return make_uniq<MeshHostStream>(state, std::move(conn), std::move(res), eff_deadline_ms);
 }
 
 } // namespace duckdb
